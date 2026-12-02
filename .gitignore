@@ -20,6 +20,8 @@ project.lock.json
 
 # Test output and node tooling
 TestResults/
+# everything the test runners write (fake-Codex logs, throw-away workflows/history, browser profiles, screenshots)
+tests/.work/
 node_modules/
 *.log
 *.out

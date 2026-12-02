@@ -1,0 +1,181 @@
+// Drives the real page via CDP with real mouse events. Uses the stub codex on PATH: no AI requests.
+const target = await (await fetch("http://localhost:9333/json")).json();
+const ws = new WebSocket(target.find(t => t.type === "page").webSocketDebuggerUrl);
+await new Promise(r => (ws.onopen = r));
+let id = 0; const pending = new Map();
+ws.onmessage = m => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
+const send = (method, params = {}) => new Promise(r => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+const ev = async expr => { const r = (await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true })).result; if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails)); return r.result.value; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const q = s => JSON.stringify(s);
+const center = sel => ev(`(()=>{const e=document.querySelector(${q(sel)}); if(!e) return null; const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+const mouse = (type, x, y, clickCount = 1) => send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount, buttons: type === "mouseReleased" ? 0 : 1 });
+const clickAt = async (x, y) => { await mouse("mouseMoved", x, y); await mouse("mousePressed", x, y); await mouse("mouseReleased", x, y); await sleep(400); };
+const click = async sel => { const { x, y } = await center(sel); await clickAt(x, y); };
+const type = async (sel, text) => { await ev(`(()=>{const e=document.querySelector(${q(sel)});e.value=${q(text)};e.dispatchEvent(new Event('input',{bubbles:true}))})()`); await sleep(300); };
+const check = (label, cond, extra) => { console.log((cond ? "PASS" : "FAIL") + "  " + label + (extra ? "  " + extra : "")); if (!cond) process.exitCode = 1; };
+const dragXY = async (a, b) => { await mouse("mouseMoved", a.x, a.y); await mouse("mousePressed", a.x, a.y);
+  for (let i = 1; i <= 6; i++) await mouse("mouseMoved", a.x + (b.x - a.x) * i / 6, a.y + (b.y - a.y) * i / 6);
+  await mouse("mouseReleased", b.x, b.y); await sleep(500); };
+const dragPorts = async (from, to) => dragXY(await center(`#node-${from} .port.out`), await center(`#node-${to} .port.in`));
+const edges = () => ev(`JSON.stringify([...document.querySelectorAll('path.edge')].map(e=>e.dataset.from+'>'+e.dataset.to))`).then(JSON.parse);
+const edgePoint = (from, to) => ev(`(()=>{const hit=document.querySelector('path.edge-hit[data-from="${from}"][data-to="${to}"]');const len=hit.getTotalLength();
+  for(let t=0.05;t<=0.95;t+=0.005){const p=hit.getPointAtLength(len*t);const r=hit.ownerSVGElement.getBoundingClientRect();const x=p.x+r.left,y=p.y+r.top;
+    if(document.elementFromPoint(x,y)===hit) return {x,y};} return null})()`);
+const delEdge = async (from, to) => { const pt = await edgePoint(from, to); if (!pt) throw new Error(`no clickable point for ${from}>${to}; edges=${JSON.stringify(await edges())}; pos=${await ev("JSON.stringify([...document.querySelectorAll('.node')].map(n=>n.id+':'+Math.round(n.getBoundingClientRect().left)+','+Math.round(n.getBoundingClientRect().top)+','+Math.round(n.getBoundingClientRect().bottom)))")}`); await clickAt(pt.x, pt.y); await click(".toolbar > button:first-child"); };
+const runDisabled = () => ev(`[...document.querySelectorAll('#node-requirements button')].find(b=>/Run/.test(b.innerText)).disabled`);
+const hint = () => ev(`document.querySelector('.hint')?.innerText ?? null`);
+const status = n => ev(`document.querySelector('#node-${n} .status')?.innerText ?? null`);
+const out = n => ev(`document.querySelector('#node-${n} pre').innerText`);
+const isRunning = () => ev(`[...document.querySelectorAll('#node-requirements button')].some(b=>b.innerText.includes('Running'))`);
+const addAgent = async (name, instr) => { await click(".toolbar > button:last-child"); await type(".form-panel input", name); await type(".form-panel textarea", instr); await click(".form-panel button:not(.secondary)"); };
+const editAgent = async (n, name, instr) => { await click(`#node-${n} button.settings`); if (name) await type(".form-panel input", name); if (instr) await type(".form-panel textarea", instr); await click(".form-panel button:not(.secondary)"); };
+const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+const waitDone = async () => { for (let i = 0; i < 80 && await isRunning(); i++) await sleep(250); };
+
+import fs from "node:fs";
+import path from "node:path";
+const E = process.env;
+const LOG = E.STUBLOG, WDIR = E.AIORCHESTRATOR_WORKFLOWS, HDIR = E.AIORCHESTRATOR_HISTORY, EXECLOG = E.STUBEXECLOG, APPLOG = E.STUBAPPLOG, PIDS = E.STUBPIDFILE,
+  TRUST = E.STUBTRUSTFILE, MCPFILE = E.STUBMCPFILE, CFGMODE = E.STUBCONFIGMODEFILE, USERCFG = E.STUBCONFIGFILE, SESS = E.STUBSESSIONFILE;
+const seq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const jl = f => (fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "").split("\n").filter(Boolean).map(l => JSON.parse(l));
+const resetAll = () => { for (const f of [LOG, EXECLOG, E.STUBARGSLOG, E.STUBWRITELOG, APPLOG, SESS, PIDS]) fs.rmSync(f, { force: true }); };
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const waitFor = async (cond, ms = 40000, step = 100) => { for (let t = 0; t < ms; t += step) { if (await cond()) return true; await sleep(step); } return false; };
+const fresh = async () => { await send("Page.navigate", { url: "http://localhost:5199/" }); await sleep(3500); await type("#node-requirements textarea", "build a todo app"); };
+const dialogText = () => ev(`document.querySelector('.wf-panel')?.innerText ?? null`);
+const loadFile = async name => { if ((await dialogText()) === null) { await click(".wfbar .wf-load-btn"); await sleep(500); } const pt = await ev(`(()=>{const r=[...document.querySelectorAll('.wf-row')].find(r=>r.querySelector('.wf-row-name').innerText===${q(name)});const b=r?.querySelector('.wf-load');if(!b)return null;const x=b.getBoundingClientRect();return{x:x.left+x.width/2,y:x.top+x.height/2}})()`); if (!pt) throw new Error("not listed: " + name); await clickAt(pt.x, pt.y); await sleep(700); if (await ev(`!!document.querySelector(".wf-confirm")`)) { await click(".wf-confirm"); await sleep(700); }
+  if ((await ev(`document.querySelector("#node-requirements textarea").value`)) === "") await type("#node-requirements textarea", "build a todo app"); };   // Load asks first when Requirements were typed; a file WITHOUT Requirements clears the editor, so these tests type theirs after loading
+const nodeText = n => ev(`document.querySelector('#node-${n} pre').innerText`);
+const st = n => ev(`document.querySelector('#node-${n} .status')?.innerText ?? null`);
+const ctl = () => ev(`(()=>{const g=s=>document.querySelector('#node-requirements '+s); const run=[...document.querySelectorAll('#node-requirements button')].find(b=>/Run/.test(b.innerText)); return JSON.stringify({run:run.innerText, runDisabled:run.disabled, pause:g('.pause-btn')?.disabled, resume:g('.resume-btn')?.disabled, stop:g('.stop-btn')?.disabled, state:g('.run-state')?.innerText ?? null})})()`).then(JSON.parse);
+const hnewest = () => JSON.parse(fs.readFileSync(path.join(HDIR, fs.readdirSync(HDIR).filter(f => f.endsWith(".json")).sort().at(-1)), "utf8"));
+const txt = sel => ev(`(document.querySelector(${q(sel)})?.innerText ?? null)`).then(t => t && t.replace(/\s+/g, " ").trim());
+const calls = () => (fs.existsSync(LOG) ? fs.readFileSync(LOG, "utf8") : "").split("===CALL===").slice(1).map(s => s.replace(/^\r?\n/, ""));
+const execAgents = () => jl(EXECLOG).map(x => x.agent);
+
+fs.mkdirSync(E.AIORCHESTRATOR_WSROOT, { recursive: true }); fs.mkdirSync(WDIR, { recursive: true });
+fs.writeFileSync(MCPFILE, "[]"); fs.writeFileSync(TRUST, "[]"); fs.writeFileSync(CFGMODE, ""); fs.rmSync(USERCFG, { force: true });
+const R = { id: "requirements", type: "requirements", x: 40, y: 100, slot: 0 };
+const ag = (id, i, name, instr, extra = {}) => ({ id, type: "agent", x: 340 + 330 * (i % 3), y: 100 + 450 * Math.floor(i / 3), slot: i + 1, name, instructions: instr, ...extra });
+const con = (from, to) => ({ from, to });
+let n = 0;
+const load = async wf => { const name = "pause" + (++n); fs.writeFileSync(path.join(WDIR, name + ".json"), JSON.stringify(wf)); resetAll(); await fresh(); await loadFile(name); };
+const startRun = async () => { await click("#node-requirements button:not(.icon):not(.stop-btn):not(.pause-btn):not(.resume-btn)"); await waitFor(isRunning, 10000); };
+const SLOW = (tag, s, out, extra = "") => `${tag}\nSTUBSLEEP ${s}\nSTUBFINAL ${out}\nSTUBUSAGE 100 0 10${extra}`;
+const chain = (a, b, c) => ({ version: 1, nodes: [R, ag("agent-1", 0, "Architect", a), ag("agent-2", 1, "Developer", b), ag("agent-3", 2, "Tester", c)], connections: [con("requirements", "agent-1"), con("agent-1", "agent-2"), con("agent-2", "agent-3")] });
+const editingLocked = () => ev(`(()=>{const d=s=>document.querySelector(s)?.disabled; const add=l=>[...document.querySelectorAll('.toolbar button')].find(b=>b.innerText.includes(l)).disabled;
+  return JSON.stringify({settings:d('#node-agent-1 button.settings'), del:d('#node-agent-1 button.delete'), wfNew:d('.wf-new'), wfSave:d('.wf-save'), wfSaveAs:d('.wf-saveas'), wfLoad:d('.wf-load-btn'), wfDelete:d('.wf-delete'), addAgent:add('Add Agent'), addIf:add('Add IF'), addLoop:add('Add Loop')})})()`).then(JSON.parse);
+
+await send("Page.enable");
+await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 1300, deviceScaleFactor: 1, mobile: false });
+
+console.log("-- 1: sequential: Pause lets the running agent finish, starts nothing new, Resume continues without repeating");
+await load(chain(SLOW("ARCH", 4, '{"a":1}'), SLOW("DEV", 1, '{"d":1}'), SLOW("TEST", 1, '{"t":1}')));
+let c = await ctl();
+check("Pause and Resume buttons sit next to Run and Stop; before a run all of them but Run are disabled", c.pause === true && c.resume === true && c.stop === true && c.runDisabled === false && c.state === null, JSON.stringify(c));
+await startRun();
+check("while running: Pause and Stop enabled, Resume disabled", await waitFor(async () => (await st("agent-1")) === "Running") && (c = await ctl()).pause === false && c.resume === true && c.stop === false && c.state === null, JSON.stringify(c));
+await click("#node-requirements .pause-btn");
+c = await ctl();
+check("after Pause the status is 'Pausing…' while the agent is still running (it is allowed to finish)", c.state === "Pausing…" && (await st("agent-1")) === "Running" && c.pause === true && c.resume === false && c.stop === false && c.run.includes("Running"), JSON.stringify([c, await st("agent-1")]));
+check("then 'Paused' once it has finished: its output is kept, the next agent did NOT start", await waitFor(async () => (await ctl()).state === "Paused", 30000) && (await st("agent-1")) === "Completed" && (await nodeText("agent-1")) === '{"a":1}' && (await st("agent-2")) === "Idle", JSON.stringify([await ctl(), await st("agent-1"), await st("agent-2")]));
+await sleep(4500);
+check("it stays paused: still only the first agent started after 4.5 s, nothing running", seq(execAgents(), ["ARCH"]) && (await st("agent-2")) === "Idle" && (await ctl()).state === "Paused");
+let lock = await editingLocked();
+check("workflow editing stays disabled while paused (agent settings/delete, workflow New/Save/Save As/Load/Delete, Add Agent/IF/Loop)", Object.values(lock).every(v => v === true), JSON.stringify(lock));
+await click(".ws-open"); await sleep(400);
+check("... also the Project Workspace panel is read-only", await ev(`document.querySelector('.ws-input').disabled && document.querySelector('.ws-set').disabled && document.querySelector('.ws-clear').disabled`));
+await click(".ws-close"); await sleep(300);
+check("while paused: Resume and Stop are enabled, Pause is not", (c = await ctl()).resume === false && c.stop === false && c.pause === true, JSON.stringify(c));
+check("usage and cost of the finished agent are shown while paused", /Input 100/.test((await txt("#node-agent-1 .usage")) ?? "") && /Input 100/.test((await txt("#node-requirements .wf-usage .usage")) ?? ""));
+await click("#node-requirements .resume-btn");
+check("Resume: the status disappears and the workflow continues with the next agents", await waitFor(async () => (await ctl()).state === null) && await waitFor(async () => (await st("agent-3")) === "Running" || (await st("agent-3")) === "Completed", 30000));
+await waitFor(async () => !(await isRunning()), 60000); await sleep(500);
+check("it completes: every agent Completed, each started exactly ONCE (the first agent was not repeated)", (await Promise.all(["agent-1", "agent-2", "agent-3"].map(st))).every(s => s === "Completed") && seq(execAgents(), ["ARCH", "DEV", "TEST"]), JSON.stringify(execAgents()));
+check("the first agent's output and the workflow's usage (3 x 100 input) survived the pause", (await nodeText("agent-1")) === '{"a":1}' && /Input 300/.test((await txt("#node-requirements .wf-usage .usage")) ?? ""));
+let h = hnewest();
+check("history: one Completed execution with 3 steps (no duplicates), usage 300 / 30", h.status === "Completed" && h.steps.filter(x => x.type === "agent").length === 3 && h.usage.inputTokens === 300 && h.usage.outputTokens === 30, JSON.stringify([h.status, h.steps.length]));
+check("every agent was still verified before it ran, after Resume too (3 config/read, restrictions in every exec)", jl(APPLOG).filter(x => x.method === "config/read").length === 3 && jl(EXECLOG).every(x => x.argv.includes("approval_policy=never") && x.argv.includes("features.hooks=false") && x.argv.includes("sandbox_mode=read-only")));
+c = await ctl();
+check("afterwards the buttons are back to normal (Run enabled, Pause / Resume / Stop disabled)", c.runDisabled === false && c.pause === true && c.resume === true && c.stop === true && c.state === null, JSON.stringify(c));
+
+console.log("-- 2: parallel branches (3 slots, a 4th branch waits in the queue): nothing starts while paused, the queued branch starts after Resume");
+await load({ version: 1, nodes: [R, ag("agent-1", 0, "Architect", SLOW("ARCH", 0, '{"a":1}')), ag("agent-2", 1, "B", SLOW("B", 4, '{"b":1}')), ag("agent-3", 2, "C", SLOW("C", 4, '{"c":1}')), ag("agent-4", 3, "D", SLOW("D", 4, '{"d":1}')), ag("agent-5", 4, "E", SLOW("E", 4, '{"e":1}')), ag("agent-6", 5, "F", SLOW("F", 0, '{"f":1}'))],
+  connections: [con("requirements", "agent-1"), con("agent-1", "agent-2"), con("agent-1", "agent-3"), con("agent-1", "agent-4"), con("agent-1", "agent-5"), con("agent-2", "agent-6")] });
+await startRun();
+check("three of the four parallel branches (B, C, D, E) run in the 3 slots; the fourth waits in the queue", await waitFor(async () => (await Promise.all(["agent-2", "agent-3", "agent-4", "agent-5"].map(st))).filter(x => x === "Running").length === 3, 40000), JSON.stringify(await Promise.all(["agent-2", "agent-3", "agent-4", "agent-5"].map(st))));
+await click("#node-requirements .pause-btn");
+check("Pausing: the three running branches are allowed to finish", (await ctl()).state === "Pausing…" && (await Promise.all(["agent-2", "agent-3", "agent-4", "agent-5"].map(st))).filter(x => x === "Running").length === 3);
+check("Paused once all three have finished; the queued branch and the downstream F are NOT started", await waitFor(async () => (await ctl()).state === "Paused", 40000) && await (async () => { const s4 = await Promise.all(["agent-2", "agent-3", "agent-4", "agent-5"].map(st)); return s4.filter(x => x === "Completed").length === 3 && s4.filter(x => x === "Idle").length === 1 && (await st("agent-6")) === "Idle"; })(), JSON.stringify(await Promise.all(["agent-2", "agent-3", "agent-4", "agent-5", "agent-6"].map(st))));
+await sleep(4500);
+check("still nothing new after 4.5 s of pause (4 runs: A and the three branches that were running)", execAgents().length === 4 && (await st("agent-6")) === "Idle", JSON.stringify(execAgents()));
+await click("#node-requirements .resume-btn");
+await waitFor(async () => !(await isRunning()), 60000); await sleep(500);
+check("after Resume the queued branch and F run and everything completes; each agent ran exactly once", (await Promise.all(["agent-1", "agent-2", "agent-3", "agent-4", "agent-5", "agent-6"].map(st))).every(s => s === "Completed") && seq(execAgents().sort(), ["ARCH", "B", "C", "D", "E", "F"]), JSON.stringify(execAgents()));
+
+console.log("-- 3: a loop: the running iteration finishes, the next one waits; Resume continues with the same session, memory and usage");
+const loopWf = { version: 1, memory: { seed: "S" }, nodes: [R, ag("agent-1", 1, "Developer", `DEV\nSTUBSLEEP 3\nSTUBFINAL {"memory":{"note":"from-iteration-1"}}\nSTUBUSAGE 100 0 10`, { reuseSession: true, readsMemory: true, writesMemory: true }), { id: "loop", type: "loop", x: 640, y: 400, slot: 9, maxIterations: 3 }],
+  connections: [con("requirements", "loop"), con("loop", "agent-1"), con("agent-1", "loop")] };
+await load(loopWf);
+await startRun();
+await waitFor(async () => (await st("agent-1")) === "Running", 40000);
+await click("#node-requirements .pause-btn");
+check("Pause during iteration 1: 'Pausing…', then 'Paused' when iteration 1 is done; iteration 2 has NOT started", await waitFor(async () => (await ctl()).state === "Paused", 40000) && execAgents().length === 1 && /Iteration 1\/3/.test((await txt("#node-loop .iteration")) ?? "") && (await st("loop")) === "Running", JSON.stringify([await ctl(), await txt("#node-loop .iteration")]));
+await sleep(4500);
+check("it stays at iteration 1 for the whole pause (1 run)", execAgents().length === 1 && /Iteration 1\/3/.test((await txt("#node-loop .iteration")) ?? ""));
+await click("#node-requirements .resume-btn");
+await waitFor(async () => !(await isRunning()), 90000); await sleep(500);
+const ex = jl(EXECLOG);
+check("Resume: iterations 2 and 3 follow (3 runs in all); the Loop completes", ex.length === 3 && (await st("loop")) === "Completed" && (await st("agent-1")) === "Completed", JSON.stringify([ex.length, await st("loop")]));
+check("the SAME Codex session continued after the pause: run 1 new, runs 2 and 3 resumed, one session id", seq(ex.map(x => x.session.resumed), [false, true, true]) && new Set(ex.map(x => x.session.id)).size === 1, JSON.stringify(ex.map(x => [x.session.resumed, x.session.id.slice(0, 8)])));
+const cs = calls();
+check("the shared memory written in iteration 1 reached iteration 2 (after the pause) without being given again by the user", !cs[0].includes('note = "from-iteration-1"') && cs[1].includes('note = "from-iteration-1"') && cs[1].includes('seed = "S"'), cs[1].slice(-260));
+h = hnewest();
+check("history: Completed, 3 agent steps (iterations 1, 2, 3), usage added up (300 / 30), sessions recorded as new / resumed / resumed", h.status === "Completed" && h.steps.filter(x => x.type === "agent").length === 3 && h.usage.inputTokens === 300 && seq(h.steps.filter(x => x.type === "agent").map(x => !!x.resumed), [false, true, true]), JSON.stringify([h.status, h.usage]));
+
+console.log("-- 4: Stop works while paused (and while pausing)");
+await load(chain(SLOW("ARCH", 3, '{"a":1}'), SLOW("DEV", 1, '{"d":1}'), SLOW("TEST", 1, '{"t":1}')));
+await startRun(); await waitFor(async () => (await st("agent-1")) === "Running", 40000);
+await click("#node-requirements .pause-btn");
+await waitFor(async () => (await ctl()).state === "Paused", 40000);
+check("paused: Stop is enabled", (await ctl()).stop === false);
+const tStop = Date.now();
+await click("#node-requirements .stop-btn");
+check("Stop while paused ends the run at once; nothing else starts", await waitFor(async () => !(await isRunning()), 10000) && Date.now() - tStop < 6000 && seq(execAgents(), ["ARCH"]), `${Date.now() - tStop} ms`);
+check("the finished agent keeps its result; the others stay Idle; no pause state remains; the interface is unlocked", (await st("agent-1")) === "Completed" && (await nodeText("agent-1")) === '{"a":1}' && (await st("agent-2")) === "Idle" && (c = await ctl()).state === null && c.runDisabled === false && c.stop === true && c.pause === true && c.resume === true, JSON.stringify(c));
+h = hnewest();
+check("history: Cancelled with the one Completed step", h.status === "Cancelled" && h.steps.length === 1 && h.steps[0].status === "Completed");
+await load(chain('ARCH\nSTUBPARTIAL partial text\nSTUBUSAGE 100 0 10\nSTUBHANG 60\nSTUBCHILD', SLOW("DEV", 1, '{"d":1}'), SLOW("TEST", 1, '{"t":1}')));
+await startRun(); await waitFor(async () => jl(PIDS).length === 1, 40000); await sleep(600);
+const pl = jl(PIDS);
+await click("#node-requirements .pause-btn");
+check("Pausing while an agent is still running", (await ctl()).state === "Pausing…");
+await click("#node-requirements .stop-btn");
+check("Stop while pausing kills that agent's process tree and ends the run", await waitFor(async () => !(await isRunning()), 10000) && (await st("agent-1")) === "Cancelled" && (await st("agent-2")) === "Idle", await st("agent-1"));
+await sleep(500);
+check("its processes are gone", pl.every(l => !alive(l.pid) && !alive(l.ppid) && !alive(l.child)));
+
+console.log("-- 5: Pause followed by Resume while the agent is still running: the workflow never stops");
+await load(chain(SLOW("ARCH", 4, '{"a":1}'), SLOW("DEV", 1, '{"d":1}'), SLOW("TEST", 1, '{"t":1}')));
+await startRun(); await waitFor(async () => (await st("agent-1")) === "Running", 40000);
+const seen = new Set();
+const watcher = (async () => { while (await isRunning()) { const s = (await ctl()).state; if (s) seen.add(s); await sleep(120); } })();
+await click("#node-requirements .pause-btn");
+await click("#node-requirements .resume-btn");
+await watcher; await sleep(500);
+check("it showed 'Pausing…' but never 'Paused', and completed all three agents once each", seen.has("Pausing…") && !seen.has("Paused") && seq(execAgents(), ["ARCH", "DEV", "TEST"]) && (await Promise.all(["agent-1", "agent-2", "agent-3"].map(st))).every(s => s === "Completed"), JSON.stringify([...seen, execAgents()]));
+
+console.log("-- 6: Pause pressed while the LAST agent runs: the workflow simply finishes");
+await load({ version: 1, nodes: [R, ag("agent-1", 0, "Architect", SLOW("ARCH", 3, '{"a":1}'))], connections: [con("requirements", "agent-1")] });
+await startRun(); await waitFor(async () => (await st("agent-1")) === "Running", 40000);
+await click("#node-requirements .pause-btn");
+await waitFor(async () => !(await isRunning()), 40000); await sleep(500);
+c = await ctl();
+check("the run completes (nothing was left to hold back); no pause state is left behind; the interface is unlocked", (await st("agent-1")) === "Completed" && c.state === null && c.runDisabled === false && c.pause === true && c.resume === true && hnewest().status === "Completed", JSON.stringify(c));
+
+console.log("-- 7: summary");
+check("Pause / Resume / Stop are disabled when nothing runs", (c = await ctl()).pause === true && c.resume === true && c.stop === true);
+
+ws.close();

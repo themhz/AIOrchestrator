@@ -1,0 +1,154 @@
+// Drives the real page via CDP with real mouse events. Uses the stub codex on PATH: no AI requests.
+const target = await (await fetch("http://localhost:9333/json")).json();
+const ws = new WebSocket(target.find(t => t.type === "page").webSocketDebuggerUrl);
+await new Promise(r => (ws.onopen = r));
+let id = 0; const pending = new Map();
+ws.onmessage = m => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
+const send = (method, params = {}) => new Promise(r => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+const ev = async expr => { const r = (await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true })).result; if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails)); return r.result.value; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const q = s => JSON.stringify(s);
+const center = sel => ev(`(()=>{const e=document.querySelector(${q(sel)}); if(!e) return null; const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+const mouse = (type, x, y, clickCount = 1) => send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount, buttons: type === "mouseReleased" ? 0 : 1 });
+const clickAt = async (x, y) => { await mouse("mouseMoved", x, y); await mouse("mousePressed", x, y); await mouse("mouseReleased", x, y); await sleep(400); };
+const click = async sel => { const { x, y } = await center(sel); await clickAt(x, y); };
+const type = async (sel, text) => { await ev(`(()=>{const e=document.querySelector(${q(sel)});e.value=${q(text)};e.dispatchEvent(new Event('input',{bubbles:true}))})()`); await sleep(300); };
+const check = (label, cond, extra) => { console.log((cond ? "PASS" : "FAIL") + "  " + label + (extra ? "  " + extra : "")); if (!cond) process.exitCode = 1; };
+const dragXY = async (a, b) => { await mouse("mouseMoved", a.x, a.y); await mouse("mousePressed", a.x, a.y);
+  for (let i = 1; i <= 6; i++) await mouse("mouseMoved", a.x + (b.x - a.x) * i / 6, a.y + (b.y - a.y) * i / 6);
+  await mouse("mouseReleased", b.x, b.y); await sleep(500); };
+const dragPorts = async (from, to) => dragXY(await center(`#node-${from} .port.out`), await center(`#node-${to} .port.in`));
+const edges = () => ev(`JSON.stringify([...document.querySelectorAll('path.edge')].map(e=>e.dataset.from+'>'+e.dataset.to))`).then(JSON.parse);
+const edgePoint = (from, to) => ev(`(()=>{const hit=document.querySelector('path.edge-hit[data-from="${from}"][data-to="${to}"]');const len=hit.getTotalLength();
+  for(let t=0.05;t<=0.95;t+=0.005){const p=hit.getPointAtLength(len*t);const r=hit.ownerSVGElement.getBoundingClientRect();const x=p.x+r.left,y=p.y+r.top;
+    if(document.elementFromPoint(x,y)===hit) return {x,y};} return null})()`);
+const delEdge = async (from, to) => { const pt = await edgePoint(from, to); if (!pt) throw new Error(`no clickable point for ${from}>${to}; edges=${JSON.stringify(await edges())}; pos=${await ev("JSON.stringify([...document.querySelectorAll('.node')].map(n=>n.id+':'+Math.round(n.getBoundingClientRect().left)+','+Math.round(n.getBoundingClientRect().top)+','+Math.round(n.getBoundingClientRect().bottom)))")}`); await clickAt(pt.x, pt.y); await click(".toolbar > button:first-child"); };
+const runDisabled = () => ev(`[...document.querySelectorAll('#node-requirements button')].find(b=>/Run/.test(b.innerText)).disabled`);
+const hint = () => ev(`document.querySelector('.hint')?.innerText ?? null`);
+const status = n => ev(`document.querySelector('#node-${n} .status')?.innerText ?? null`);
+const out = n => ev(`document.querySelector('#node-${n} pre').innerText`);
+const isRunning = () => ev(`[...document.querySelectorAll('#node-requirements button')].some(b=>b.innerText.includes('Running'))`);
+const addAgent = async (name, instr) => { await click(".toolbar > button:last-child"); await type(".form-panel input", name); await type(".form-panel textarea", instr); await click(".form-panel button:not(.secondary)"); };
+const editAgent = async (n, name, instr) => { await click(`#node-${n} button.settings`); if (name) await type(".form-panel input", name); if (instr) await type(".form-panel textarea", instr); await click(".form-panel button:not(.secondary)"); };
+const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+const waitDone = async () => { for (let i = 0; i < 80 && await isRunning(); i++) await sleep(250); };
+
+import fs from "node:fs";
+const EXECLOG = process.env.STUBLOG, TIMES = EXECLOG + ".times";
+const reset = () => { fs.rmSync(EXECLOG, { force: true }); fs.rmSync(TIMES, { force: true }); };
+const times = () => (fs.existsSync(TIMES) ? fs.readFileSync(TIMES, "utf8").trim().split(/\r?\n/).filter(Boolean).map(l => JSON.parse(l)) : []);
+const calls = () => (fs.existsSync(EXECLOG) ? fs.readFileSync(EXECLOG, "utf8") : "").split("===CALL===").slice(1).map(s => s.replace(/^\r?\n/, ""));
+const first = c => c.split(/\r?\n/)[0].trim();
+const sequence = () => calls().map(first);
+const T = name => times().find(t => t.agent === name);
+const overlap = (a, b) => a && b && a.start < b.end && b.start < a.end;
+const maxConcurrent = ts => Math.max(0, ...ts.flatMap(t => [t.start]).map(s => ts.filter(x => x.start <= s && s < x.end).length));
+const edgeInfo = () => ev(`JSON.stringify([...document.querySelectorAll('path.edge')].map(e=>e.dataset.from+(e.dataset.port?':'+e.dataset.port:'')+'>'+e.dataset.to+(e.classList.contains('followed')?'*':'')))`).then(JSON.parse);
+const dragSel = async (a, b) => dragXY(await center(a), await center(b));
+const connect = async pairs => { for (const [a, b] of pairs) await dragPorts(a, b); };
+const fresh = async () => { reset(); await send("Page.navigate", { url: "http://localhost:5199/" }); await sleep(3500); await type("#node-requirements textarea", "build a todo app"); };
+const names = ["agent-1", "agent-2", "agent-3", "agent-4", "agent-5"];
+const sample = async (ids, until = 400) => { // samples every node's status until the run ends
+  const seen = [];
+  for (let i = 0; i < until && (i < 4 || await isRunning()); i++) { seen.push(await Promise.all(ids.map(status))); await sleep(100); }
+  seen.push(await Promise.all(ids.map(status))); return seen;
+};
+const go = async ids => { await click("#node-requirements button:not(.icon)"); return sample(ids); };
+const setup = async instr => { for (const [n, text] of Object.entries(instr)) await editAgent(n, null, text); };
+const run = async () => { await click("#node-requirements button:not(.icon)"); for (let i = 0; i < 20 && !(await isRunning()); i++) await sleep(100); for (let i = 0; i < 300 && await isRunning(); i++) await sleep(150); await sleep(300); };
+
+await send("Page.enable");
+await send("Emulation.setDeviceMetricsOverride", { width: 1300, height: 1300, deviceScaleFactor: 1, mobile: false });
+
+console.log("-- 1: fan-out and merge (diamond):  Req > A > (B | C) > D");
+await fresh();
+await addAgent("Tester", "x"); await addAgent("Reviewer", "x");   // agent-3, agent-4
+await setup({ "agent-1": "A", "agent-2": "B\nSTUBSLEEP 2", "agent-3": "C\nSTUBSLEEP 2", "agent-4": "D" });
+await delEdge("agent-1", "agent-2");
+await connect([["agent-1", "agent-2"], ["agent-1", "agent-3"], ["agent-2", "agent-4"], ["agent-3", "agent-4"]]);
+const g1 = (await edgeInfo()).map(x => x.replace("*", "")).sort();
+check("graph built: A feeds B and C; B and C both feed D", JSON.stringify(g1) === JSON.stringify(["agent-1>agent-2", "agent-1>agent-3", "agent-2>agent-4", "agent-3>agent-4", "requirements>agent-1"].sort()), JSON.stringify(g1));
+check("a parallel graph is valid (Run enabled, no hint)", !(await runDisabled()) && (await hint()) === null, await hint());
+const t0 = Date.now();
+const s1 = await go(names.slice(0, 4));
+const wall1 = (Date.now() - t0) / 1000;
+const st = i => s1.map(r => r[i]);
+check("all four agents completed", s1.at(-1).every(x => x === "Completed"), JSON.stringify(s1.at(-1)));
+check("B and C were Running at the same time (independent statuses)", s1.some(r => r[1] === "Running" && r[2] === "Running"));
+check("A ran alone first, and D stayed Idle until both B and C were Completed", s1.every(r => r[3] === "Idle" || (r[1] === "Completed" && r[2] === "Completed")) && s1.some(r => r[3] === "Running"));
+check("fake-codex timings confirm B and C overlapped, and D started after both ended", overlap(T("B"), T("C")) && T("D").start >= Math.max(T("B").end, T("C").end) - 50 && T("A").end <= Math.min(T("B").start, T("C").start) + 200, JSON.stringify(times().map(t => [t.agent, t.start % 100000, t.end % 100000])));
+check("faster than running sequentially (4 agents x 1.5 s + 2 x 2 s sleeps = 10 s serial; parallel ~ 6.5 s)", wall1 < 10.5, wall1.toFixed(1) + " s");
+const cs = calls();
+const dCall = cs.find(c => first(c) === "D");
+check("D received the requirements and BOTH branch outputs", dCall.includes("build a todo app") && /Output of the previous agent \(Developer\)/.test(dCall) && /Output of the previous agent \(Tester\)/.test(dCall));
+check("B and C each received A's output", cs.filter(c => /^(B|C)$/.test(first(c))).every(c => c.includes("Output of the previous agent (Architect)")) && cs.filter(c => /^(B|C)$/.test(first(c))).length === 2);
+check("every connection that carried an output is highlighted", (await edgeInfo()).every(x => x.endsWith("*")), JSON.stringify(await edgeInfo()));
+
+console.log("-- 2: at most 3 agents run at once (default limit)");
+await fresh();
+await addAgent("T3", "x"); await addAgent("T4", "x"); await addAgent("T5", "x");
+await setup({ "agent-1": "A", "agent-2": "B2\nSTUBSLEEP 1.5", "agent-3": "B3\nSTUBSLEEP 1.5", "agent-4": "B4\nSTUBSLEEP 1.5", "agent-5": "B5\nSTUBSLEEP 1.5" });
+await delEdge("agent-1", "agent-2");
+await connect([["agent-1", "agent-2"], ["agent-1", "agent-3"], ["agent-1", "agent-4"], ["agent-1", "agent-5"]]);
+const s2 = await go(names);
+const bt = ["B2", "B3", "B4", "B5"].map(T);
+check("all five agents completed", s2.at(-1).every(x => x === "Completed"), JSON.stringify(s2.at(-1)));
+check("never more than 3 agents Running at once (status samples)", s2.every(r => r.filter(x => x === "Running").length <= 3) && s2.some(r => r.filter(x => x === "Running").length === 3), String(Math.max(...s2.map(r => r.filter(x => x === "Running").length))));
+check("timings: at most 3 overlapping, and the 4th branch had to wait for a free slot", maxConcurrent(bt) === 3 && Math.max(...bt.map(t => t.start)) >= Math.min(...bt.map(t => t.end)) - 50, JSON.stringify(bt.map(t => [t.agent, t.start % 100000, t.end % 100000])));
+check("the waiting agent stayed Idle (not Running) until it got a slot", s2.some(r => r.slice(1).filter(x => x === "Running").length === 3 && r.slice(1).includes("Idle")));
+
+console.log("-- 3: a failure stops scheduling new agents; running ones finish");
+await fresh();
+await addAgent("Tester", "x"); await addAgent("Reviewer", "x"); await addAgent("Fifth", "x");
+await setup({ "agent-1": "A", "agent-2": "B FAILME", "agent-3": "C\nSTUBSLEEP 3", "agent-4": "D", "agent-5": "F" });
+await delEdge("agent-1", "agent-2");
+await connect([["agent-1", "agent-2"], ["agent-1", "agent-3"], ["agent-2", "agent-4"], ["agent-3", "agent-4"], ["agent-3", "agent-5"]]);
+const s3 = await go(names);
+check("B Failed with its error", (await status("agent-2")) === "Failed" && /codex exec failed \(exit 3\)/.test(await out("agent-2")));
+check("C (already running) was allowed to finish: Completed", (await status("agent-3")) === "Completed");
+check("D (merge waiting for B) and F (downstream of C) were never started: Idle, no output", (await status("agent-4")) === "Idle" && (await status("agent-5")) === "Idle" && (await out("agent-4")) === "" && (await out("agent-5")) === "");
+check("only A, B and C reached codex", JSON.stringify(sequence().sort()) === '["A","B FAILME","C"]', JSON.stringify(sequence()));
+check("the UI is unlocked after the failed run", !(await runDisabled()) && await ev(`[...document.querySelectorAll('button.settings')].every(b=>!b.disabled)`));
+
+console.log("-- 4: merge after an IF: the branch that is not taken is not waited for");
+await fresh();
+await addAgent("Tester", "x"); await addAgent("Reviewer", "x");
+await click(".toolbar > button:nth-last-child(3)"); await sleep(1500); // + Add IF  (if-1)
+await setup({ "agent-1": "REVIEW_ALWAYS", "agent-2": "B", "agent-3": "C", "agent-4": "D" });
+await delEdge("agent-1", "agent-2");
+await dragPorts("agent-1", "if-1");
+await dragSel('#node-if-1 .port.out[data-port="true"]', "#node-agent-2 .port.in");
+await dragSel('#node-if-1 .port.out[data-port="false"]', "#node-agent-3 .port.in");
+await connect([["agent-2", "agent-4"], ["agent-3", "agent-4"]]);
+check("graph valid: IF.true > B, IF.false > C, B and C merge into D", !(await runDisabled()) && (await hint()) === null, await hint());
+await run();
+check("approved => True branch: A, B, D ran; C (inactive branch) did not; D did not wait for it", JSON.stringify(sequence()) === '["REVIEW_ALWAYS","B","D"]' && (await status("agent-3")) === "Idle" && (await status("agent-4")) === "Completed", JSON.stringify(sequence()));
+const d4 = calls().find(c => first(c) === "D");
+check("D got only the active branch's output", /previous agent \(Developer\)/.test(d4) && !/previous agent \(Tester\)/.test(d4));
+const e4 = await edgeInfo();
+check("only the taken connections are highlighted (IF.false and C > D are not)", e4.filter(x => x.endsWith("*")).length === 4 && !e4.find(x => x.startsWith("if-1:false")).endsWith("*") && !e4.find(x => x.startsWith("agent-3>")).endsWith("*"), JSON.stringify(e4));
+await type("#node-if-1 .cond-value", "false");
+reset(); await run();
+check("flipped condition => False branch: A, C, D", JSON.stringify(sequence()) === '["REVIEW_ALWAYS","C","D"]' && (await status("agent-2")) === "Idle" && (await status("agent-3")) === "Completed" && (await status("agent-4")) === "Completed", JSON.stringify(sequence()));
+
+console.log("-- 5: validation");
+await fresh();
+await click(".toolbar > button:nth-last-child(2)"); await sleep(1000);   // + Add Loop
+await delEdge("agent-1", "agent-2");
+await connect([["agent-1", "loop"], ["loop", "agent-2"], ["agent-2", "loop"]]);
+check("(setup) a sequential loop is valid", !(await runDisabled()), await hint());
+await addAgent("Tester", "x");
+await connect([["agent-2", "agent-3"]]);
+check("parallel branches inside a loop are rejected with a reason", (await runDisabled()) && /parallel branches are not supported inside a workflow with a Loop/.test(await hint()), await hint());
+await fresh();
+await addAgent("Tester", "x");
+await click(".toolbar > button:nth-last-child(3)"); await sleep(1500);   // + Add IF (if-1)
+await connect([["agent-1", "if-1"], ["agent-2", "if-1"], ["requirements", "agent-3"]]);
+check("an IF node with two inputs is rejected", (await runDisabled()) && /IF 1 has more than one input/.test(await hint()), await hint());
+await fresh();
+await addAgent("Tester", "x");
+await connect([["requirements", "agent-2"], ["requirements", "agent-3"], ["agent-3", "agent-2"]]);
+check("(setup) Requirements fanning out to several agents plus a merge is valid", !(await runDisabled()), await hint());
+await run();
+check("Requirements > B and Requirements > C start in parallel; the merge then gets C's output too", (await status("agent-1")) === "Completed" && (await status("agent-2")) === "Completed" && (await status("agent-3")) === "Completed", JSON.stringify([await status("agent-1"), await status("agent-2"), await status("agent-3")]));
+ws.close();

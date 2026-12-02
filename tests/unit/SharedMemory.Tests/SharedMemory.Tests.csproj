@@ -7,8 +7,9 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <!-- the application class under test -->
   <ItemGroup>
-    <ProjectReference Include="..\..\AIOrchestrator.csproj" />
+    <Compile Include="../../../SharedMemory.cs" />
   </ItemGroup>
 
 </Project>

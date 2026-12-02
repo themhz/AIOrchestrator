@@ -154,8 +154,10 @@ Agent.cs                     one `codex exec` run, with every security check
 SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
-tests/AIOrchestrator.Tests   unit/integration tests of the executor with fake agents
-tests/e2e                    browser end-to-end test of Continue Loop and the fake-Codex change it needs
+tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory)
+tests/e2e                    32 browser end-to-end suites and their runners
+tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
+tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README
 LICENSE                      GNU General Public License, version 2
 ```
@@ -165,15 +167,14 @@ LICENSE                      GNU General Public License, version 2
 ## Tests
 
 ```powershell
-dotnet run --project tests/AIOrchestrator.Tests
+dotnet run --project tests/unit/AIOrchestrator.Tests      # unit tests with fake agents: no Codex, no network, no AI requests
+dotnet build -c Release                                   # the e2e suites run the Release build
+.\tests\e2e\run-e2e.ps1 -Test e2e33                       # ONE browser end-to-end suite (here: Continue Loop)
 ```
-runs the executor and history tests with **fake agents**: no Codex, no network, no AI requests, no files written. It exits with a
-non-zero code if a check fails.
-
-The browser end-to-end suites drive the real page (Microsoft Edge/Chrome over the DevTools Protocol) against a **fake Codex**
-on the `PATH`, so they never make AI requests. [`tests/e2e`](tests/e2e) contains the Continue Loop suite
-(`e2e33-continue-loop.mjs`) and the `STUBAPPROVEAT` directive it adds to the fake Codex (`stub-exec.mjs`). The runner script
-and the rest of the fake Codex are not part of this repository yet.
+The browser end-to-end suites drive the real page (Microsoft Edge/Chrome over the DevTools Protocol) against a **fake Codex** on
+the `PATH`, so they never make AI requests and never touch your workflows or history. A full regression
+(`.\tests\e2e\run-all.ps1`) takes about 40–60 minutes: run the suites that touch your change instead. Tests that use the *real*
+Codex exist too, but only run if you opt in explicitly. See [`tests/README.md`](tests/README.md) for everything.
 
 ---
 
@@ -187,9 +188,7 @@ and the rest of the fake Codex are not part of this repository yet.
 
 ## License
 
-AI Orchestrator is free software, released under the **GNU General Public License version 2 or later** (`GPL-2.0-or-later`),
-the same license as [Joomla!](https://www.joomla.org/about-joomla/the-project/license.html). The full text of version 2 is in
-[`LICENSE`](LICENSE).
+AI Orchestrator is free software, released under the **GNU General Public License version 2 or later** (`GPL-2.0-or-later`).
 
 ```
 AI Orchestrator

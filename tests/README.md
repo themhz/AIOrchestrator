@@ -1,0 +1,158 @@
+# Tests
+
+Everything that tests AI Orchestrator lives here. **The default is always the fake Codex**: no AI request, no network, no changes
+to your real workflows, history or Codex configuration. Tests that use the **real** Codex are in [`live/`](live) and only run when
+you opt in explicitly.
+
+```
+tests/
+├── README.md              this file
+├── unit/                  .NET console tests (no browser, no Codex)
+│   ├── AIOrchestrator.Tests/   executor + history: retry, Continue Loop, limits (fake agents)
+│   └── SharedMemory.Tests/     shared memory: validation, limits, thread safety
+├── e2e/                   browser end-to-end suites (Node.js) + runners
+│   ├── run-e2e.ps1             run ONE suite
+│   ├── run-all.ps1             FULL REGRESSION (all suites, one after the other)
+│   ├── e2e.mjs, e2e2.mjs … e2e33.mjs
+│   ├── mock/                   mock MCP servers (stdio and HTTP) used by the MCP suites
+│   ├── CATALOG.md              what every suite covers (generated: node tests/e2e/make-catalog.mjs)
+│   └── make-catalog.mjs
+├── fake-codex/            the fake `codex` CLI the e2e suites run the app against (codex.cmd, exec/app-server/mcp stubs)
+├── live/                  OPT-IN tests with the REAL Codex (see "Live tests")
+└── .work/                 created by the runners: logs, throw-away workflows/history, browser profiles. Git-ignored; safe to delete.
+```
+
+## Requirements
+
+- Windows, the [.NET 10 SDK](https://dotnet.microsoft.com/download) and [Node.js](https://nodejs.org/) 22 or newer
+  (the suites use the built-in `fetch` and `WebSocket`; there is nothing to `npm install`).
+- Microsoft Edge or Google Chrome (the suites drive it headless through the DevTools protocol). Another Chromium-based browser can be
+  chosen with `$env:AIO_BROWSER = "C:\path\to\browser.exe"`.
+- The e2e runners start the app on **http://localhost:5199** and the browser on DevTools port **9333**. Both ports must be free
+  (stop a running app first); the runner refuses to start otherwise, so it never drives an instance you are using.
+
+All commands below are run from the repository root (the folder that contains `AIOrchestrator.csproj`).
+
+## Unit tests
+
+```powershell
+dotnet run --project tests/unit/AIOrchestrator.Tests     # executor, retry, Continue Loop, history (fake agents)
+dotnet run --project tests/unit/SharedMemory.Tests       # shared memory
+```
+Each prints `PASS`/`ok` and `FAIL` lines and exits with a non-zero code if a check fails. They start no Codex and write no files.
+
+## End-to-end suites (fake Codex)
+
+The suites drive the real page with real mouse events. Each one needs the app **built in Release** (`bin\Release`): either build it
+yourself or add `-Build`.
+
+### Run one suite
+```powershell
+dotnet build -c Release                                   # once, and after changing the app
+.\tests\e2e\run-e2e.ps1 -Test e2e33                       # one suite (Continue Loop)
+.\tests\e2e\run-e2e.ps1 -Test e2e29 -Build                # build first, then run
+.\tests\e2e\run-e2e.ps1 -List                             # the available suites
+```
+The output is one `PASS` / `FAIL` line per check; the script's exit code is 0 when the suite passed. The runner starts the app and a
+headless browser, runs `tests/e2e/<suite>.mjs`, and always stops both again. See [`e2e/CATALOG.md`](e2e/CATALOG.md) for what each
+suite covers; for example:
+
+| Suite | Covers |
+|---|---|
+| `e2e` | canvas smoke test (never clicks Run) |
+| `e2e2`–`e2e4` | agent settings, connections, execution order |
+| `e2e5`, `e2e6` | the Loop node, the IF node |
+| `e2e7`–`e2e13` | MCP servers: panel, add/remove, per-agent selection, tool discovery, activity, per-tool permissions (`e2e8` only prints the panel and takes a screenshot) |
+| `e2e15` | parallel branches |
+| `e2e16`, `e2e17` | saving and loading workflows, the execution history |
+| `e2e18`, `e2e19` | shared memory, agent memory |
+| `e2e20` | token usage and subscription limits |
+| `e2e21`–`e2e23` | Project Workspace and sandbox, project-level MCP configuration, the verified security configuration |
+| `e2e24` | session reuse |
+| `e2e25`, `e2e26` | UTF-8 handling, cost estimates per model |
+| `e2e27`, `e2e28` | Stop, Pause/Resume |
+| `e2e29` | Retry |
+| `e2e30`, `e2e31` | Requirements saved with a workflow, model and reasoning-effort selection |
+| `e2e32` | connector routing and waypoints |
+| `e2e33` | Continue Loop |
+
+To keep a change cheap, run **the suites that touch it**, not everything (a handful of suites takes minutes).
+
+### Full regression
+```powershell
+.\tests\e2e\run-all.ps1 -Build                  # every suite, one after the other
+.\tests\e2e\run-all.ps1 -Only e2e29,e2e33       # a selection, with a summary
+.\tests\e2e\run-all.ps1 -Skip e2e8              # everything except some suites
+```
+The full regression runs all 32 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
+deliberately take a moment to run. A summary goes to `tests/.work/full-regression/summary.txt` with one log per suite; the exit
+code is 0 only if every suite passed. Live tests are never part of it.
+
+### Where the state goes
+The runner writes everything to `tests/.work/` and points the app there with `AIORCHESTRATOR_WORKFLOWS`, `AIORCHESTRATOR_HISTORY`
+and `AIORCHESTRATOR_AGENTMEMORY`, so your real data is never touched. Look there when a suite fails: `stub-calls.log` (every prompt
+the fake agents received), `stub-exec.log`, `stub-args.log`, the history files in `history-test/`, and the screenshots some suites
+take. Delete the folder at any time: `Remove-Item tests\.work -Recurse -Force`.
+
+## The fake Codex
+
+`tests/fake-codex/codex.cmd` is put first on the `PATH` by the runner, so every `codex` call the app makes (`login status`,
+`exec`, `mcp list/get/add/remove`, `app-server`) is answered by the stubs in that folder. The prompt of a fake agent is its
+instructions, and **directives** in the instructions steer what it does:
+
+| Directive (own line in the agent's instructions) | Effect |
+|---|---|
+| `STUBFINAL <text>` | the final response of the agent |
+| `STUBAPPROVEAT <n>` | a reviewer: rejects (`review #<run>`) until its n-th run, then approves (`{"approved": true}`) |
+| `STUBUSAGE <in> <cached> <out>` / `STUBNOUSAGE` | the token usage reported (repeatable: one turn each) / none |
+| `STUBFAILN <n>` / `STUBFAILRESUME <n>` | fail the first n runs / the first n *resumed* runs (for Retry) |
+| `STUBERROR <text>` / `STUBSTDERRFAIL <text>` / `STUBNOFINAL` | fail with a Codex error / a stderr message / finish without a final message |
+| `STUBSLEEP <s>` / `STUBHANG <s>` / `STUBHANGRESUME <s>` | be slower / stay busy (for Stop and Pause) / only when resumed |
+| `STUBPARTIAL <text>` / `STUBCHILD` | write a partial message before hanging / start a child process (the whole tree must be stopped) |
+| `STUBTOOL <server> <tool> <s> [fail]` | emit an MCP tool call (name, status, duration) |
+| `STUBWRITE <path> <text>` | simulate the sandbox: write only in `workspace-write` and only inside `--cd` |
+| `STUBNOTHREAD` / `STUBBADTHREAD` / `STUBFORGET` / `STUBRESUMEOTHER` | session edge cases (no id, an invalid id, an unsaved session, a different session on resume) |
+
+Older, simpler markers (`FAILME`, `REVIEW_ALWAYS`, `REVIEW_NEVER`, `REVIEW_SECOND`, `REVIEW_BAD`) are still understood. The full
+list and the exact behaviour are in the header comments of `fake-codex/exec.mjs` and `fake-codex/appserver.mjs`. The runner sets the
+`STUB*` environment variables (log and state files under `tests/.work/`) that the suites read to check what the app asked for.
+
+## Live tests (opt-in)
+
+These use the **real** Codex CLI with **your** ChatGPT login. Some make **real AI requests that count against your usage**.
+They refuse to run unless you opt in explicitly:
+
+```powershell
+$env:AIORCHESTRATOR_LIVE_TESTS = "1"
+.\tests\live\run-live.ps1 -Test resume              # 2 real AI requests: a new session, then `codex exec resume`
+.\tests\live\run-live.ps1 -Test sandbox             # real AI requests: the sandbox modes of the real Codex
+.\tests\live\run-live.ps1 -Test e2e14               # browser test: a real agent run with a temporary local MCP server
+.\tests\live\run-live.ps1 -Test mcp-permissions     # read-only `codex mcp list/get` (no AI request)
+.\tests\live\run-live.ps1 -Test security-verify     # read-only `codex mcp` + `app-server config/read` (no AI request)
+```
+Without `AIORCHESTRATOR_LIVE_TESTS=1` every one of them exits immediately with an explanation (the .NET programs check it too, so
+`dotnet run --project tests/live/LiveResume` is refused as well). They work in disposable folders under `tests/.work/live` and never
+need to be part of a normal change. `run-e2e.ps1 -Real` (the real `codex` on the PATH for a normal suite) needs the same opt-in.
+
+## Writing a new suite
+
+1. Copy the closest existing suite (`e2e33.mjs` is a good template: it has the helpers for clicking, typing, loading a workflow
+   from a file, running it and reading the fake Codex's logs) and keep its header (the helper block before the first scenario).
+2. Describe the workflow as a JSON file in `process.env.AIORCHESTRATOR_WORKFLOWS`, load it through the UI, press Run, then assert
+   with `check("what must be true", condition, "details")`; a failed check sets the exit code.
+3. Steer the fake agents with directives (above) and assert on what the app did by reading the stub logs.
+4. Run it with `run-e2e.ps1 -Test <name>` and regenerate the catalog: `node tests/e2e/make-catalog.mjs`.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `Port 5199 or 9333 is already in use` | stop the running app / browser (`Get-NetTCPConnection -LocalPort 5199,9333` shows who holds them) |
+| `The app is not built in Release` | `dotnet build -c Release` or add `-Build` |
+| `No Edge or Chrome found` | set `$env:AIO_BROWSER` to a Chromium-based browser |
+| a suite hangs or fails oddly after an aborted run | stop leftover processes (`Get-Process AIOrchestrator`, headless browsers on port 9333) and delete `tests/.work` |
+
+## What is deliberately not here
+No credentials, no personal data, no recorded executions: the history and workflow folders the suites use are created fresh in
+`tests/.work` on every run. The values that look like secrets in the suites (`sk-leak-check`, `tok-abc123`) are fake canaries that
+the tests use to prove that the app never leaks them.

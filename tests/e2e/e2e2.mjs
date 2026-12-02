@@ -1,0 +1,101 @@
+const target = await (await fetch("http://localhost:9333/json")).json();
+const ws = new WebSocket(target.find(t => t.type === "page").webSocketDebuggerUrl);
+await new Promise(r => (ws.onopen = r));
+let id = 0; const pending = new Map();
+ws.onmessage = m => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
+const send = (method, params = {}) => new Promise(r => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+const ev = async expr => (await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true })).result.result.value;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const q = s => JSON.stringify(s);
+const center = sel => ev(`(()=>{const r=document.querySelector(${q(sel)}).getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+const mouse = (type, x, y, clickCount = 1) => send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount, buttons: type === "mouseReleased" ? 0 : 1 });
+const click = async sel => { const {x,y} = await center(sel); await mouse("mouseMoved", x, y); await mouse("mousePressed", x, y); await mouse("mouseReleased", x, y); await sleep(400); };
+const dblclick = async (sel, dx = 0) => { const {x,y} = await center(sel); await mouse("mouseMoved", x + dx, y);
+  await mouse("mousePressed", x + dx, y, 1); await mouse("mouseReleased", x + dx, y, 1);
+  await mouse("mousePressed", x + dx, y, 2); await mouse("mouseReleased", x + dx, y, 2); await sleep(400); };
+const type = async (sel, text) => { await ev(`(()=>{const e=document.querySelector(${q(sel)});e.value=${q(text)};e.dispatchEvent(new Event('input',{bubbles:true}))})()`); await sleep(300); };
+const check = (label, cond, extra) => { console.log((cond ? "PASS" : "FAIL") + "  " + label + (extra ? "  " + extra : "")); if (!cond) process.exitCode = 1; };
+const header = n => ev(`document.querySelector('#node-${n} .node-header span').innerText`);
+const geometry = () => ev(`JSON.stringify({
+  pos:[...document.querySelectorAll('.node')].map(n=>n.id+'@'+n.style.left+','+n.style.top),
+  edges:[...document.querySelectorAll('.edge')].map(e=>e.dataset.from+'->'+e.dataset.to+' '+e.getAttribute('d'))})`).then(JSON.parse);
+const panel = () => ev(`(()=>{const p=document.querySelector('.form-panel');return p?JSON.stringify({title:p.querySelector('h2').innerText,name:p.querySelector('input').value,instr:p.querySelector('textarea').value,submit:p.querySelector('button:not(.secondary)').innerText.trim(),submitDisabled:p.querySelector('button:not(.secondary)').disabled}):null})()`).then(v => v && JSON.parse(v));
+const runDisabled = () => ev(`[...document.querySelectorAll('#node-requirements button')].find(b=>b.innerText.trim().startsWith('Run')).disabled`);
+const isRunning = () => ev(`[...document.querySelectorAll('#node-requirements button')].some(b=>b.innerText.includes('Running'))`);
+
+await send("Page.enable");
+await send("Emulation.setDeviceMetricsOverride", { width: 1300, height: 900, deviceScaleFactor: 1, mobile: false });
+await send("Page.navigate", { url: "http://localhost:5199/" });
+await sleep(4000);
+
+console.log("-- A: double-click opens settings, Cancel discards");
+await dblclick("#node-agent-1 .node-header span");
+let p = await panel();
+check("double-click on header opens Agent Settings", p?.title === "Agent Settings" && p.submit === "Save", JSON.stringify(p));
+check("form is prefilled with the agent's name and instructions", p?.name === "Architect" && p.instr.startsWith("You are a Software Architect"));
+await type(".form-panel input", "Throwaway");
+await click(".form-panel button.secondary");
+check("Cancel closes the form", (await panel()) === null);
+check("Cancel left the node unchanged", (await header("agent-1")) === "Architect Agent");
+
+console.log("-- B: settings button, Save updates node in place (position + connections kept)");
+const h = await center("#node-agent-1 .node-header span");
+await mouse("mouseMoved", h.x + 100, h.y); await mouse("mousePressed", h.x + 100, h.y);
+await mouse("mouseMoved", h.x + 100, h.y + 90); await mouse("mouseMoved", h.x + 100, h.y + 150); await mouse("mouseReleased", h.x + 100, h.y + 150);
+await sleep(300);
+const before = await geometry();
+check("setup: Architect node was dragged", before.pos.find(x => x.startsWith("node-agent-1")) !== "node-agent-1@460px,100px", before.pos.join(" "));
+await click("#node-agent-1 button.settings");
+p = await panel();
+check("settings button opens Agent Settings for that node", p?.title === "Agent Settings" && p.name === "Architect");
+await type(".form-panel input", "Reviewer");
+await type(".form-panel textarea", "You are a strict code reviewer.");
+await click(".form-panel button:not(.secondary)");
+const after = await geometry();
+check("Save closes the form", (await panel()) === null);
+check("node shows the new name", (await header("agent-1")) === "Reviewer Agent");
+check("node tooltip shows the new instructions", await ev(`document.querySelector('#node-agent-1 .node-header').title`) === "You are a strict code reviewer.");
+check("position unchanged by Save", JSON.stringify(before.pos) === JSON.stringify(after.pos));
+check("connections unchanged by Save", JSON.stringify(before.edges) === JSON.stringify(after.edges));
+check("same number of nodes (edited, not re-created)", after.pos.length === 3);
+await type("#node-requirements textarea", "build a todo app");
+// Agents are no longer recognised by their name (dynamic agent naming, dataflow graph): a renamed agent is still a supported workflow.
+check("renamed away from Architect => workflow still supported: Run enabled, no unsupported-workflow hint", !(await runDisabled()) && !(await ev(`!!document.querySelector('.hint')`)));
+
+console.log("-- C: blank fields cannot be saved");
+await dblclick("#node-agent-1 .node-header span");
+await type(".form-panel input", "   ");
+check("Save disabled when name is blank", (await panel()).submitDisabled);
+await type(".form-panel input", "Architect");
+await type(".form-panel textarea", "You are a STRICT architect.");
+check("Save enabled when both fields are filled", !(await panel()).submitDisabled);
+await click(".form-panel button:not(.secondary)");
+check("renamed back to Architect => Run enabled", !(await runDisabled()));
+
+console.log("-- D: modal form: backdrop click cancels, nothing behind it is reachable");
+await click("#node-agent-2 button.settings");
+check("form open for Developer", (await panel())?.name === "Developer");
+check("form is centered in the viewport", await ev(`(()=>{const r=document.querySelector(".form-panel").getBoundingClientRect();return Math.abs(r.left+r.width/2-innerWidth/2)<2&&Math.abs(r.top+r.height/2-innerHeight/2)<2})()`));
+await mouse("mouseMoved", 30, 500); await mouse("mousePressed", 30, 500); await mouse("mouseReleased", 30, 500); await sleep(400);
+check("clicking the backdrop cancels the form", (await panel()) === null);
+check("Developer unchanged", (await header("agent-2")) === "Developer Agent");
+
+console.log("-- E: editing is disabled while the workflow runs (stub codex, no AI)");
+await click("#node-requirements button:not(.icon)");
+await sleep(600);
+check("Run button reads Running and is disabled", await ev(`[...document.querySelectorAll('#node-requirements button')].some(b=>b.innerText.includes('Running')&&b.disabled)`));
+check("settings buttons disabled while running", await ev(`[...document.querySelectorAll('button.settings')].every(b=>b.disabled)`));
+check("delete buttons disabled while running", await ev(`[...document.querySelectorAll('button.delete')].every(b=>b.disabled)`));
+check("+ Add Agent disabled while running", await ev(`document.querySelector('.toolbar > button:last-child').disabled`));
+await dblclick("#node-agent-1 .node-header span");
+check("double-click does NOT open settings while running", (await panel()) === null);
+for (let i = 0; i < 40 && await isRunning(); i++) await sleep(500);
+const arch = await ev(`document.querySelector('#node-agent-1 pre').innerText`);
+const dev = await ev(`document.querySelector('#node-agent-2 pre').innerText`);
+check("run finished; buttons re-enabled", (await ev(`[...document.querySelectorAll('button.settings')].every(b=>!b.disabled)`)) && !(await runDisabled()));
+check("Architect was sent the EDITED instructions + requirements", arch.includes("You are a STRICT architect.") && arch.includes("build a todo app"), JSON.stringify(arch.slice(0, 200)));
+check("codex exec used the read-only sandbox", arch.includes("--sandbox read-only"));
+check("Developer got requirements + Architect output", dev.includes("build a todo app") && dev.includes("[stub] args:"));
+await dblclick("#node-agent-1 .node-header span");
+check("settings open again after the run", (await panel())?.title === "Agent Settings");
+ws.close();
