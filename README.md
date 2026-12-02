@@ -10,6 +10,26 @@ Nothing leaves your machine except what Codex itself sends: the app has no datab
 
 ---
 
+## Screenshots
+
+**A finished run.** Requirements → Architect → Loop → Developer → Reviewer → IF. The reviewer approved on the second iteration;
+every agent shows its status, session, tokens, time, model and estimated cost.
+
+![A finished workflow run](docs/screenshots/workflow-run.png)
+
+**Continue Loop.** The loop used all of its iterations without approval. *Continue Loop* adds more and goes on from the last
+Reviewer feedback; the Architect and everything completed are not repeated.
+
+![The loop reached its maximum: Continue Loop is offered](docs/screenshots/continue-loop.png)
+
+**Execution History.** The same execution after it was continued: one record, with every step, iteration and the cost of all runs.
+
+![Execution history of a continued loop](docs/screenshots/execution-history.png)
+
+> The screenshots were taken with a **fake Codex** (no AI requests were made), so the agents' answers are canned text.
+
+---
+
 ## Features
 
 ### Visual workflow canvas
@@ -136,6 +156,8 @@ ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        loc
 wwwroot/                     app.css and canvas.js
 tests/AIOrchestrator.Tests   unit/integration tests of the executor with fake agents
 tests/e2e                    browser end-to-end test of Continue Loop and the fake-Codex change it needs
+docs/screenshots             the images used in this README
+LICENSE                      GNU General Public License, version 2
 ```
 
 ---
@@ -164,4 +186,20 @@ and the rest of the fake Codex are not part of this repository yet.
 - Adding or removing an MCP server changes the **shared** Codex configuration (all Codex sessions on this machine).
 
 ## License
-No license has been chosen yet. Until one is added, all rights are reserved by the author.
+
+AI Orchestrator is free software, released under the **GNU General Public License version 2 or later** (`GPL-2.0-or-later`),
+the same license as [Joomla!](https://www.joomla.org/about-joomla/the-project/license.html). The full text of version 2 is in
+[`LICENSE`](LICENSE).
+
+```
+AI Orchestrator
+Copyright (C) 2026 AI Orchestrator contributors
+
+This program is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License
+as published by the Free Software Foundation; either version 2 of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty
+of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+```
+
+OpenAI Codex CLI is a separate program with its own license and terms; it is not part of, or distributed with, this project.
