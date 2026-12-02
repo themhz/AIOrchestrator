@@ -1,4 +1,5 @@
 @page "/"
+@using System.Globalization
 @implements IDisposable
 @inject IJSRuntime JS
 
@@ -68,7 +69,7 @@
                 <button class="secondary retry-btn" @onclick="RetryAsync" disabled="@(!RetryAvailable)" title="Run the failed agents again and continue the workflow">Retry</button>
                 @* Pause: running agents finish, nothing new starts (Pausing, then Paused). Resume continues where it stopped. *@
                 <button class="secondary pause-btn" @onclick="PauseRun" disabled="@(!running || stopping || pauseState != PauseState.Running)" title="Let the running agents finish, then wait">Pause</button>
-                <button class="secondary resume-btn" @onclick="ResumeRun" disabled="@(!running || stopping || pauseState == PauseState.Running)" title="Continue the paused workflow">Resume</button>
+                <button class="secondary resume-btn" @onclick="ResumeRun" disabled="@(!running || stopping || pauseState == PauseState.Running || BudgetGate() is not null)" title="Continue the paused workflow">Resume</button>
                 @* Stop: cancels the running execution (only the Codex processes it started); partial results stay *@
                 <button class="secondary stop-btn" @onclick="StopRun" disabled="@(!running || stopping)" title="Stop the running workflow">@(stopping ? "Stopping…" : "Stop")</button>
             </div>
@@ -87,7 +88,11 @@
             }
             @if (running && pauseState != PauseState.Running)
             {
-                <div class="run-state run-state-@pauseState.ToString().ToLowerInvariant()">@(pauseState == PauseState.Pausing ? "Pausing…" : "Paused")</div>
+                <div class="run-state run-state-@pauseState.ToString().ToLowerInvariant()">@(pauseState == PauseState.Pausing ? "Pausing…" : "Paused")@(pauseReason is null ? "" : " by the budget")</div>
+                @if (pauseReason is not null)
+                {
+                    <p class="hint budget-paused">@pauseReason Nothing new starts; raise the budget (or turn it off if the cost is unknown) and press Resume.</p>
+                }
             }
             @if (graphError is not null)
             {
@@ -98,6 +103,8 @@
                 @* Token usage of the whole workflow (all agents, all loop iterations and parallel branches) *@
                 <div class="wf-usage"><span class="usage-label">Workflow</span>@UsageView((workflowUsage, runWallMs is { } wall ? FormatDuration(TimeSpan.FromMilliseconds(wall)) : "running…"))@CostView(workflowUsage)<p class="cost-note">Estimates only: not your actual subscription charges.</p></div>
             }
+            @* Usage budget: optional, per execution, saved with the workflow; it can be raised while the execution waits *@
+            @BudgetView
         </div>
         <span class="port out"></span>
     </div>
@@ -456,6 +463,10 @@
                     <p class="mcp-meta hist-retries">Retries: @d.RetryCount@(d.RetryUsage is { } ru ? " · tokens of the retry attempts: Input " + Tokens(ru.InputTokens) + ", Cached " + Tokens(ru.CachedInputTokens) + ", Output " + Tokens(ru.OutputTokens) : "")</p>
                 }
                 <div class="hist-cost-total">@CostView(UsageSummary.Of(d.Steps))<p class="cost-note">@CodexPricing.Note</p></div>
+                @if (d.Budget is { } hb)
+                {
+                    <p class="mcp-meta hist-budget">Budget: @(hb.Credits is { } hc ? Credits(hc) + " credits" : "turned off")@(hb.InitialCredits is { } hi && hi != hb.Credits ? " (started with " + Credits(hi) + ")" : "") · used @Credits(hb.ConsumedCredits) credits ≈ $@CodexPricing.FormatUsd(hb.Usd) (estimated) · @hb.State@(hb.Changes > 0 ? " · changed " + hb.Changes + " time(s)" : "")@(hb.Paused > 0 ? " · paused " + hb.Paused + " time(s) by the budget" : "")</p>
+                }
                 @if (d.Error is not null)
                 {
                     <p class="hint hist-error">@d.Error</p>
@@ -642,6 +653,7 @@
                 </div>
                 @* Project Manager and execution: both only start from a click, and both use the agents of this workflow *@
                 <div class="task-pm">
+                    @BudgetView
                     <div class="task-pm-row">
                         <label class="task-inline">Reviewer
                             <select class="task-reviewer" value="@(board.ReviewerAgentId ?? "")" @onchange="SetReviewer" disabled="@running" title="Every finished task is reviewed by this agent. It cannot be assigned tasks.">
@@ -664,6 +676,7 @@
                         </label>
                         <button class="task-plan" @onclick="PlanTasksAsync" disabled="@(PlanBlockedBy(out _))" title="Ask the Project Manager agent to propose tasks (a Codex run). What it proposes is validated before anything is added.">Generate tasks</button>
                         <button class="task-run" @onclick="RunTasksAsync" disabled="@(RunTasksBlocker() is not null)" title="Run the tasks with their agents, in order of their dependencies, and review each one">Run tasks</button>
+                        <button class="secondary task-resume" @onclick="ResumeRun" disabled="@(!running || stopping || pauseState == PauseState.Running || BudgetGate() is not null)" title="Go on after the budget was raised">Resume</button>
                         <button class="secondary task-stop" @onclick="StopRun" disabled="@(!running || stopping)">@(stopping ? "Stopping…" : "Stop")</button>
                     </div>
                     @if (!running && RunTasksBlocker() is { } blocker)
@@ -674,7 +687,7 @@
                     {
                         var liveLog = taskNowAgent is null ? pmLive : nodes.FirstOrDefault(n => n.Id == taskNowAgent)?.Live;
                         var liveCurrent = liveLog?.Current;
-                        <p class="task-running"><span class="task-phase">@taskPhase</span>@if (liveCurrent is not null) { <span class="task-now"> Now: @ActivityText.Describe(liveCurrent)</span> }</p>
+                        <p class="task-running"><span class="task-phase">@(pauseState == PauseState.Running ? taskPhase : (pauseState == PauseState.Pausing ? "Pausing…" : "Paused") + (pauseReason is null ? "" : " by the budget"))</span>@if (liveCurrent is not null) { <span class="task-now"> Now: @ActivityText.Describe(liveCurrent)</span> }</p>
                     }
                     @foreach (var line in taskReport)
                     {
@@ -1454,6 +1467,38 @@
         <span class="u-time" title="Execution duration">@x.Time</span>
     </div>;
 
+    // The usage budget: its field, the progress bar and the numbers. Everything here is an estimate, and the note says so.
+    private RenderFragment BudgetView => @<div class="budget">
+        @{ var b = BudgetNow; }
+        <div class="budget-head">
+            <span class="usage-label">Budget</span>
+            <label class="inline">credits <input class="budget-input" @key="budgetEpoch" value="@BudgetText" placeholder="no budget" inputmode="decimal" maxlength="12" @onchange="SetBudget"
+                   title="An optional budget in credits for one execution (estimated). Leave it empty for none. It can be raised while the execution waits." /></label>
+            @if (budgetError is not null) { <span class="hint budget-error">@budgetError</span> }
+        </div>
+        @if (b.State != BudgetState.Off)
+        {
+            <div class="budget-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="@b.BarPercent.ToString("0", CultureInfo.InvariantCulture)">
+                <div class="budget-fill budget-fill-@b.State.ToString().ToLowerInvariant()" style="width:@(b.BarPercent.ToString("0.#", CultureInfo.InvariantCulture))%"></div>
+            </div>
+            <div class="budget-numbers">
+                <span class="budget-consumed">Consumed <b>@Credits(b.Consumed)</b> credits (@b.Percent.ToString("0", CultureInfo.InvariantCulture)%)</span>
+                @if (b.Over is { } over) { <span class="budget-remaining budget-over">Over the budget by @Credits(over) credits</span> }
+                else { <span class="budget-remaining">Remaining <b>@Credits(b.Remaining!.Value)</b> credits</span> }
+                <span class="budget-usd">≈ $@CodexPricing.FormatUsd(b.Usd) USD-equivalent of $@CodexPricing.FormatUsd(b.BudgetUsd!.Value)</span>
+            </div>
+            @if (b.State == BudgetState.Reached)
+            {
+                <p class="hint budget-state budget-state-reached">@b.Reason No new agent run starts; the agents that are running finish. Raise the budget and press Resume.</p>
+            }
+            else if (b.State == BudgetState.Unknown)
+            {
+                <p class="hint budget-state budget-state-unknown">@b.Reason Scheduling is paused: turn the budget off (empty the field) to go on.</p>
+            }
+        }
+        <p class="cost-note budget-note">The budget is an estimate (tokens reported by Codex x the public price list), not your subscription charge. Agents that are already running when it is reached finish, and agents started together may overrun it, so the real use can exceed the budget.</p>
+    </div>;
+
     // The model / reasoning effort / speed Codex used, and the ESTIMATED cost (tokens x the official Codex price list). An estimate, never a charge.
     private RenderFragment<UsageSummary> CostView => u => @<div class="cost-block">
         <div class="model-info" title="From Codex's effective configuration for the run">@(u.Models is { Count: > 0 } && u.Models.Any(m => m != "Not available") ? "Model " + string.Join("; ", u.Models) : "Model: Not available")</div>
@@ -1567,9 +1612,8 @@
         string? runError = null;
         using var cts = runCts = new CancellationTokenSource();
         stopping = false;
-        var pause = pauseCtl = new PauseControl();
-        pauseState = PauseState.Running;
-        pause.Changed += state => { pauseState = state; _ = InvokeAsync(StateHasChanged); };
+        UseBudget(recorder); // the budget counts everything this execution has used so far (also across Retry / Continue Loop)
+        var pause = NewPause(recorder);
         // Refreshes the elapsed time of tool calls that are still running.
         using var tick = new System.Threading.Timer(_ => { if (anyToolRunning || anyAgentRunning) _ = InvokeAsync(StateHasChanged); }, null, 500, 500);
         try
@@ -1640,7 +1684,7 @@
             var cancelled = cts.IsCancellationRequested;
             running = false;
             (runCts, stopping) = (null, false);
-            (pauseCtl, pauseState) = (null, PauseState.Running);
+            (pauseCtl, pauseState, pauseReason) = (null, PauseState.Running, null);
             if (cancelled) // a tool call that was still in progress when the run was stopped did not finish
             {
                 foreach (var n in nodes)

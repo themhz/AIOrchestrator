@@ -82,6 +82,7 @@ public partial class Home
         }));
         file.Workspace = workspace; // the Project Workspace belongs to the workflow
         file.Requirements = requirements; // and so do the Requirements: a change of the text is an unsaved change
+        file.BudgetCredits = budgetCredits;   // and the optional usage budget
         // Only the initial memory is part of the design; what a run writes to its own memory is never saved here.
         if (initialMemory.Count > 0) file.Memory = initialMemory.Snapshot().ToDictionary(e => e.Key, e => e.Value);
         return file;
@@ -114,6 +115,7 @@ public partial class Home
         initialMemory = new SharedMemory(file.Memory);
         requirements = file.Requirements ?? ""; // a file saved before the Requirements were stored has none: the editor is cleared, never left with the previous workflow's text
         workspace = file.Workspace;
+        budgetSetting = new BudgetSetting(file.BudgetCredits);
         RecheckWorkspace(); // the folder may be gone: shown, and Run stays disabled until another one is chosen
         nextId = NextNumber(nodes.Select(n => n.Id));
         nextIfId = NextNumber(ifNodes.Select(n => n.Id));
@@ -148,6 +150,7 @@ public partial class Home
         (initialMemory, runMemory, memError) = (new SharedMemory(), null, null);
         CloseAgentMemory();
         CloseTasks();
+        (budgetSetting, budgetSteps, budgetRecorder, budgetError, pauseReason) = (new BudgetSetting(null), null, null, null, null);
         taskCtx = null; // another workflow: its tasks have their own execution
         (taskReport, taskReportIsError) = ([], false);
         InvalidateRetry(); // another workflow: nothing to retry

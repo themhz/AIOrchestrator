@@ -17,7 +17,15 @@ public partial class Home
         public string? WfName { get; init; }
         public string? Workspace { get; init; }
         public long WallMs { get; set; }
+        public bool Fresh { get; set; } = true;       // no run of the tasks has started in it yet (the Project Manager may already have planned)
     }
+
+    // The execution of the tasks of this workflow, workspace and requirements (a new one when any of them changed). The Project Manager's planning
+    // belongs to it too: its cost counts for the same budget.
+    private TaskExecution EnsureTaskCtx() =>
+        taskCtx is { } c && c.Requirements == requirements && c.WfName == wfName && c.Workspace == workspace
+            ? c
+            : taskCtx = new TaskExecution { Recorder = new ExecutionRecorder(wfName ?? "Untitled", requirements), Sessions = new AgentSessions(), Requirements = requirements, WfName = wfName, Workspace = workspace };
 
     private TaskExecution? taskCtx;
     private string taskPhase = "";                     // what the Project Manager / the runner is doing now
@@ -93,11 +101,20 @@ public partial class Home
         if (PlanBlockedBy(out _)) return;
         RecheckWorkspace();
         if (WorkspaceBlocker() is not null) return;
+        var execution = EnsureTaskCtx();
+        UseBudget(execution.Recorder);
+        if (BudgetGate() is { } budgetReason)
+        {
+            // the Project Manager is an agent run too: it does not start when the budget forbids anything new
+            (taskReport, taskReportIsError) = ([budgetReason + " The Project Manager did not run. Raise the budget (or turn it off) first."], true);
+            return;
+        }
         StartRunState();
         taskPhase = "The Project Manager is planning…";
         pmLive = new ActivityLog();
         pmStartedAt = DateTime.UtcNow;
         var recorder = new ExecutionRecorder(wfName ?? "Untitled", requirements);
+        recorder.NoteBudget(budgetCredits);
         var source = nodes.FirstOrDefault(n => n.Id == PlanSourceId && n.Response.Length > 0);
         var agentList = nodes.Select(n => (n.Id, n.Agent.Name, n.Agent.Instructions)).ToList();
         var prompt = ProjectManager.BuildPrompt(requirements, source?.Agent.Name, source?.Response, agentList, board!.ReviewerAgentId, board.Tasks);
@@ -148,6 +165,7 @@ public partial class Home
             activity(cancelled ? ActivityStatus.Cancelled : ActivityStatus.Interrupted));
         (step.TaskPhase, step.Decision) = ("plan", outcome is { Ok: true } ? $"{outcome.Created.Count} task(s) created, {outcome.Skipped.Count} duplicate(s) skipped" : null);
         recorder.Add(step);
+        execution.Recorder.AddBudgetOnly(step); // its cost counts for the budget of the task execution
 
         running = false;
         (runCts, stopping, taskPhase) = (null, false, "");
@@ -175,24 +193,23 @@ public partial class Home
         RecheckWorkspace();
         if (WorkspaceBlocker() is not null) return;
         var runner = NewTaskRunner();
-        var ctx = taskCtx is { } c && c.Requirements == requirements && c.WfName == wfName && c.Workspace == workspace ? c : null;
+        var ctx = EnsureTaskCtx();
         StartRunState();
-        if (ctx is null)
+        if (ctx.Fresh)
         {
             foreach (var n in nodes) { n.Activity.Clear(); n.Live.Clear(); (n.RunStartedAt, n.RunEndedAt) = (null, null); n.Status = NodeStatus.Idle; n.Response = ""; }
             StartUsage();
-            taskCtx = ctx = new TaskExecution { Recorder = new ExecutionRecorder(wfName ?? "Untitled", requirements), Sessions = new AgentSessions(), Requirements = requirements, WfName = wfName, Workspace = workspace };
+            ctx.Fresh = false;
         }
         else ctx.Recorder.BeginAnotherRun();
+        UseBudget(ctx.Recorder); // everything the execution has used so far counts, also what an earlier run and the planning used
         var recorder = ctx.Recorder;
         taskPhase = "Running the tasks…";
         var clock = System.Diagnostics.Stopwatch.StartNew();
         TaskRunner.Summary? summary = null;
         string? runError = null;
         using var cts = runCts = new CancellationTokenSource();
-        var pause = pauseCtl = new PauseControl();
-        pauseState = PauseState.Running;
-        pause.Changed += state => { pauseState = state; _ = InvokeAsync(StateHasChanged); };
+        var pause = NewPause(recorder);
         using var tick = new System.Threading.Timer(_ => { if (anyToolRunning || anyAgentRunning) _ = InvokeAsync(StateHasChanged); }, null, 500, 500);
         try
         {
@@ -248,7 +265,7 @@ public partial class Home
             var cancelled = cts.IsCancellationRequested;
             running = false;
             (runCts, stopping, taskPhase, taskNowAgent) = (null, false, "", null);
-            (pauseCtl, pauseState) = (null, PauseState.Running);
+            (pauseCtl, pauseState, pauseReason) = (null, PauseState.Running, null);
             if (cancelled)
             {
                 foreach (var n in nodes) { n.Live.CloseRunning(ActivityStatus.Cancelled, DateTime.UtcNow); if (n.RunStartedAt is not null) n.RunEndedAt ??= DateTime.UtcNow; }

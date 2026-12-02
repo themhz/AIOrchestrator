@@ -209,7 +209,9 @@ const err = /^STUBERROR (.*)$/m.exec(instr);
 if (err) { emit({ type: "error", message: err[1] }); emit({ type: "turn.failed", error: { message: err[1] } }); process.exit(1); }
 if (!instr.includes("STUBNOFINAL")) emit({ type: "item.completed", item: { id: "item_m", type: "agent_message", text: final } });
 // STUBUSAGE <input> <cached> <output> (repeatable: one turn.completed each); STUBNOUSAGE: report nothing; default 1/0/1
-const turns = [...instr.matchAll(/^STUBUSAGE (\d+) (\d+) (\d+)\s*$/gm)];
+// The Project Manager has no directives of its own: its usage comes from the file <STUBPMFILE>.usage ("<input> <cached> <output>") when a test writes one.
+const pmUsage = pmFile !== null && fs.existsSync(process.env.STUBPMFILE + ".usage") ? /(\d+) (\d+) (\d+)/.exec(fs.readFileSync(process.env.STUBPMFILE + ".usage", "utf8")) : null;
+const turns = pmUsage ? [pmUsage] : [...instr.matchAll(/^STUBUSAGE (\d+) (\d+) (\d+)\s*$/gm)];
 if (instr.includes("STUBNOUSAGE")) emit({ type: "turn.completed" });
 else if (turns.length === 0) emit({ type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } });
 else for (const t of turns) emit({ type: "turn.completed", usage: { input_tokens: +t[1], cached_input_tokens: +t[2], output_tokens: +t[3] } });

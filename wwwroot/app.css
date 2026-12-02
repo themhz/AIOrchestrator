@@ -357,3 +357,20 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .task-now { color: #9aa4b2; }
 .task-feedback, .task-note-text { color: #f0c674; }
 .hist-task { margin-left: 6px; }
+
+/* Usage budget */
+.budget { margin: 8px 0 0; padding: 8px; background: #181b20; border: 1px solid #2a2f36; border-radius: 8px; font-size: .8rem; }
+.budget-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.budget-head label.inline { display: inline-flex; align-items: center; gap: 6px; margin: 0; color: #c9d1d9; }
+.budget-input { width: 110px; margin: 0; padding: 4px 6px; }
+.budget-bar { height: 10px; margin: 8px 0 6px; background: #2a2f36; border-radius: 999px; overflow: hidden; }
+.budget-fill { height: 100%; background: #3fb950; transition: width .3s; }
+.budget-fill-reached { background: #f85149; }
+.budget-fill-unknown { background: #f0c674; }
+.budget-numbers { display: flex; flex-wrap: wrap; gap: 4px 14px; color: #c9d1d9; }
+.budget-over { color: #f85149; }
+.budget-state { margin: 6px 0 0; }
+.budget-note { margin: 6px 0 0; }
+.budget-error { margin: 0; }
+.budget-paused { margin: 6px 0 0; }
+.hist-budget { margin: 4px 0; }

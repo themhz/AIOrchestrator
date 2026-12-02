@@ -24,6 +24,7 @@ public sealed class ExecutionRecord
     public TokenUsage? RetryUsage { get; set; }   // tokens spent by the retry attempts (they are part of Usage too)
     public long? DurationMs { get; set; }         // time the execution was really running (the waiting between a failure and a retry is not counted)
     public TotalCost? Cost { get; set; }          // ESTIMATED cost of the runs that could be priced (never an actual charge); null: none could be priced
+    public BudgetRecord? Budget { get; set; }     // the usage budget of the execution and what it used (absent: no budget was ever set)
 
     private static readonly JsonSerializerOptions WriteOptions = new()
     {
@@ -126,6 +127,39 @@ public sealed class ExecutionRecorder(string workflow, string requirements)
     public int RetryCount { get; private set; }
     public int ContinueCount { get; private set; }
 
+    // ---- Usage Budget (see UsageBudget.cs) ----
+    // Steps that count for the budget of this execution without being listed in its record: the Project Manager's planning, which has a record of its own.
+    private readonly List<StepRecord> budgetExtra = [];
+    private bool budgetNoted;
+    private double? budgetInitial, budgetCurrent;
+    private int budgetChanges, budgetPauses;
+    private string? budgetReason;
+
+    public void AddBudgetOnly(StepRecord step) { lock (gate) budgetExtra.Add(step); }
+
+    // Every step that counts for the budget (a copy).
+    public List<StepRecord> BudgetSteps() { lock (gate) return [.. steps, .. budgetExtra]; }
+
+    // The budget now in force (null = none). Called when a run starts and whenever the user changes it: the first value is the initial one.
+    public void NoteBudget(double? credits)
+    {
+        lock (gate)
+        {
+            if (!budgetNoted) (budgetNoted, budgetInitial, budgetCurrent) = (true, credits, credits);
+            else if (budgetCurrent != credits) (budgetCurrent, budgetChanges) = (credits, budgetChanges + 1);
+        }
+    }
+
+    // The execution paused itself because of the budget.
+    public void NoteBudgetPause(string reason) { lock (gate) (budgetPauses, budgetReason) = (budgetPauses + 1, reason); }
+
+    private BudgetRecord BudgetOf()   // (called with the lock held)
+    {
+        var snap = UsageBudget.Compute(budgetCurrent, [.. steps, .. budgetExtra]);
+        return new BudgetRecord { Credits = budgetCurrent, InitialCredits = budgetInitial, Changes = budgetChanges, ConsumedCredits = snap.Consumed, Usd = snap.Usd,
+            State = snap.State.ToString(), Paused = budgetPauses, LastReason = ExecutionStore.Clean(budgetReason) };
+    }
+
     // The user retries failed agents of this execution: more steps (attempt 2, 3...) are added to the same record.
     public void BeginRetry()
     {
@@ -198,6 +232,7 @@ public sealed class ExecutionRecorder(string workflow, string requirements)
                 Steps = [.. steps],
                 Usage = UsageSummary.Of(steps) is { Reported: true } usage ? usage.Tokens : null,
                 Cost = UsageSummary.Of(steps) is { Priced: > 0 } cost ? new TotalCost(cost.Credits, cost.Usd, cost.Priced, cost.Unpriced, CodexPricing.Note) : null,
+                Budget = budgetInitial is null && budgetCurrent is null ? null : BudgetOf(),
             };
         }
     }

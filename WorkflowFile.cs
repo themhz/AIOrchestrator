@@ -14,6 +14,7 @@ public sealed class WorkflowFile
     public const int MaxRequirements = 50_000;
     public string? Requirements { get; set; }               // the Requirements text (any text: multiline, Unicode). Absent in files saved before it was stored: loading such a file clears the Requirements editor
     public Dictionary<string, string>? Memory { get; set; } // the initial shared memory (each run gets its own copy); absent when empty
+    public double? BudgetCredits { get; set; }              // the optional usage budget of one execution, in credits (absent = none): see UsageBudget.cs
 
     private static readonly JsonSerializerOptions WriteOptions = new()
     {
@@ -94,6 +95,8 @@ public sealed class WorkflowFile
         if (Requirements is { Length: > MaxRequirements }) throw Bad($"The Requirements are longer than {MaxRequirements:N0} characters.");
         if (Workspace is not null && ProjectWorkspace.Check(Workspace) is { } workspaceError) throw Bad($"Project Workspace: {workspaceError}");
         if (Workspace is not null && Workspace != ProjectWorkspace.Normalize(Workspace)) throw Bad("Project Workspace: the path is not in its canonical form.");
+
+        if (UsageBudget.Validate(BudgetCredits) is { } budgetError) throw Bad($"Budget: {budgetError}");
 
         if (Memory is { } memory)
         {

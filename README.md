@@ -94,6 +94,14 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   MCP call *metadata* and the live activity of every agent run). Credentials are redacted; tool arguments and results are never stored.
 - **Usage**: tokens and time per agent and per workflow, and an **estimated** cost from the official Codex price list
   (an estimate only, never an actual charge).
+- **Usage Budget**: an optional budget, in credits, for one execution (empty = none), saved with the workflow and shown with a progress
+  bar: credits consumed, credits remaining and the estimated USD-equivalent. It covers regular workflows, loops, parallel branches, the
+  Project Manager's planning and the task execution. When the budget is reached the execution **pauses itself**: the agents that are running
+  finish, nothing new starts. Raise the budget (also while it waits) and press *Resume*: nothing that completed is repeated, and the cost
+  keeps adding up across Retry, Continue Loop and the runs of the tasks. While a budget is on and the cost of a finished run cannot be
+  estimated (unknown model or price, no token usage) scheduling pauses too, until the budget is turned off. **It is an estimate**
+  (reported tokens x the public price list, not your subscription charge), and agents that are already running, or started together, can
+  exceed it. The budget and what the execution used are kept in the Execution History.
 - **Usage Limits**: your subscription limits and reset times, read from the official `codex app-server` interface.
 - **MCP Servers**: list, add (by URL) and remove the MCP servers of the Codex configuration, and inspect their tools
   (`tools/list` only: no tool is ever called by this app).
@@ -187,11 +195,12 @@ Agent.cs                     one `codex exec` run, with every security check
 ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, MCP calls and the live agent activity (redaction, limits)
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
+UsageBudget.cs                the usage budget: the arithmetic and the gate that pauses new agent runs (see also PauseControl.cs)
 SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
-tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager)
-tests/e2e                    35 browser end-to-end suites and their runners
+tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget)
+tests/e2e                    36 browser end-to-end suites and their runners
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README
