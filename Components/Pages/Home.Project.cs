@@ -23,6 +23,8 @@ public partial class Home
         (projNotice, projNoticeIsError, projConfirmApprove, projConfirmReset, projPreview, projPreviewError, projGit) = (null, false, false, false, null, null, null);
         LoadBoard();
         if (board is not null) (pjArchitect, pjReviewer, pjDevs) = (board.Project.ArchitectId ?? "", board.ReviewerAgentId ?? "", [.. board.Project.DeveloperIds]);
+        // a project that was interrupted by a restart: its execution (usage, costs, budget) is shown again at once
+        if (!running && taskCtx is null && TryRestoreExecution() is { } restored) UseBudget(restored.Recorder);
         _ = RefreshProjectGitAsync();
         _ = LoadPreviewAsync();
     }
@@ -140,6 +142,8 @@ public partial class Home
         (projNotice, projConfirmApprove, projConfirmReset) = (null, false, false);
         await RunExecutionAsync("Project…", async (ctx, cb, pause, ct) =>
         {
+            board!.Project.ExecutionId = ctx.Recorder.Id;   // so that a restart of the application goes on with THIS execution and history record
+            TaskStore.Save(board);
             ProjectResult result;
             try { result = await NewDirector().RunAsync(cb, ctx.Recorder, ctx.Sessions, pause, ct); }
             catch (Exception ex) when (board is { Project.Status: ProjectStatus.Running })

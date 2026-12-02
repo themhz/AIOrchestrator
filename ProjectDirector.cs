@@ -77,7 +77,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         if (p.Status != ProjectStatus.Running) throw new InvalidOperationException("The project is not started.");
         if (Validate() is { } invalid) throw new InvalidOperationException(invalid);
         // every run is recorded and added to the tokens and cost of its phase (and task)
-        var steps = new AgentStepRunner(cb, step => { recorder.Add(step); board.AddStepUsage(step); }, sessions, pause);
+        var steps = new AgentStepRunner(cb, step => { recorder.Add(step); board.AddStepUsage(step); }, sessions, pause, recorder.MarkRunning);
         var profile = p.Profile;
         var limits = ExecutionProfiles.Limits(profile);
         // the models Codex offers (read-only model/list), to choose reasoning efforts: only asked when an agent of the team has a model set

@@ -427,7 +427,7 @@
                     <div class="wf-row hist-row" @key="info.Id">
                         <span class="hist-time">@FormatTime(info.StartedAt)</span>
                         <span class="hist-wf">@info.Workflow</span>
-                        <span class="status status-@info.Status.ToLowerInvariant() hist-status">@info.Status</span>
+                        <span class="status status-@HistStatus(info.Id, info.Status).ToLowerInvariant() hist-status">@HistStatus(info.Id, info.Status)</span>
                         <span class="mcp-meta hist-dur">@FormatDuration(info.DurationMs is { } listMs ? TimeSpan.FromMilliseconds(listMs) : info.EndedAt - info.StartedAt)</span>
                         <span class="hist-req">@Snippet(info.Requirements)</span>
                         <button class="secondary hist-view" @onclick="() => ShowExecution(info.Id)">View</button>
@@ -441,7 +441,7 @@
                 <div class="hist-actions"><button class="secondary hist-back" @onclick="() => histDetail = null">Back to list</button><button class="secondary hist-close" @onclick="CloseHistory">Close</button></div>
                 <h2>Execution @d.Id</h2>
                 <div class="hist-head">
-                    <span class="status status-@d.Status.ToLowerInvariant() hist-status">@d.Status</span>
+                    <span class="status status-@HistStatus(d.Id, d.Status).ToLowerInvariant() hist-status">@HistStatus(d.Id, d.Status)</span>
                     <span class="hist-wf">@d.Workflow</span>
                     <span class="mcp-meta">@FormatTime(d.StartedAt) → @FormatTime(d.EndedAt) (@FormatDuration(RecordDuration(d)))</span>
                 </div>

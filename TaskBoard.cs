@@ -39,6 +39,7 @@ public sealed class ProjectInfo
     public DateTime? CompletedAt { get; set; }                     // all tasks done and the final review succeeded
     public string? IntegratedCommit { get; set; }                  // the merge commit in the user's branch, after the explicit approval
     public DateTime? IntegratedAt { get; set; }
+    public string? ExecutionId { get; set; }                       // the history record of the project's execution: a restart of the application goes on with it
     public ExecutionProfile Profile { get; set; } = ExecutionProfile.Balanced;          // the token economy of the project (see ExecutionProfiles.cs)
     public Dictionary<string, TaskCost> PhaseCosts { get; set; } = [];                  // tokens and estimated cost per phase (architect, plan, implement, review, final-review)
 }
@@ -457,13 +458,14 @@ public sealed class TaskBoard
     private readonly object usageGate = new();
 
     // Adds a finished agent run to its task (when it belongs to one) and, while a project runs, to its phase. Thread-safe (parallel tasks).
-    public void AddStepUsage(StepRecord s)
+    // anyStatus: also when the project is not running (the runs that a restart found interrupted are accounted for once, when they are restored).
+    public void AddStepUsage(StepRecord s, bool anyStatus = false)
     {
         if (s.Type != "agent") return;
         lock (usageGate)
         {
             if (s.TaskId is { } id && Get(id) is { } t) (t.Cost ??= new TaskCost()).Add(s);
-            if (Project.Status == ProjectStatus.Running && s.TaskPhase is { } phase && ProjectPhaseNames.Contains(phase))
+            if ((anyStatus || Project.Status == ProjectStatus.Running) && s.TaskPhase is { } phase && ProjectPhaseNames.Contains(phase))
             {
                 if (!Project.PhaseCosts.TryGetValue(phase, out var cost)) Project.PhaseCosts[phase] = cost = new TaskCost();
                 cost.Add(s);
@@ -518,7 +520,9 @@ public sealed class TaskBoard
     };
     private static readonly JsonSerializerOptions ReadOptions = new() { PropertyNameCaseInsensitive = true, Converters = { new JsonStringEnumConverter() } };
 
-    public string ToJson() => JsonSerializer.Serialize(new BoardFile { Workflow = Workflow, Workspace = Workspace, NextNumber = NextNumber, ReviewerAgentId = ReviewerAgentId, MaxReviewRounds = MaxReviewRounds,
+    public string ToJson() { lock (usageGate) return ToJsonLocked(); }   // the costs may be updated by parallel tasks meanwhile
+
+    private string ToJsonLocked() => JsonSerializer.Serialize(new BoardFile { Workflow = Workflow, Workspace = Workspace, NextNumber = NextNumber, ReviewerAgentId = ReviewerAgentId, MaxReviewRounds = MaxReviewRounds,
         UseWorktrees = UseWorktrees, ParallelTasks = ParallelTasks, IntegrationBranch = IntegrationBranch, IntegrationPath = IntegrationPath, BaseBranch = BaseBranch, BaseCommit = BaseCommit, Project = Project, Tasks = tasks }, WriteOptions);
 
     // Reads and VALIDATES a stored board (untrusted input): it must belong to this workflow + workspace, and every task and
@@ -572,7 +576,7 @@ public sealed class TaskBoard
         var project = file.Project ?? new ProjectInfo();
         if (!Enum.IsDefined(project.Status) || !Enum.IsDefined(project.Phase) || project.FinalRounds is < 0 or > 10 || (project.Plan?.Length ?? 0) > MaxPlanText + 20 || (project.FinalFeedback?.Length ?? 0) > MaxFeedback + 20
             || (project.Message?.Length ?? 0) > MaxNote + 20 || (project.ArchitectId is not null && !AgentIdPattern.IsMatch(project.ArchitectId)) || (project.TargetBranch is not null && !BaseBranchPattern.IsMatch(project.TargetBranch))
-            || (project.TargetCommit is not null && !CommitPattern.IsMatch(project.TargetCommit)) || (project.IntegratedCommit is not null && !CommitPattern.IsMatch(project.IntegratedCommit)))
+            || (project.TargetCommit is not null && !CommitPattern.IsMatch(project.TargetCommit)) || (project.ExecutionId is not null && ExecutionStore.ValidateId(project.ExecutionId) is not null) || (project.IntegratedCommit is not null && !CommitPattern.IsMatch(project.IntegratedCommit)))
             throw Bad("the project data is invalid.");
         project.DeveloperIds ??= [];
         project.PhaseCosts ??= [];

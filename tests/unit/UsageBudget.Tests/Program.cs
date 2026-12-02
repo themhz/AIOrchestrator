@@ -257,6 +257,70 @@ Console.WriteLine("9. the budget is saved with the workflow");
     Check(Throws(() => WorkflowFile.Parse("{\"version\":1,\"nodes\":[],\"connections\":[],\"budgetCredits\":\"lots\"}")) is InvalidDataException, "a budget that is not a number is refused");
 }
 
+Console.WriteLine("10. persistence across a restart of the application");
+{
+    var saved = new List<ExecutionRecord>();
+    StepRecord Priced(string node, string? task, string phase, double credits) => new() { Type = "agent", NodeId = node, Name = node, TaskId = task, TaskPhase = phase, Status = "Completed", StartedAt = DateTime.UtcNow, Usage = new TokenUsage(400_000, 0, 0), Cost = new RunCost("gpt-6.2-sol", "high", null, credits, credits / 25, null) };
+    var rec = new ExecutionRecorder("flow", "Build it") { AutoSave = r => saved.Add(ExecutionRecord.Parse(r.ToJson())) };
+    rec.NoteBudget(100);
+    rec.Add(Priced("agent-1", null, "architect", 20));
+    var end = rec.MarkRunning(new StepRecord { Type = "agent", NodeId = "agent-2", Name = "Dev", TaskId = "task-1", TaskPhase = "implement", StartedAt = DateTime.UtcNow, Input = "token sk-" + "abcdefghijklmnopqrstuvwxyz123456 inside" });
+    var whileRunning = saved[^1];
+    Check(whileRunning.Status == "Running" && whileRunning.Steps.Count == 1 && whileRunning.Running is { Count: 1 } && whileRunning.Running[0].Status == "Running" && whileRunning.Id == rec.Id, "while it runs the record is saved as Running, with the run that is in progress");
+    Check(!whileRunning.Running![0].Input!.Contains("abcdefghijklmnop"), "a run in progress is saved redacted like any step");
+    Check(whileRunning.Budget is { Credits: 100, InitialCredits: 100 } && Math.Abs(whileRunning.Budget.ConsumedCredits - 20) < 1e-9, "and with its budget and what it used so far");
+    rec.Add(Priced("agent-4", "task-2", "implement", 20));
+    var crashed = saved[^1];   // the application is killed now: task-1's run never ends
+    Check(crashed.Running is { Count: 1 } && crashed.Steps.Count == 2, "the last save before the crash: two finished runs and one in progress");
+
+    // ---- the restart ----
+    var (restored, interrupted) = ExecutionRecorder.Restore(ExecutionRecord.Parse(crashed.ToJson()));
+    Check(restored.Id == crashed.Id && restored.Snapshot().Count == 3 && interrupted.Count == 1, "the SAME execution (history record) goes on: its two steps plus the interrupted run");
+    var lost = interrupted[0];
+    Check(lost.Status == "Interrupted" && lost.Usage is null && lost.Cost is { Credits: null } && lost.TaskId == "task-1" && lost.TaskPhase == "implement" && lost.Error!.Contains("unknown"), "the interrupted run: status Interrupted, usage and cost UNKNOWN (not zero), still tied to its task and phase");
+    Check(restored.BudgetCredits == 100, "the budget limit of the execution is restored");
+    var budget = UsageBudget.Compute(restored.BudgetCredits, restored.BudgetSteps());
+    Check(Math.Abs(budget.Consumed - 40) < 1e-9 && budget.State == BudgetState.Unknown && budget.Unknown == 1, "what it used before the restart still counts (40 credits) and the interrupted run makes the cost unknown: scheduling pauses while a budget is on");
+    Check(UsageBudget.Gate(restored.BudgetCredits, restored.BudgetSteps())!.Contains("not available"), "the gate says so");
+    Check(UsageBudget.Compute(1000, [Priced("a", null, "x", 1), new StepRecord { Type = "agent", Status = "Interrupted" }]).State == BudgetState.Unknown, "any interrupted run is unknown cost, also without usage");
+
+    // ---- accounted for exactly once ----
+    var savedAfter = new List<ExecutionRecord>();
+    restored.AutoSave = r => savedAfter.Add(ExecutionRecord.Parse(r.ToJson()));
+    restored.Checkpoint();
+    Check(savedAfter.Count == 0, "a restored execution is not saved as Running by itself (it is not running)");
+    restored.Checkpoint(force: true);
+    Check(savedAfter[^1].Running is null && savedAfter[^1].Steps.Count(s => s.Status == "Interrupted") == 1, "after the restore the interrupted run is saved as an ordinary step and no run is 'in progress' any more");
+    var (again, interruptedAgain) = ExecutionRecorder.Restore(ExecutionRecord.Parse(savedAfter[^1].ToJson()));
+    Check(interruptedAgain.Count == 0 && again.Snapshot().Count == 3, "a second restart finds nothing new to account for: no run is counted twice");
+    var board = new TaskBoard("flow", null);
+    board.Add(new TaskInput("t", "", TaskPriority.Low, ["x"], [], "agent-2", TaskState.InProgress), null, out var task);
+    board.AddStepUsage(lost, anyStatus: true);
+    Check(task!.Cost is { Runs: 1, Unpriced: 1, Input: 0 } && board.Project.PhaseCosts["implement"] is { Runs: 1, Unpriced: 1 }, "the interrupted run is counted once for its task and phase, as a run that could not be priced");
+
+    // ---- going on ----
+    restored.BeginAnotherRun();
+    restored.Add(Priced("agent-2", "task-1", "implement", 20));
+    var final = restored.Finish();
+    Check(final.Id == crashed.Id && final.Steps.Count == 4 && final.Steps.Count(s => s.TaskId == "task-1") == 2 && final.Status == "Completed" && final.Running is null, "after the continuation the same record holds everything, and it is Completed (an interrupted run is not a failure)");
+    Check(final.Budget is { Credits: 100 } && Math.Abs(final.Budget.ConsumedCredits - 60) < 1e-9 && final.Budget.State == "Unknown", "the budget record: 60 credits known, and Unknown because of the interrupted run");
+    Check(final.DurationMs >= crashed.DurationMs, "the running time goes on from where it was");
+    var afterFinish = savedAfter.Count;
+    restored.Add(Priced("x", null, "approve", 0));
+    Check(savedAfter.Count == afterFinish, "a finished execution is never turned back into 'Running' by a later change");
+    Check(ExecutionRecord.Parse(final.ToJson()).Steps.Count == 4 && !final.ToJson().Contains("\"running\""), "it saves and loads (no runs in progress)");
+
+    // ---- the step runner marks a run while it runs, and ends the mark before the step is recorded ----
+    var marks = new List<string>();
+    var rec2 = new ExecutionRecorder("flow", "R") { AutoSave = r => marks.Add($"save:{r.Running?.Count ?? 0}:{r.Steps.Count}") };
+    var steps = new AgentStepRunner(new StepCallbacks(), s => { marks.Add("record"); rec2.Add(s); }, null, null, rec2.MarkRunning);
+    await steps.RunAsync("agent-1", A("A"), "p", new StepInfo("task-1", "implement"), null, null, CancellationToken.None);
+    Check(marks.SequenceEqual(["save:1:0", "record", "save:0:1"]), "a run is saved as in progress when it starts; when it ends the step replaces it (never both): " + string.Join(" ", marks));
+    marks.Clear();
+    await steps.RunAsync("agent-1", A("B", fail: _ => true), "p", new StepInfo("task-2", "implement"), null, null, CancellationToken.None);
+    Check(marks.SequenceEqual(["save:1:1", "record", "save:0:2"]), "also when the agent fails");
+}
+
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
 

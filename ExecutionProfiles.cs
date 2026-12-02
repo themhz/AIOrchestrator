@@ -138,8 +138,8 @@ public sealed class TaskCost
         if (s.Type != "agent") return;
         Runs++;
         if (s.Usage is { } u) (Input, Cached, Output) = (Input + u.InputTokens, Cached + u.CachedInputTokens, Output + u.OutputTokens);
-        if (s.Cost?.Credits is { } c) Credits += c; else if (s.Usage is not null || s.Status == "Completed") Unpriced++;
+        if (s.Cost?.Credits is { } c) Credits += c; else if (s.Usage is not null || s.Status is "Completed" or "Interrupted") Unpriced++;
     }
 
-    public bool Valid => Input >= 0 && Cached >= 0 && Output >= 0 && Runs >= 0 && Unpriced >= 0 && double.IsFinite(Credits) && Credits >= 0;
+    [System.Text.Json.Serialization.JsonIgnore] public bool Valid => Input >= 0 && Cached >= 0 && Output >= 0 && Runs >= 0 && Unpriced >= 0 && double.IsFinite(Credits) && Credits >= 0;
 }

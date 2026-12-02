@@ -22,10 +22,36 @@ public partial class Home
 
     // The execution of the tasks of this workflow, workspace and requirements (a new one when any of them changed). The Project Manager's planning
     // belongs to it too: its cost counts for the same budget.
-    private TaskExecution EnsureTaskCtx() =>
-        taskCtx is { } c && c.Requirements == requirements && c.WfName == wfName && c.Workspace == workspace
-            ? c
-            : taskCtx = new TaskExecution { Recorder = new ExecutionRecorder(wfName ?? "Untitled", requirements), Sessions = new AgentSessions(), Requirements = requirements, WfName = wfName, Workspace = workspace };
+    private TaskExecution EnsureTaskCtx()
+    {
+        if (taskCtx is { } c && c.Requirements == requirements && c.WfName == wfName && c.Workspace == workspace) return c;
+        if (TryRestoreExecution() is { } restored) return restored;   // after a restart: the project's execution goes on
+        // the execution is saved while it runs (AutoSave): a restart of the application finds its steps, usage, budget and interrupted runs
+        var recorder = new ExecutionRecorder(wfName ?? "Untitled", requirements) { AutoSave = ExecutionStore.Save };
+        return taskCtx = new TaskExecution { Recorder = recorder, Sessions = new AgentSessions(), Requirements = requirements, WfName = wfName, Workspace = workspace };
+    }
+
+    // The execution of an interrupted project, from its history record (the application was restarted): the SAME record goes on, with its steps, tokens, costs,
+    // budget limit and running time. The runs that were in progress when the application stopped are recorded as Interrupted with UNKNOWN usage (never as zero),
+    // and accounted for exactly once: they are saved as ordinary steps before the board is updated, so a second restart does not count them again.
+    // Codex sessions are not restored (the next runs start new ones).
+    private TaskExecution? TryRestoreExecution()
+    {
+        if (board?.Project is not { ExecutionId: { } id, Status: not ProjectStatus.Idle } || wfName is null) return null;
+        ExecutionRecord record;
+        try { record = ExecutionStore.Load(id); }
+        catch (Exception) { return null; }   // the record is gone or damaged: a new execution starts
+        if (record.Workflow != wfName || record.Requirements != (ExecutionStore.Clean(requirements) ?? "")) return null;
+        var (recorder, interrupted) = ExecutionRecorder.Restore(record);
+        recorder.AutoSave = ExecutionStore.Save;
+        if (interrupted.Count > 0) recorder.Checkpoint(force: true);   // the interrupted runs are now ordinary (Interrupted) steps on disk
+        foreach (var step in interrupted) board.AddStepUsage(step, anyStatus: true);
+        if (interrupted.Count > 0) { try { TaskStore.Save(board); } catch (Exception) { } }
+        if (recorder.BudgetCredits is { } credits && credits != budgetCredits) budgetSetting = new BudgetSetting(credits); // the limit of the execution still applies
+        (projNotice, projNoticeIsError) = ($"The execution of this project was restored after a restart of the application (history record {id})" +
+            (interrupted.Count > 0 ? $": {interrupted.Count} agent run(s) were interrupted and their usage is unknown." : "."), false);
+        return taskCtx = new TaskExecution { Recorder = recorder, Sessions = new AgentSessions(), Requirements = requirements, WfName = wfName, Workspace = workspace, WallMs = record.DurationMs ?? 0, Fresh = false };
+    }
 
     private TaskExecution? taskCtx;
     private string taskPhase = "";                     // what the Project Manager / the runner is doing now

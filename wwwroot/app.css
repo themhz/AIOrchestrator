@@ -416,3 +416,6 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .proj-cost-total td { border-top: 1px solid #768390; }
 .task-cost { color: #9aa4b2; }
 .task-deferred { color: #58a6ff; }
+
+/* History: a record whose execution was interrupted by a restart */
+.status-interrupted { background: rgba(240, 198, 116, .2); color: #f0c674; }

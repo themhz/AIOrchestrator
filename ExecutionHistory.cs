@@ -15,7 +15,7 @@ public sealed class ExecutionRecord
     public string Requirements { get; set; } = "";
     public DateTime StartedAt { get; set; }
     public DateTime EndedAt { get; set; }
-    public string Status { get; set; } = "Completed"; // Completed | Failed | Cancelled (stopped by the user)
+    public string Status { get; set; } = "Completed"; // Completed | Failed | Cancelled (stopped by the user) | Running (saved while it runs; "Interrupted" when the application stopped meanwhile)
     public string? Error { get; set; }
     public List<StepRecord> Steps { get; set; } = [];
     public TokenUsage? Usage { get; set; }        // tokens of all agents as reported by Codex (null: none reported). Duration = EndedAt - StartedAt.
@@ -25,6 +25,8 @@ public sealed class ExecutionRecord
     public long? DurationMs { get; set; }         // time the execution was really running (the waiting between a failure and a retry is not counted)
     public TotalCost? Cost { get; set; }          // ESTIMATED cost of the runs that could be priced (never an actual charge); null: none could be priced
     public BudgetRecord? Budget { get; set; }     // the usage budget of the execution and what it used (absent: no budget was ever set)
+    public List<StepRecord>? Running { get; set; }   // while it runs (Status "Running"): the agent runs that have started and not ended - after a crash they are "Interrupted"
+    public List<StepRecord>? BudgetOnly { get; set; } // runs that count for the budget of this execution but have a record of their own (the Project Manager's manual planning)
 
     private static readonly JsonSerializerOptions WriteOptions = new()
     {
@@ -44,6 +46,9 @@ public sealed class ExecutionRecord
             if (record.Version != 1) throw new InvalidDataException($"Unsupported history version {record.Version}.");
             if (ExecutionStore.ValidateId(record.Id) is not null) throw new InvalidDataException("The execution has an invalid id.");
             record.Steps = (record.Steps ?? []).Where(s => s is not null).ToList();
+            record.Running = record.Running?.Where(s => s is not null).Take(100).ToList();
+            record.BudgetOnly = record.BudgetOnly?.Where(s => s is not null).Take(1000).ToList();
+            foreach (var step in (record.Running ?? []).Concat(record.BudgetOnly ?? [])) step.Tools ??= [];
             foreach (var step in record.Steps)
             {
                 step.Tools ??= [];
@@ -116,16 +121,30 @@ public sealed class ToolRecord
 }
 
 // Collects the steps while a workflow runs (branches run concurrently, so every call is thread-safe).
-public sealed class ExecutionRecorder(string workflow, string requirements)
+public sealed class ExecutionRecorder
 {
     private readonly object gate = new();
     private readonly List<StepRecord> steps = [];
-    private readonly DateTime startedAt = DateTime.UtcNow;
-    private string? id;                       // one execution = one record: a retry updates the same one
+    private readonly List<StepRecord> running = [];  // agent runs that have started and not ended (saved too: after a crash they become "Interrupted")
+    private readonly string workflow, requirements;
+    private readonly DateTime startedAt;
+    private readonly string id;                // one execution = one record: a retry, a continuation or a restart updates the same one
     private DateTime attemptStart = DateTime.UtcNow;
     private long runningMs, closedMs;         // time spent running in earlier attempts / up to the last Finish
+    private bool inRun = true;                // between a start (or Begin...) and Finish: only then is the record saved as "Running"
     public int RetryCount { get; private set; }
     public int ContinueCount { get; private set; }
+    public string Id => id;
+
+    // Called with the record as it is now (status "Running") after every change: the execution is on disk while it runs, so that a restart of the
+    // application finds its steps, usage, budget and the runs that were interrupted. Exceptions of the callback are ignored (history never stops a run).
+    public Action<ExecutionRecord>? AutoSave { get; set; }
+
+    public ExecutionRecorder(string workflow, string requirements)
+    {
+        (this.workflow, this.requirements, startedAt) = (workflow, requirements, DateTime.UtcNow);
+        id = ExecutionStore.NewId(startedAt);
+    }
 
     // ---- Usage Budget (see UsageBudget.cs) ----
     // Steps that count for the budget of this execution without being listed in its record: the Project Manager's planning, which has a record of its own.
@@ -135,7 +154,9 @@ public sealed class ExecutionRecorder(string workflow, string requirements)
     private int budgetChanges, budgetPauses;
     private string? budgetReason;
 
-    public void AddBudgetOnly(StepRecord step) { lock (gate) budgetExtra.Add(step); }
+    public double? BudgetCredits { get { lock (gate) return budgetCurrent; } }
+
+    public void AddBudgetOnly(StepRecord step) { lock (gate) budgetExtra.Add(step); Checkpoint(); }
 
     // Every step that counts for the budget (a copy).
     public List<StepRecord> BudgetSteps() { lock (gate) return [.. steps, .. budgetExtra]; }
@@ -148,10 +169,11 @@ public sealed class ExecutionRecorder(string workflow, string requirements)
             if (!budgetNoted) (budgetNoted, budgetInitial, budgetCurrent) = (true, credits, credits);
             else if (budgetCurrent != credits) (budgetCurrent, budgetChanges) = (credits, budgetChanges + 1);
         }
+        Checkpoint();
     }
 
     // The execution paused itself because of the budget.
-    public void NoteBudgetPause(string reason) { lock (gate) (budgetPauses, budgetReason) = (budgetPauses + 1, reason); }
+    public void NoteBudgetPause(string reason) { lock (gate) (budgetPauses, budgetReason) = (budgetPauses + 1, reason); Checkpoint(); }
 
     private BudgetRecord BudgetOf()   // (called with the lock held)
     {
@@ -166,14 +188,14 @@ public sealed class ExecutionRecorder(string workflow, string requirements)
         lock (gate)
         {
             RetryCount++;
-            (runningMs, attemptStart) = (closedMs, DateTime.UtcNow);
+            (runningMs, attemptStart, inRun) = (closedMs, DateTime.UtcNow, true);
         }
     }
 
-    // The user runs the tasks of the Task Board again in the same execution (after a stop, a failure or a fix): more steps are added to the same record.
+    // The user runs the tasks of the Task Board again in the same execution (after a stop, a failure, a fix or a restart): more steps are added to the same record.
     public void BeginAnotherRun()
     {
-        lock (gate) (runningMs, attemptStart) = (closedMs, DateTime.UtcNow);
+        lock (gate) (runningMs, attemptStart, inRun) = (closedMs, DateTime.UtcNow, true);
     }
 
     // The user continues the loop of this execution after it ran out of iterations: more steps are added to the same record.
@@ -182,12 +204,23 @@ public sealed class ExecutionRecorder(string workflow, string requirements)
         lock (gate)
         {
             ContinueCount++;
-            (runningMs, attemptStart) = (closedMs, DateTime.UtcNow);
+            (runningMs, attemptStart, inRun) = (closedMs, DateTime.UtcNow, true);
         }
     }
 
     // The steps so far (a copy).
     public List<StepRecord> Snapshot() { lock (gate) return [.. steps]; }
+
+    // An agent run has started: it is on disk as "running" until its step is added (call the returned action right before that). After a crash it is restored
+    // as an "Interrupted" run whose usage is unknown.
+    public Action MarkRunning(StepRecord started)
+    {
+        started.Status = "Running";
+        started.Input = ExecutionStore.Clean(started.Input);
+        lock (gate) running.Add(started);
+        Checkpoint();
+        return () => { lock (gate) running.Remove(started); };
+    }
 
     public void Add(StepRecord step)
     {
@@ -199,6 +232,20 @@ public sealed class ExecutionRecorder(string workflow, string requirements)
             foreach (var a in step.Activity.Where(a => a is not null))
                 (a.Text, a.Detail) = (ActivityText.Clean(a.Text) , a.Detail is null ? null : ActivityText.Clean(a.Detail, ActivityText.MaxDetail));
         lock (gate) steps.Add(step);
+        Checkpoint();
+    }
+
+    // Saves the record as it is now, while the execution runs (AutoSave). force: also between runs (after a restore).
+    public void Checkpoint(bool force = false)
+    {
+        if (AutoSave is not { } save) return;
+        ExecutionRecord record;
+        lock (gate)
+        {
+            if (!inRun && !force) return;   // a finished execution is saved by Finish, never turned back into "Running"
+            record = Build(null, false, inProgress: true);
+        }
+        try { save(record); } catch { /* the history never stops a run */ }
     }
 
     // The finished record. It is Failed when a step failed or the run itself threw (error).
@@ -206,36 +253,78 @@ public sealed class ExecutionRecorder(string workflow, string requirements)
     {
         lock (gate)
         {
-            // A failed step is settled when a LATER attempt of the same node (and iteration) completed. Only unsettled failures count.
-            // The "maximum iterations reached" failure of the Loop is settled when the user continued the loop (a later Loop step exists).
-            static int Att(StepRecord s) => s.Attempt ?? 1;
-            var open = steps.Where((s, i) => s.Status == "Failed" &&
-                !steps.Any(t => t.NodeId == s.NodeId && t.Iteration == s.Iteration && Att(t) > Att(s) && t.Status == "Completed") &&
-                !(s.TaskId is not null && steps.Skip(i + 1).Any(t => t.TaskId == s.TaskId && t.TaskPhase == s.TaskPhase && t.Status == "Completed")) && // a task step is settled by a later completed step of the same task and role
-                !(s.Type == "loop" && steps.Skip(i + 1).Any(t => t.Type == "loop"))).ToList();
-            var failure = open.LastOrDefault()?.Error;
-            var now = DateTime.UtcNow;
-            closedMs = runningMs + (long)(now - attemptStart).TotalMilliseconds;
-            return new ExecutionRecord
-            {
-                Id = id ??= ExecutionStore.NewId(startedAt),
-                Workflow = workflow,
-                Requirements = ExecutionStore.Clean(requirements) ?? "",
-                StartedAt = startedAt,
-                EndedAt = now,
-                DurationMs = closedMs,
-                RetryCount = RetryCount,
-                ContinueCount = ContinueCount,
-                RetryUsage = RetryCount > 0 && UsageSummary.Of(steps.Where(s => s.Attempt > 1)) is { Reported: true } retryUsage ? retryUsage.Tokens : null,
-                Status = error is not null || open.Count > 0 ? "Failed" : cancelled ? "Cancelled" : "Completed",
-                Error = ExecutionStore.Clean(error ?? failure ?? (cancelled ? "Cancelled by user." : null)),
-                Steps = [.. steps],
-                Usage = UsageSummary.Of(steps) is { Reported: true } usage ? usage.Tokens : null,
-                Cost = UsageSummary.Of(steps) is { Priced: > 0 } cost ? new TotalCost(cost.Credits, cost.Usd, cost.Priced, cost.Unpriced, CodexPricing.Note) : null,
-                Budget = budgetInitial is null && budgetCurrent is null ? null : BudgetOf(),
-            };
+            inRun = false;
+            return Build(error, cancelled, inProgress: false);
         }
     }
+
+    private ExecutionRecord Build(string? error, bool cancelled, bool inProgress)   // (called with the lock held)
+    {
+        // A failed step is settled when a LATER attempt of the same node (and iteration) completed. Only unsettled failures count.
+        // The "maximum iterations reached" failure of the Loop is settled when the user continued the loop (a later Loop step exists).
+        static int Att(StepRecord s) => s.Attempt ?? 1;
+        var open = steps.Where((s, i) => s.Status == "Failed" &&
+            !steps.Any(t => t.NodeId == s.NodeId && t.Iteration == s.Iteration && Att(t) > Att(s) && t.Status == "Completed") &&
+            !(s.TaskId is not null && steps.Skip(i + 1).Any(t => t.TaskId == s.TaskId && t.TaskPhase == s.TaskPhase && t.Status == "Completed")) && // a task step is settled by a later completed step of the same task and role
+            !(s.Type == "loop" && steps.Skip(i + 1).Any(t => t.Type == "loop"))).ToList();
+        var failure = open.LastOrDefault()?.Error;
+        var now = DateTime.UtcNow;
+        var duration = runningMs + (long)(now - attemptStart).TotalMilliseconds;
+        if (!inProgress) closedMs = duration;
+        return new ExecutionRecord
+        {
+            Id = id,
+            Workflow = workflow,
+            Requirements = ExecutionStore.Clean(requirements) ?? "",
+            StartedAt = startedAt,
+            EndedAt = now,
+            DurationMs = duration,
+            RetryCount = RetryCount,
+            ContinueCount = ContinueCount,
+            RetryUsage = RetryCount > 0 && UsageSummary.Of(steps.Where(s => s.Attempt > 1)) is { Reported: true } retryUsage ? retryUsage.Tokens : null,
+            Status = inProgress ? "Running" : error is not null || open.Count > 0 ? "Failed" : cancelled ? "Cancelled" : "Completed",
+            Error = inProgress ? null : ExecutionStore.Clean(error ?? failure ?? (cancelled ? "Cancelled by user." : null)),
+            Steps = [.. steps],
+            Running = inProgress && running.Count > 0 ? [.. running] : null,
+            BudgetOnly = budgetExtra.Count > 0 ? [.. budgetExtra] : null,
+            Usage = UsageSummary.Of(steps) is { Reported: true } usage ? usage.Tokens : null,
+            Cost = UsageSummary.Of(steps) is { Priced: > 0 } cost ? new TotalCost(cost.Credits, cost.Usd, cost.Priced, cost.Unpriced, CodexPricing.Note) : null,
+            Budget = budgetInitial is null && budgetCurrent is null ? null : BudgetOf(),
+        };
+    }
+
+    // The execution of a saved record, to go on with after the application was restarted: the same id (the same history record), its steps, usage, budget
+    // (the limit and what it counted), counters and running time. Agent runs that were running when the application stopped become "Interrupted" steps:
+    // their usage is unknown (never counted as zero). They are returned so that the caller can account for them once.
+    public static (ExecutionRecorder Recorder, IReadOnlyList<StepRecord> Interrupted) Restore(ExecutionRecord r)
+    {
+        var rec = new ExecutionRecorder(r.Workflow, r.Requirements, r.StartedAt, r.Id);
+        var interrupted = (r.Running ?? []).Where(s => s is not null).Select(s =>
+        {
+            s.Status = "Interrupted";
+            s.Error = "The application was closed while this agent was running: what it did and used is unknown.";
+            s.DurationMs = Math.Max(0, (long)(r.EndedAt - s.StartedAt).TotalMilliseconds);
+            s.Usage = null; s.Cost = new RunCost(s.Cost?.Model, s.Cost?.Effort, s.Cost?.Speed, null, null, "the run was interrupted: its usage is unknown");
+            return s;
+        }).ToList();
+        lock (rec.gate)
+        {
+            rec.steps.AddRange(r.Steps);
+            rec.steps.AddRange(interrupted);
+            rec.budgetExtra.AddRange((r.BudgetOnly ?? []).Where(s => s is not null));
+            (rec.RetryCount, rec.ContinueCount) = (r.RetryCount, r.ContinueCount);
+            rec.closedMs = rec.runningMs = Math.Max(0, r.DurationMs ?? 0);
+            (rec.attemptStart, rec.inRun) = (DateTime.UtcNow, false);
+            if (r.Budget is { } b)
+            {
+                (rec.budgetNoted, rec.budgetInitial, rec.budgetCurrent, rec.budgetChanges, rec.budgetPauses, rec.budgetReason) = (true, b.InitialCredits, b.Credits, b.Changes, b.Paused, b.LastReason);
+            }
+        }
+        return (rec, interrupted);
+    }
+
+    private ExecutionRecorder(string workflow, string requirements, DateTime startedAt, string id) =>
+        (this.workflow, this.requirements, this.startedAt, this.id) = (workflow, requirements, startedAt, id);
 }
 
 public record ExecutionInfo(string Id, string Workflow, string Requirements, DateTime StartedAt, DateTime EndedAt, string Status, long? DurationMs = null);
@@ -281,7 +370,14 @@ public static partial class ExecutionStore
         return path;
     }
 
+    private static readonly object saveGate = new();
+
     public static void Save(ExecutionRecord record)
+    {
+        lock (saveGate) SaveLocked(record);   // an execution is saved while it runs, possibly from several agents' threads
+    }
+
+    private static void SaveLocked(ExecutionRecord record)
     {
         var path = PathOf(record.Id);
         System.IO.Directory.CreateDirectory(Directory);

@@ -115,6 +115,11 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   **explicit approval**: the panel previews what would be merged, asks you to confirm, and only then merges the integration branch into the branch the project
   started on (a merge commit, hooks off). It is refused if your workspace has uncommitted changes or is on another branch, a conflict is aborted and changes nothing,
   and **nothing is ever pushed**. Manual workflows and the Task Board stay exactly as they were.
+- **Restarts**: a project's execution is saved while it runs (its history record, the agent runs in progress, tokens, estimated costs, the
+  budget limit and what it counted). If the application stops in the middle, the project shows as *Stopped*; opening it restores the SAME
+  execution and history record, its usage, costs and budget limit, and *Retry / Continue* goes on without repeating completed work or counting
+  anything twice. A run that was interrupted has **unknown** usage (never counted as zero): with a budget on, scheduling pauses until you
+  turn the budget off. Codex sessions are not resumed after a restart.
 - **Execution profiles (token economy)**: *Economy*, *Balanced* (default) or *Quality*, chosen in the Project panel. A profile decides how much each run
   is given and with which reasoning effort, never what is checked:
   - **Reasoning effort** low for simple work, higher only where it is needed (complex tasks, the Architect, the final review), one step more for each
@@ -241,7 +246,7 @@ SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enf
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
 tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles)
-tests/e2e                    39 browser end-to-end suites and their runners
+tests/e2e                    40 browser end-to-end suites and their runners
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README

@@ -39,7 +39,8 @@ public static class UsageBudget
 
     // A finished run whose cost is not known, or a run that reported tokens that cannot be priced, makes the real use unknown. A run that failed or
     // was stopped before Codex reported anything cost nothing that is known, so it does not (a Retry must stay possible).
-    private static bool CostUnknown(StepRecord s) => s.Cost?.Credits is null && (s.Status == "Completed" || s.Usage is not null);
+    // A run that was interrupted by the application stopping is unknown too: it may have used anything.
+    private static bool CostUnknown(StepRecord s) => s.Cost?.Credits is null && (s.Status is "Completed" or "Interrupted" || s.Usage is not null);
 
     public static BudgetSnapshot Compute(double? budget, IEnumerable<StepRecord> steps)
     {

@@ -94,7 +94,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
 
         // One agent run: reported, recorded (step, usage, session, activity) and returned as (output, error, cancelled). The shared AgentStepRunner does it.
         // every finished run is recorded in the history and added to its task's (and, in a project, its phase's) tokens and cost
-        var steps = new AgentStepRunner(new StepCallbacks(report, null, toolActivity, agentActivity), step => { recorder?.Add(step); board.AddStepUsage(step); }, sessions, pause);
+        var steps = new AgentStepRunner(new StepCallbacks(report, null, toolActivity, agentActivity), step => { recorder?.Add(step); board.AddStepUsage(step); }, sessions, pause, recorder is null ? null : recorder.MarkRunning);
         Task<(string? Output, string? Error, bool Cancelled)> Run(string agentId, TaskItem task, string prompt, string phase, string? where = null, string? sessionKey = null) =>
             steps.RunAsync(agentId, options is null ? agents[agentId] : ExecutionProfiles.ForRole(agents[agentId], options.Profile, phase, options.Models, task.Complexity, task.Rounds), prompt,
                 new StepInfo(task.Id, phase, phase == "implement" ? task.Rounds : null,

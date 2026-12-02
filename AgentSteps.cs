@@ -10,7 +10,9 @@ public sealed record StepCallbacks(Func<string, NodeStatus, string?, Task>? Repo
 // (Decision) and, when the output is not acceptable, an error (the step is then recorded as Failed and returned as an error).
 public sealed record StepInfo(string? TaskId, string Phase, int? Round = null, Func<string, (string? Decision, string? Error)>? Evaluate = null);
 
-public sealed class AgentStepRunner(StepCallbacks callbacks, Action<StepRecord>? record, AgentSessions? sessions, PauseControl? pause)
+// markRunning (optional): told when a run STARTS (a provisional step); it returns what to call when the run ends, right before the step is recorded. The
+// history uses it to keep the runs that are in progress on disk, so that a restart of the application knows which runs were interrupted.
+public sealed class AgentStepRunner(StepCallbacks callbacks, Action<StepRecord>? record, AgentSessions? sessions, PauseControl? pause, Func<StepRecord, Action>? markRunning = null)
 {
     // nodeId: the agent's node on the canvas, or a pseudo id such as "project-manager" (reported like any node: unknown ids are ignored by the UI).
     // where: the folder the agent runs in. sessionKey: a session is only resumed in the folder it was started in (default: the node id).
@@ -31,6 +33,8 @@ public sealed class AgentStepRunner(StepCallbacks callbacks, Action<StepRecord>?
             // a session is only resumed with the model and effort it was started with: when a profile gives a correction more reasoning, a new session starts
             if (resume is not null && (resume.Model != agent.Model || resume.Effort != agent.ReasoningEffort)) resume = null;
             string? sessionId = null; ModelInfo? model = null;
+            var ended = markRunning?.Invoke(new StepRecord { Type = "agent", NodeId = nodeId, Name = agent.Name, StartedAt = started, Input = prompt, TaskId = info.TaskId, TaskPhase = info.Phase, TaskRound = info.Round });
+            void Record(StepRecord step) { ended?.Invoke(); ended = null; record?.Invoke(step); }
             StepRecord Step(string? output, string? err, bool cancelled, ActivityStatus closeAs, string? decision = null)
             {
                 var step = WorkflowExecutor.AgentStep(nodeId, agent.Name, null, started, prompt, output, err, tools(), usage.Total, sessionId, resume is not null, model, cancelled, null, activity(closeAs));
@@ -47,20 +51,20 @@ public sealed class AgentStepRunner(StepCallbacks callbacks, Action<StepRecord>?
                     try { evaluated = info.Evaluate(output); }
                     catch (Exception ex) { evaluated = (null, ex.Message); }
                 }
-                record?.Invoke(Step(output, evaluated.Error, false, ActivityStatus.Interrupted, evaluated.Decision));
+                Record(Step(output, evaluated.Error, false, ActivityStatus.Interrupted, evaluated.Decision));
                 if (callbacks.Report is not null) await callbacks.Report(nodeId, evaluated.Error is null ? NodeStatus.Completed : NodeStatus.Failed, evaluated.Error ?? output);
                 return (output, evaluated.Error, false);
             }
             catch (OperationCanceledException oce) when (ct.IsCancellationRequested)
             {
                 var partial = (oce as RunCancelledException)?.Partial;
-                record?.Invoke(Step(partial, "Cancelled by user.", true, ActivityStatus.Cancelled));
+                Record(Step(partial, "Cancelled by user.", true, ActivityStatus.Cancelled));
                 if (callbacks.Report is not null) await callbacks.Report(nodeId, NodeStatus.Cancelled, partial ?? "Cancelled by user.");
                 return (null, null, true);
             }
             catch (Exception ex)
             {
-                record?.Invoke(Step(null, ex.Message, false, ActivityStatus.Interrupted));
+                Record(Step(null, ex.Message, false, ActivityStatus.Interrupted));
                 if (callbacks.Report is not null) await callbacks.Report(nodeId, NodeStatus.Failed, ex.Message);
                 return (null, ex.Message, false);
             }
