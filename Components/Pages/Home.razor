@@ -16,6 +16,7 @@
         <button class="secondary wf-load-btn" @onclick="OpenLoad" @onclick:stopPropagation disabled="@running">Load</button>
         <button class="secondary wf-delete" @onclick="DeleteWorkflow" @onclick:stopPropagation disabled="@(running || wfName is null)">Delete</button>
         <button class="secondary ws-open" @onclick="OpenWorkspace" @onclick:stopPropagation>Project Workspace</button>
+        <button class="secondary task-open" @onclick="OpenTasks" @onclick:stopPropagation>Task Board</button>
         @if (workspace is not null)
         {
             <span class="ws-badge @(workspaceError is null ? "" : "ws-badge-error")" title="@workspace">@workspace</span>
@@ -552,6 +553,126 @@
             <button class="ws-set" @onclick="SetWorkspace" disabled="@(running || wsInput.Trim().Length == 0)">Set workspace</button>
             <button class="secondary ws-clear" @onclick="ClearWorkspace" disabled="@(running || workspace is null)">Clear</button>
             <button class="secondary ws-close" @onclick="CloseWorkspace">Close</button>
+        </div>
+    }
+
+    @if (taskOpen)
+    {
+        @* Task Board: the planned work of this saved workflow in its Project Workspace. Tasks are made, edited, assigned and deleted by
+           hand; nothing is assigned or run automatically. Stored in the app's own data folder, never in the workspace. *@
+        <div class="backdrop" @onclick="CloseTasks" @onclick:stopPropagation></div>
+        <div class="form-panel task-panel" @onclick:stopPropagation>
+            <div class="task-head">
+                <h2>Task Board</h2>
+                <button class="secondary task-close" @onclick="CloseTasks">Close</button>
+            </div>
+            @if (wfName is null)
+            {
+                <p class="mcp-empty task-note">Task boards belong to a saved workflow: save the workflow first.</p>
+            }
+            else if (taskError is not null)
+            {
+                <p class="hint task-error">@taskError</p>
+            }
+            else if (board is not null && taskFormOpen)
+            {
+                <p class="mcp-meta task-board-id">@(tfId is null ? "New task" : "Edit " + tfId) · workflow '@board.Workflow'</p>
+                <label>Title</label>
+                <input class="task-title" maxlength="@TaskBoard.MaxTitle" @bind="tfTitle" @bind:event="oninput" />
+                <label>Description</label>
+                <textarea class="task-desc" rows="3" maxlength="@TaskBoard.MaxDescription" @bind="tfDescription" @bind:event="oninput"></textarea>
+                <div class="task-row">
+                    <div>
+                        <label>Priority</label>
+                        <select class="task-priority" @bind="tfPriority">
+                            @foreach (var p in Enum.GetValues<TaskPriority>()) { <option value="@p">@p</option> }
+                        </select>
+                    </div>
+                    <div>
+                        <label>Status</label>
+                        <select class="task-status-select" @bind="tfState">
+                            @foreach (var s in Enum.GetValues<TaskState>()) { <option value="@s">@TaskBoard.StateLabel(s)</option> }
+                        </select>
+                    </div>
+                    <div>
+                        <label>Assigned agent</label>
+                        <select class="task-agent" @bind="tfAgent">
+                            <option value="">Unassigned</option>
+                            @foreach (var n in nodes) { <option value="@n.Id">@n.Agent.Name (@n.Id)</option> }
+                            @if (tfAgent.Length > 0 && nodes.All(n => n.Id != tfAgent)) { <option value="@tfAgent">@tfAgent (removed)</option> }
+                        </select>
+                    </div>
+                </div>
+                <label>Acceptance criteria <span class="mcp-meta">one per line</span></label>
+                <textarea class="task-criteria" rows="3" @bind="tfCriteria" @bind:event="oninput"></textarea>
+                <label>Depends on</label>
+                <div class="task-deps">
+                    @if (board.Tasks.All(t => t.Id == tfId))
+                    {
+                        <span class="mcp-meta">No other tasks yet.</span>
+                    }
+                    @foreach (var other in board.Tasks.Where(t => t.Id != tfId))
+                    {
+                        var cycle = tfId is not null ? board.FindCycle(tfId, [other.Id]) : null;
+                        <label class="task-dep @(cycle is not null ? "task-dep-blocked" : "")" title="@(cycle ?? other.Title)">
+                            <input type="checkbox" class="task-dep-check" data-task="@other.Id" checked="@tfDeps.Contains(other.Id)" disabled="@(cycle is not null)"
+                                   @onchange="e => ToggleDependency(other.Id, e.Value is true)" />
+                            <span class="task-dep-id">@other.Id</span> @other.Title
+                        </label>
+                    }
+                </div>
+                @if (tfError is not null)
+                {
+                    <p class="hint task-form-error">@tfError</p>
+                }
+                <button class="task-save" @onclick="SaveTask">@(tfId is null ? "Create task" : "Save task")</button>
+                <button class="secondary task-cancel" @onclick="CloseTaskForm">Cancel</button>
+            }
+            else if (board is not null)
+            {
+                <p class="mcp-meta task-board-id" title="@board.Workspace">Workflow '@board.Workflow' · @(board.Workspace is null ? "no Project Workspace" : "workspace " + board.Workspace)</p>
+                @if (WorkspaceNotSaved)
+                {
+                    <p class="hint task-unsaved">This board belongs to the workflow together with its Project Workspace, and the workspace shown here is not saved with the workflow yet. Save the workflow, or this board will not be found again when it is loaded.</p>
+                }
+                <div class="task-toolbar">
+                    <button class="task-new" @onclick="NewTask" disabled="@(board.Count >= TaskBoard.MaxTasks)">+ New task</button>
+                    @if (taskNotice is not null) { <span class="task-notice">@taskNotice</span> }
+                </div>
+                @if (board.Count == 0)
+                {
+                    <p class="mcp-empty task-empty">No tasks yet.</p>
+                }
+                <div class="task-columns">
+                    @foreach (var state in Enum.GetValues<TaskState>())
+                    {
+                        var column = board.Tasks.Where(t => t.State == state).ToList();
+                        <div class="task-col task-col-@state.ToString().ToLowerInvariant()" data-state="@state">
+                            <div class="task-col-head">@TaskBoard.StateLabel(state) <span class="mcp-meta">@column.Count</span></div>
+                            @foreach (var t in column)
+                            {
+                                var waiting = Waiting(board, t);
+                                <div class="task-card task-prio-@t.Priority.ToString().ToLowerInvariant()" data-task="@t.Id" @key="t.Id">
+                                    <div class="task-card-top"><span class="task-id">@t.Id</span><span class="task-prio">@t.Priority</span></div>
+                                    <div class="task-card-title" title="@t.Description">@t.Title</div>
+                                    @if (t.AssignedAgentId is { } agentId) { <div class="task-meta task-assigned">Agent: @AgentName(agentId)</div> }
+                                    @if (t.Dependencies.Count > 0) { <div class="task-meta task-depends">Depends on: @string.Join(", ", t.Dependencies)</div> }
+                                    @if (waiting.Count > 0) { <div class="task-meta task-waiting">Waiting for: @string.Join(", ", waiting)</div> }
+                                    @if (t.AcceptanceCriteria.Count > 0) { <div class="task-meta task-criteria-count">@t.AcceptanceCriteria.Count acceptance criteria</div> }
+                                    <div class="task-card-actions">
+                                        <select class="task-move" value="@t.State" @onchange="e => MoveTask(t.Id, e.Value?.ToString())" title="Change status">
+                                            @foreach (var s in Enum.GetValues<TaskState>()) { <option value="@s">@TaskBoard.StateLabel(s)</option> }
+                                        </select>
+                                        <button class="secondary task-edit" @onclick="() => EditTask(t)">Edit</button>
+                                        <button class="secondary task-delete" @onclick="() => DeleteTask(t.Id)">@(taskConfirmDelete == t.Id ? "Confirm?" : "Delete")</button>
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+                <p class="mcp-meta wf-folder">Stored in @TaskStore.Directory (not in the workspace). Nothing is assigned or run automatically.</p>
+            }
         </div>
     }
 

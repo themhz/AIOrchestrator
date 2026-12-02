@@ -10,11 +10,12 @@ tests/
 ├── unit/                  .NET console tests (no browser, no Codex)
 │   ├── AIOrchestrator.Tests/   executor + history: retry, Continue Loop, limits, live activity per run (fake agents)
 │   ├── AgentActivity.Tests/    live agent activity: the event parser, redaction, limits, history
-│   └── SharedMemory.Tests/     shared memory: validation, limits, thread safety
+│   ├── SharedMemory.Tests/     shared memory: validation, limits, thread safety
+│   └── TaskBoard.Tests/        Task Board: validation, circular dependencies, persistence, isolation, untrusted files
 ├── e2e/                   browser end-to-end suites (Node.js) + runners
 │   ├── run-e2e.ps1             run ONE suite
 │   ├── run-all.ps1             FULL REGRESSION (all suites, one after the other)
-│   ├── e2e.mjs, e2e2.mjs … e2e34.mjs
+│   ├── e2e.mjs, e2e2.mjs … e2e35.mjs
 │   ├── mock/                   mock MCP servers (stdio and HTTP) used by the MCP suites
 │   ├── CATALOG.md              what every suite covers (generated: node tests/e2e/make-catalog.mjs)
 │   └── make-catalog.mjs
@@ -40,6 +41,7 @@ All commands below are run from the repository root (the folder that contains `A
 dotnet run --project tests/unit/AIOrchestrator.Tests     # executor, retry, Continue Loop, history, live activity per run (fake agents)
 dotnet run --project tests/unit/AgentActivity.Tests       # live agent activity: parser, redaction, limits
 dotnet run --project tests/unit/SharedMemory.Tests       # shared memory
+dotnet run --project tests/unit/TaskBoard.Tests           # Task Board (a throw-away folder in %TEMP%)
 ```
 Each prints `PASS`/`ok` and `FAIL` lines and exits with a non-zero code if a check fails. They start no Codex and write no files.
 
@@ -78,6 +80,7 @@ suite covers; for example:
 | `e2e32` | connector routing and waypoints |
 | `e2e33` | Continue Loop |
 | `e2e34` | Live agent activity: the current activity and elapsed time, the scrollable list, redaction, loops, parallel branches, Stop, Retry, history |
+| `e2e35` | Task Board: create / edit / assign / move / delete, circular dependencies, persistence, isolation per workflow and workspace, storage outside the workspace |
 
 To keep a change cheap, run **the suites that touch it**, not everything (a handful of suites takes minutes).
 
@@ -87,13 +90,13 @@ To keep a change cheap, run **the suites that touch it**, not everything (a hand
 .\tests\e2e\run-all.ps1 -Only e2e29,e2e33       # a selection, with a summary
 .\tests\e2e\run-all.ps1 -Skip e2e8              # everything except some suites
 ```
-The full regression runs all 33 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
+The full regression runs all 34 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
 deliberately take a moment to run. A summary goes to `tests/.work/full-regression/summary.txt` with one log per suite; the exit
 code is 0 only if every suite passed. Live tests are never part of it.
 
 ### Where the state goes
-The runner writes everything to `tests/.work/` and points the app there with `AIORCHESTRATOR_WORKFLOWS`, `AIORCHESTRATOR_HISTORY`
-and `AIORCHESTRATOR_AGENTMEMORY`, so your real data is never touched. Look there when a suite fails: `stub-calls.log` (every prompt
+The runner writes everything to `tests/.work/` and points the app there with `AIORCHESTRATOR_WORKFLOWS`, `AIORCHESTRATOR_HISTORY`,
+`AIORCHESTRATOR_AGENTMEMORY` and `AIORCHESTRATOR_TASKS`, so your real data is never touched. Look there when a suite fails: `stub-calls.log` (every prompt
 the fake agents received), `stub-exec.log`, `stub-args.log`, the history files in `history-test/`, and the screenshots some suites
 take. Delete the folder at any time: `Remove-Item tests\.work -Recurse -Force`.
 

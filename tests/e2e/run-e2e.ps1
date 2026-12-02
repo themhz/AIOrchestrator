@@ -70,6 +70,7 @@ $env:STUBARGSLOG = "$work\stub-args.log"
 $env:AIORCHESTRATOR_WORKFLOWS = "$work\workflows-test";   Remove-Item $env:AIORCHESTRATOR_WORKFLOWS -Recurse -Force -ErrorAction SilentlyContinue   # saved workflows: a throw-away folder
 $env:AIORCHESTRATOR_HISTORY = "$work\history-test";       Remove-Item $env:AIORCHESTRATOR_HISTORY -Recurse -Force -ErrorAction SilentlyContinue     # execution history: a throw-away folder
 $env:AIORCHESTRATOR_AGENTMEMORY = "$work\agentmem-test";  Remove-Item $env:AIORCHESTRATOR_AGENTMEMORY -Recurse -Force -ErrorAction SilentlyContinue # agent memories: a throw-away folder
+$env:AIORCHESTRATOR_TASKS = "$work\tasks-test";           Remove-Item $env:AIORCHESTRATOR_TASKS -Recurse -Force -ErrorAction SilentlyContinue         # task boards: a throw-away folder
 $env:MOCK_TOKEN = "tok-abc123"; $env:MOCK_FROM_ENV = "from-env-value"; $env:OPENAI_API_KEY = "sk-leak-check"   # fake canary values: the MCP tests check they are only used as intended
 $env:STUBLIMITSFILE = "$work\stub-limits.json"; $env:STUBAPPLOG = "$work\stub-app.log"   # fake `codex app-server` (usage limits): behaviour file + request log
 $env:STUBWRITELOG = "$work\stub-write.log"; Remove-Item $env:STUBWRITELOG -ErrorAction SilentlyContinue   # what the fake sandbox did (flags it received, files it wrote or denied)

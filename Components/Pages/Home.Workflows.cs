@@ -147,6 +147,7 @@ public partial class Home
         followedEdges.Clear();
         (initialMemory, runMemory, memError) = (new SharedMemory(), null, null);
         CloseAgentMemory();
+        CloseTasks();
         InvalidateRetry(); // another workflow: nothing to retry
         (runUsage, runWallMs) = (null, null);
         (workspace, workspaceError, wsOpen, wsPanelError) = (null, null, false, null);
@@ -235,6 +236,7 @@ public partial class Home
             CloseWorkflowDialog();
             Report($"Saved '{name}'.");
             SyncAgentMemory(name, file, replacing);
+            SyncTasks(name, file, replacing);
             ReloadAgentMemory();
         }
         catch (Exception ex)
@@ -278,6 +280,7 @@ public partial class Home
             (wfName, wfDialog) = (name, WfDialog.None);
             Report($"Loaded '{name}'.");
             SyncAgentMemory(name, file, replaced: false);
+            SyncTasks(name, file, replaced: false);
             return Task.CompletedTask;
         });
     }
@@ -286,13 +289,17 @@ public partial class Home
     {
         if (running || wfName is null) return;
         var name = wfName;
-        (wfDialog, wfConfirmText, wfError) = (WfDialog.Confirm, $"Delete the saved workflow '{name}'? The file is removed for good (and so is the memory its agents saved); the workflow stays on the canvas.", null);
+        var taskCount = 0;
+        try { taskCount = TaskStore.CountTasks(name); } catch (Exception) { } // only for the question below
+        var tasksNote = taskCount > 0 ? $" and its {taskCount} task(s)" : "";
+        (wfDialog, wfConfirmText, wfError) = (WfDialog.Confirm, $"Delete the saved workflow '{name}'? The file is removed for good (and so is the memory its agents saved{tasksNote}); the workflow stays on the canvas.", null);
         wfConfirmAction = () =>
         {
             try
             {
                 WorkflowStore.Delete(name);
                 AgentMemoryStore.DeleteWorkflow(name); // the individual memories belong to the saved workflow
+                TaskStore.DeleteWorkflow(name);        // and so do its task boards
                 (wfName, savedSnapshot) = (null, null); // the design is no longer saved anywhere
                 Report($"Deleted '{name}'.");
                 ReloadAgentMemory();

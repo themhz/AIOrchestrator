@@ -48,7 +48,7 @@ if (Get-NetTCPConnection -LocalPort 5199, 9333 -State Listen -ErrorAction Silent
 
 $env:PATH = "$(Join-Path $live 'codex-shim');$env:PATH"
 $env:AIO_LIVE_WORK = $work; $env:AIO_APP_DIR = $appDir
-$env:AIORCHESTRATOR_WORKFLOWS = "$work\workflows"; $env:AIORCHESTRATOR_HISTORY = "$work\history"; $env:AIORCHESTRATOR_AGENTMEMORY = "$work\agentmem"
+$env:AIORCHESTRATOR_WORKFLOWS = "$work\workflows"; $env:AIORCHESTRATOR_HISTORY = "$work\history"; $env:AIORCHESTRATOR_AGENTMEMORY = "$work\agentmem"; $env:AIORCHESTRATOR_TASKS = "$work\tasks"
 $app = $null; $code = 1
 try {
   $app = Start-Process dotnet -ArgumentList 'run', '-c', $Configuration, '--no-build', '--launch-profile', 'http' -WorkingDirectory $appDir -PassThru -WindowStyle Hidden

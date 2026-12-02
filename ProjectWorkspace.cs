@@ -53,6 +53,7 @@ public static class ProjectWorkspace
         Add("this app's own data", WorkflowStore.Directory);
         Add("this app's own data", ExecutionStore.Directory);
         Add("this app's own data", AgentMemoryStore.Directory);
+        Add("this app's own data", TaskStore.Directory); // the task boards stay outside every workspace an agent can write to
         Add("this app's own program folder", AppContext.BaseDirectory);
         return [.. list];
     });

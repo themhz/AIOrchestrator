@@ -64,6 +64,17 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   iteration counters, usage and the history record are all preserved.
 - **Project Workspace**: one local folder in which every agent runs; only `workspace-write` agents may change files, and only there.
 
+### Task Board
+- **Task Board** (button in the workflow bar): a board of the planned work of the saved workflow in its Project Workspace, with the
+  columns *Pending*, *In Progress*, *In Review*, *Completed* and *Blocked*.
+- A task has a stable id (`task-1`, `task-2`, ... never reused after a deletion), a title, a description, a priority
+  (Low / Medium / High / Critical), acceptance criteria, dependencies on other tasks and an optional assigned agent.
+- Create, edit, assign, move (change the status) and delete tasks by hand. **Circular dependencies are refused** (the chain is
+  shown), and a deleted task is removed from the dependencies of the others.
+- Tasks are saved at once and survive restarts. Each **saved workflow + Project Workspace** has its own board; the files are in the
+  application's own data folder (`%LOCALAPPDATA%\AIOrchestrator\tasks`), **never inside the workspace** the agents can write to.
+- Nothing is assigned or run automatically yet and no agent reads the tasks: the board is a manual planning tool for now.
+
 ### Workflows, history and usage
 - **Save / Load / Delete** workflows as validated, versioned JSON files.
 - **Execution History**: every run is saved locally (what each agent was given and answered, timing, loop iterations, IF decisions,
@@ -144,6 +155,7 @@ Data is kept under `%LOCALAPPDATA%\AIOrchestrator\`. Each folder can be moved wi
 | `AIORCHESTRATOR_WORKFLOWS` | `%LOCALAPPDATA%\AIOrchestrator\workflows` | saved workflows |
 | `AIORCHESTRATOR_HISTORY` | `%LOCALAPPDATA%\AIOrchestrator\history` | execution history |
 | `AIORCHESTRATOR_AGENTMEMORY` | `%LOCALAPPDATA%\AIOrchestrator\agent-memory` | persistent agent memories |
+| `AIORCHESTRATOR_TASKS` | `%LOCALAPPDATA%\AIOrchestrator\tasks` | Task Board data (one folder per workflow) |
 
 The listening address is set in [`Properties/launchSettings.json`](Properties/launchSettings.json) (default `http://localhost:5199`)
 or with `--urls`. The app has no authentication: run it only on `localhost` and do not expose the port.
@@ -160,11 +172,12 @@ WorkflowExecutor.cs          runs a graph: parallel branches, IF, Loop, pause/st
 RetryState.cs                what is kept to retry a failed agent or continue an exhausted loop
 Agent.cs                     one `codex exec` run, with every security check
 ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, MCP calls and the live agent activity (redaction, limits)
+TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
-tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory)
-tests/e2e                    33 browser end-to-end suites and their runners
+tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board)
+tests/e2e                    34 browser end-to-end suites and their runners
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README
@@ -193,6 +206,9 @@ Codex exist too, but only run if you opt in explicitly. See [`tests/README.md`](
 - Only one Loop node per workflow, and an execution never exceeds 50 loop iterations, however often it is continued.
 - Retry and Continue Loop only exist for the execution that just ran; stopping a run discards that state, and so does editing the
   workflow or the requirements.
+- A Task Board belongs to a **saved** workflow and to the Project Workspace saved with it: save the workflow after choosing a workspace,
+  otherwise its board is not found again when the workflow is loaded. Deleting a workflow deletes its task boards; "Save As" starts
+  an empty board for the new name.
 - Adding or removing an MCP server changes the **shared** Codex configuration (all Codex sessions on this machine).
 
 ## License
