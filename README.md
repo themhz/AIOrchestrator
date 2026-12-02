@@ -115,6 +115,17 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   **explicit approval**: the panel previews what would be merged, asks you to confirm, and only then merges the integration branch into the branch the project
   started on (a merge commit, hooks off). It is refused if your workspace has uncommitted changes or is on another branch, a conflict is aborted and changes nothing,
   and **nothing is ever pushed**. Manual workflows and the Task Board stay exactly as they were.
+- **Execution profiles (token economy)**: *Economy*, *Balanced* (default) or *Quality*, chosen in the Project panel. A profile decides how much each run
+  is given and with which reasoning effort, never what is checked:
+  - **Reasoning effort** low for simple work, higher only where it is needed (complex tasks, the Architect, the final review), one step more for each
+    correction. It is chosen among the efforts Codex offers for the **model set on the agent** (Agent Settings); an agent on *Default* keeps Codex's own
+    configuration. The Project Manager rates every task *simple*, *normal* or *complex*.
+  - **Focused prompts**: only the parts of the requirements that concern the task, short summaries of the tasks it depends on and of a previous attempt; the
+    acceptance criteria and the reviewer's feedback are always complete. Short reports and a concise Architect plan are asked for.
+  - **No redundant reviews**: the Project Manager does not create review-only tasks in a project (tasks that write or run tests are kept); in Economy a
+    simple task is checked by the final review, which then gets its acceptance criteria, instead of a review of its own.
+  - **Tokens and estimated cost** per phase (Architect, Project Manager, implementation, task reviews, final review) and per task, in the Project panel
+    and on the Task Board cards. Manual workflows and manual Task Board runs are unchanged.
 ### Workflows, history and usage
 - **Save / Load / Delete** workflows as validated, versioned JSON files.
 - **Execution History**: every run is saved locally (what each agent was given and answered, timing, loop iterations, IF decisions,
@@ -224,12 +235,13 @@ TaskBoard.cs                 the Task Board: tasks, dependency rules, storage pe
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
 ProjectDirector.cs, AgentSteps.cs   the autonomous team (phases, correction limits, the approval merge) and the shared "run an agent as a step"
 GitWorktrees.cs               Git worktree isolation: the Git command runner (hooks off) and the worktree / integration manager
+ExecutionProfiles.cs          the token economy of projects: reasoning efforts, focused prompts, review-only tasks, cost per task and phase
 UsageBudget.cs                the usage budget: the arithmetic and the gate that pauses new agent runs (see also PauseControl.cs)
 SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
-tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees)
-tests/e2e                    38 browser end-to-end suites and their runners
+tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles)
+tests/e2e                    39 browser end-to-end suites and their runners
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README

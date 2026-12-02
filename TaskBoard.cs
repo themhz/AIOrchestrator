@@ -39,6 +39,8 @@ public sealed class ProjectInfo
     public DateTime? CompletedAt { get; set; }                     // all tasks done and the final review succeeded
     public string? IntegratedCommit { get; set; }                  // the merge commit in the user's branch, after the explicit approval
     public DateTime? IntegratedAt { get; set; }
+    public ExecutionProfile Profile { get; set; } = ExecutionProfile.Balanced;          // the token economy of the project (see ExecutionProfiles.cs)
+    public Dictionary<string, TaskCost> PhaseCosts { get; set; } = [];                  // tokens and estimated cost per phase (architect, plan, implement, review, final-review)
 }
 
 public sealed class TaskItem
@@ -64,11 +66,15 @@ public sealed class TaskItem
     public string? Branch { get; set; }                            // aio/<workflow>/task-N
     public TaskIntegration Integration { get; set; }               // Approved = the reviewer approved, the merge is next; Merged = it is in the integration branch; Conflict = the merge conflicted
     public string? IntegratedCommit { get; set; }                  // the merge commit on the integration branch
+    // Token economy (see ExecutionProfiles.cs)
+    public TaskComplexity Complexity { get; set; } = TaskComplexity.Normal;   // set by the Project Manager (or by hand): chooses the reasoning effort in a project
+    public bool ReviewDeferred { get; set; }                       // its own review was left to the project's final review (Economy, simple tasks)
+    public TaskCost? Cost { get; set; }                            // tokens and estimated cost of every agent run of this task (implementation and review)
 }
 
 // What the user types in the task form.
 public sealed record TaskInput(string Title, string Description, TaskPriority Priority, IReadOnlyList<string> AcceptanceCriteria,
-    IReadOnlyList<string> Dependencies, string? AgentId, TaskState State);
+    IReadOnlyList<string> Dependencies, string? AgentId, TaskState State, TaskComplexity Complexity = TaskComplexity.Normal);
 
 public sealed class TaskBoard
 {
@@ -135,6 +141,7 @@ public sealed class TaskBoard
         if (i.AcceptanceCriteria.Any(c => c.Length > MaxCriterion)) return $"An acceptance criterion is longer than {MaxCriterion} characters.";
         if (!Enum.IsDefined(i.Priority)) return "Unknown priority.";
         if (!Enum.IsDefined(i.State)) return "Unknown status.";
+        if (!Enum.IsDefined(i.Complexity)) return "Unknown complexity.";
         if (i.Dependencies.Count > MaxDependencies) return $"At most {MaxDependencies} dependencies.";
         if (i.Dependencies.Any(d => !TaskIdPattern.IsMatch(d))) return "A dependency is not a valid task id.";
         if (i.AgentId is not null && !AgentIdPattern.IsMatch(i.AgentId)) return "Invalid agent id.";
@@ -286,7 +293,7 @@ public sealed class TaskBoard
         if (Project.Status != ProjectStatus.Idle) return "A project is already in progress or finished: continue it, or reset it first.";
         if (!BaseBranchPattern.IsMatch(targetBranch) || !CommitPattern.IsMatch(targetCommit)) return "Invalid branch or commit.";
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit };
+        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile };
         (Project.ArchitectId, Project.DeveloperIds) = team;
         return null;
     }
@@ -303,7 +310,7 @@ public sealed class TaskBoard
     public void ResetProject()
     {
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo();
+        Project = new ProjectInfo { Profile = Project.Profile };
         (Project.ArchitectId, Project.DeveloperIds) = team;
     }
 
@@ -442,8 +449,45 @@ public sealed class TaskBoard
     }
 
     private static void Apply(TaskItem t, TaskInput i) =>
-        (t.Title, t.Description, t.Priority, t.AcceptanceCriteria, t.Dependencies, t.AssignedAgentId, t.State) =
-        (i.Title, i.Description, i.Priority, [.. i.AcceptanceCriteria], [.. i.Dependencies], i.AgentId, i.State);
+        (t.Title, t.Description, t.Priority, t.AcceptanceCriteria, t.Dependencies, t.AssignedAgentId, t.State, t.Complexity) =
+        (i.Title, i.Description, i.Priority, [.. i.AcceptanceCriteria], [.. i.Dependencies], i.AgentId, i.State, i.Complexity);
+
+    // ---- token economy ----
+
+    private readonly object usageGate = new();
+
+    // Adds a finished agent run to its task (when it belongs to one) and, while a project runs, to its phase. Thread-safe (parallel tasks).
+    public void AddStepUsage(StepRecord s)
+    {
+        if (s.Type != "agent") return;
+        lock (usageGate)
+        {
+            if (s.TaskId is { } id && Get(id) is { } t) (t.Cost ??= new TaskCost()).Add(s);
+            if (Project.Status == ProjectStatus.Running && s.TaskPhase is { } phase && ProjectPhaseNames.Contains(phase))
+            {
+                if (!Project.PhaseCosts.TryGetValue(phase, out var cost)) Project.PhaseCosts[phase] = cost = new TaskCost();
+                cost.Add(s);
+            }
+        }
+    }
+
+    public static readonly string[] ProjectPhaseNames = ["architect", "plan", "implement", "review", "final-review"];
+
+    public void SetProfile(ExecutionProfile profile)
+    {
+        if (!Enum.IsDefined(profile)) throw new InvalidOperationException("Unknown profile.");
+        Project.Profile = profile;
+    }
+
+    // Economy: the task's own review is left to the final review. With worktrees it is still merged (it waits for that); without, it is Completed.
+    public void DeferReview(string id, bool integrate)
+    {
+        var t = InState(id, TaskState.InReview);
+        t.ReviewDeferred = true;
+        if (integrate) (t.Integration, t.Note) = (TaskIntegration.Approved, null);
+        else (t.State, t.Note) = (TaskState.Completed, null);
+        t.UpdatedAt = DateTime.UtcNow;
+    }
 
     // ---- file ----------------------------------------------------------------------------------------------------------
 
@@ -514,6 +558,7 @@ public sealed class TaskBoard
                 throw Bad($"{t.Id} has invalid work data.");
             if (!Enum.IsDefined(t.Integration) || (t.Worktree is not null && !GoodPath(t.Worktree)) || (t.Branch is not null && !TaskBranchPattern.IsMatch(t.Branch)) || (t.IntegratedCommit is not null && !CommitPattern.IsMatch(t.IntegratedCommit)))
                 throw Bad($"{t.Id} has invalid worktree data.");
+            if (!Enum.IsDefined(t.Complexity) || (t.Cost is not null && !t.Cost.Valid)) throw Bad($"{t.Id} has invalid usage data.");
         }
         if (file.NextNumber < 1 || file.NextNumber > 999_999 || file.NextNumber <= highest) throw Bad("the next task number is invalid.");
 
@@ -530,6 +575,9 @@ public sealed class TaskBoard
             || (project.TargetCommit is not null && !CommitPattern.IsMatch(project.TargetCommit)) || (project.IntegratedCommit is not null && !CommitPattern.IsMatch(project.IntegratedCommit)))
             throw Bad("the project data is invalid.");
         project.DeveloperIds ??= [];
+        project.PhaseCosts ??= [];
+        if (!Enum.IsDefined(project.Profile) || project.PhaseCosts.Count > ProjectPhaseNames.Length || project.PhaseCosts.Any(kv => !ProjectPhaseNames.Contains(kv.Key) || kv.Value is null || !kv.Value.Valid))
+            throw Bad("the project's profile or costs are invalid.");
         if (project.DeveloperIds.Count > MaxDevelopers || project.DeveloperIds.Any(d => d is null || !AgentIdPattern.IsMatch(d)) || project.DeveloperIds.Distinct().Count() != project.DeveloperIds.Count) throw Bad("the project's developers are invalid.");
         var board = new TaskBoard(workflow, workspace)
         {

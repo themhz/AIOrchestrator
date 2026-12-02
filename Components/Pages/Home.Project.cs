@@ -70,6 +70,32 @@ public partial class Home
     // Developers that cannot change files: they would "complete" tasks without writing anything.
     private IEnumerable<string> ReadOnlyDevelopers => nodes.Where(n => pjDevs.Contains(n.Id) && n.Agent.Sandbox == SandboxMode.ReadOnly).Select(n => n.Agent.Name);
 
+    // ---- the execution profile (token economy, see ExecutionProfiles.cs) ----
+
+    private void SetProfile(ChangeEventArgs e)
+    {
+        if (running || board is null || board.Project.Status == ProjectStatus.Running || !Enum.TryParse<ExecutionProfile>(e.Value?.ToString(), out var profile) || !Enum.IsDefined(profile)) return;
+        board.SetProfile(profile);
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = ($"Profile: {profile}. {ProfileText(profile)}", false);
+    }
+
+    private static string ProfileText(ExecutionProfile p) => p switch
+    {
+        ExecutionProfile.Economy => "Least tokens: low reasoning effort for simple work, short prompts and reports; simple tasks are checked by the final review instead of a review of their own.",
+        ExecutionProfile.Quality => "Most thorough: high reasoning effort, the fullest prompts; every task is reviewed.",
+        _ => "Effort matched to the task: low for simple, higher for complex work and corrections; focused prompts; every task is reviewed.",
+    };
+
+    // The profile can only choose reasoning efforts for agents that have a model set (an effort is always given together with a model).
+    private bool TeamHasModels => nodes.Where(n => n.Id == pjArchitect || n.Id == pjReviewer || pjDevs.Contains(n.Id)).Any(n => n.Agent.Model is not null);
+
+    private static string Credits2(double c) => CodexPricing.FormatCredits(c);
+    private static string Usd2(double c) => CodexPricing.FormatUsd(c / CodexPricing.CreditsPerUsd);
+    private static string PhaseLabel(string phase) => phase switch
+    {
+        "architect" => "Architect", "plan" => "Project Manager", "implement" => "Implementation", "review" => "Task reviews", "final-review" => "Final review", _ => phase,
+    };
+
     // ---- start / continue / reset -------------------------------------------------------------------------------------------------
 
     // Why the project cannot be started or continued now, or null.

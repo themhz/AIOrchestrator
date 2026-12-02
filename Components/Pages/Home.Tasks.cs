@@ -16,6 +16,7 @@ public partial class Home
     private string tfTitle = "", tfDescription = "", tfCriteria = "", tfAgent = "";
     private TaskPriority tfPriority = TaskPriority.Medium;
     private TaskState tfState = TaskState.Pending;
+    private TaskComplexity tfComplexity = TaskComplexity.Normal;
     private HashSet<string> tfDeps = [];
     private string? tfError;
     private string? taskConfirmDelete;     // "Delete" waits for a second click
@@ -90,6 +91,7 @@ public partial class Home
         if (board is null || running) return;
         (tfId, tfTitle, tfDescription, tfCriteria, tfAgent, tfPriority, tfState, tfDeps, tfError, taskNotice, taskConfirmDelete) =
             (null, "", "", "", "", TaskPriority.Medium, TaskState.Pending, [], null, null, null);
+        tfComplexity = TaskComplexity.Normal;
         taskFormOpen = true;
     }
 
@@ -98,6 +100,7 @@ public partial class Home
         if (running) return;
         (tfId, tfTitle, tfDescription, tfCriteria, tfAgent, tfPriority, tfState, tfDeps, tfError, taskNotice, taskConfirmDelete) =
             (t.Id, t.Title, t.Description, string.Join("\n", t.AcceptanceCriteria), t.AssignedAgentId ?? "", t.Priority, t.State, [.. t.Dependencies], null, null, null);
+        tfComplexity = t.Complexity;
         taskFormOpen = true;
     }
 
@@ -112,7 +115,7 @@ public partial class Home
     {
         if (board is null) return;
         var criteria = tfCriteria.Split('\n').Select(c => c.Trim()).Where(c => c.Length > 0).ToList();
-        var input = new TaskInput(tfTitle, tfDescription, tfPriority, criteria, [.. tfDeps.Order(StringComparer.Ordinal)], tfAgent.Length == 0 ? null : tfAgent, tfState);
+        var input = new TaskInput(tfTitle, tfDescription, tfPriority, criteria, [.. tfDeps.Order(StringComparer.Ordinal)], tfAgent.Length == 0 ? null : tfAgent, tfState, tfComplexity);
         var ok = tfId is null
             ? ApplyBoardChange(() => board.Add(input, AgentIds, out _), () => "Task created.", toForm: true)
             : ApplyBoardChange(() => board.Update(tfId, input, AgentIds), () => $"Saved {tfId}.", toForm: true);

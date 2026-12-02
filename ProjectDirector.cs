@@ -17,7 +17,8 @@ using System.Text;
 // corrections at most MaxFinalRounds times, and one run of the tasks never starts more than TaskRunner.MaxAgentRuns agent runs.
 public sealed record ProjectResult(ProjectStatus Status, string? Message);
 
-public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string, Agent> agents, string requirements, string workspace, string workflow, Action<TaskBoard> save, Agent? projectManager = null)
+public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string, Agent> agents, string requirements, string workspace, string workflow, Action<TaskBoard> save, Agent? projectManager = null,
+                             Func<CancellationToken, Task<IReadOnlyList<ModelOption>>>? listModels = null)
 {
     public const int MaxFinalRounds = 2;
 
@@ -38,10 +39,29 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     // The Architect and the final reviewer only READ: whatever sandbox their node has, they run read-only here (the copy keeps everything else: instructions, model, MCP permissions).
     private static string Cut(string? text, int max) => text is null ? "" : text.Length <= max ? text : text[..max] + "\n… (cut)";
 
+    public static string ArchitectPrompt(string requirements, IEnumerable<string> developerNames, int words) =>
+        ArchitectPrompt(requirements, developerNames) + $" Keep the plan concise: at most {words} words, as short lists - the Project Manager needs the structure, not prose.";
+
     public static string ArchitectPrompt(string requirements, IEnumerable<string> developerNames) =>
         $"Requirements:\n{requirements.Trim()}\n\nYou are the Architect of this project. A team of developers ({string.Join(", ", developerNames)}) will build it in parallel, each task in a Git worktree of its own, and a Project Manager will turn your plan into tasks. " +
         "Write the technical plan: the components and what each is responsible for, the interfaces and data between them, the order of the work and what can be done in parallel, the technologies, and the risks. " +
         "Do not write the code and do not change any file: your answer is the plan.";
+
+    // The final review with the profile's limits: the tasks whose own review was left to it (Economy) are listed WITH their acceptance criteria, so that every
+    // criterion is still checked once.
+    public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, string branch, string changes, PromptLimits limits)
+    {
+        var list = tasks.ToList();
+        var sb = new StringBuilder(FinalPrompt(requirements, list, branch, changes));
+        var deferred = list.Where(t => t.ReviewDeferred).ToList();
+        if (deferred.Count > 0)
+        {
+            sb.Append("\n\nThese tasks were NOT reviewed on their own: check every one of their acceptance criteria here as well:");
+            foreach (var t in deferred) sb.Append($"\n- {t.Id}: {t.Title}").Append(string.Concat(t.AcceptanceCriteria.Select(c => $"\n    - {c}")));
+        }
+        sb.Append($"\nKeep the feedback short and concrete: at most {limits.SummaryWords * 2} words.");
+        return sb.ToString();
+    }
 
     public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, string branch, string changes) =>
         $"Requirements:\n{requirements.Trim()}\n\nFinal review of the integrated application. You are in a READ-ONLY checkout of the branch {branch}, which contains the work of every completed task merged together. " +
@@ -56,7 +76,19 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         var p = board.Project;
         if (p.Status != ProjectStatus.Running) throw new InvalidOperationException("The project is not started.");
         if (Validate() is { } invalid) throw new InvalidOperationException(invalid);
-        var steps = new AgentStepRunner(cb, recorder.Add, sessions, pause);
+        // every run is recorded and added to the tokens and cost of its phase (and task)
+        var steps = new AgentStepRunner(cb, step => { recorder.Add(step); board.AddStepUsage(step); }, sessions, pause);
+        var profile = p.Profile;
+        var limits = ExecutionProfiles.Limits(profile);
+        // the models Codex offers (read-only model/list), to choose reasoning efforts: only asked when an agent of the team has a model set
+        IReadOnlyList<ModelOption>? models = null;
+        var team = p.DeveloperIds.Append(p.ArchitectId!).Append(board.ReviewerAgentId!).Select(id => agents[id]);
+        if (team.Any(a => a.Model is not null))
+        {
+            try { models = await (listModels ?? CodexModels.ListAsync)(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return await End(ProjectStatus.Stopped, "Stopped by the user."); }
+            catch (Exception) { models = null; } // no list: every agent keeps its own effort (nothing is guessed)
+        }
         async Task Save() { save(board); if (cb.Changed is not null) await cb.Changed(); }
         async Task<ProjectResult> End(ProjectStatus status, string? message)
         {
@@ -81,11 +113,12 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     if (p.Plan is null)
                     {
                         var id = p.ArchitectId!;
-                        var (plan, error, cancelled) = await steps.RunAsync(id, agents[id].AsReadOnly(),ArchitectPrompt(requirements, devs.Select(d => d.Name)), new StepInfo(null, "architect"), workspace, id, ct);
+                        var architect = ExecutionProfiles.ForRole(agents[id].AsReadOnly(), profile, "architect", models);
+                        var (plan, error, cancelled) = await steps.RunAsync(id, architect, ArchitectPrompt(requirements, devs.Select(d => d.Name), limits.PlanWords), new StepInfo(null, "architect"), workspace, id, ct);
                         if (cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
                         if (error is not null) return await End(ProjectStatus.Failed, $"The Architect failed: {error}");
                         if (string.IsNullOrWhiteSpace(plan)) return await End(ProjectStatus.Failed, "The Architect returned no plan.");
-                        p.Plan = Cut(ExecutionStore.Clean(plan.Trim()), TaskBoard.MaxPlanText);
+                        p.Plan = Cut(ExecutionStore.Clean(plan.Trim()), Math.Min(TaskBoard.MaxPlanText, limits.PlanChars)); // the plan the Project Manager gets: concise
                     }
                     p.Phase = ProjectPhase.Planning;
                     await Save();
@@ -95,7 +128,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 {
                     var corrective = p.FinalRounds > 0;   // after a rejected final review: only the tasks that fix what it found
                     var (id, architectName) = (p.ArchitectId!, agents[p.ArchitectId!].Name);
-                    var run = await ProjectManager.RunPlanAsync(steps, board, requirements, architectName, p.Plan, devs, devSet, corrective ? p.FinalFeedback : null, workspace, ct, save, projectManager);
+                    var run = await ProjectManager.RunPlanAsync(steps, board, requirements, architectName, p.Plan, devs, devSet, corrective ? p.FinalFeedback : null, workspace, ct, save, projectManager, project: true);
                     if (run.Cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
                     if (run.Error is not null) return await End(ProjectStatus.Failed, run.Error);
                     if (corrective && run.Outcome!.Created.Count == 0)
@@ -111,7 +144,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     if (board.Tasks.Any(t => t.State != TaskState.Completed))
                     {
                         board.SetIsolation(true, board.ParallelTasks);   // a project always works in worktrees: nothing touches the user's branch before the approval
-                        var runner = new TaskRunner(board, agents, requirements, workspace, save, Manager);
+                        var runner = new TaskRunner(board, agents, requirements, workspace, save, Manager, new TaskRunOptions(profile, models));
                         if (runner.Validate() is { } cannot)
                         {
                             var blocked = board.Tasks.Count(t => t.State == TaskState.Blocked);
@@ -137,9 +170,9 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     if (await Manager.ValidateAsync(path, branch, ct) is { } bad) return await End(ProjectStatus.Failed, $"The integration worktree is not usable: {bad}");
                     var changes = await Manager.DiffStatAsync(path, baseCommit, branch, ct);
                     var reviewerId = board.ReviewerAgentId!;
-                    var prompt = FinalPrompt(requirements, board.Tasks, branch, changes);
+                    var prompt = FinalPrompt(requirements, board.Tasks, branch, changes, limits);
                     var info = new StepInfo(null, "final-review", null, output => (ReviewDecision.TryParse(output, out var d, out _) ? (d!.Approved ? "final review: approved" : "final review: sent back") : "final review: no valid decision", null));
-                    var (output, error, cancelled) = await steps.RunAsync(reviewerId, agents[reviewerId].AsReadOnly(),prompt, info, path, reviewerId + "/final", ct);
+                    var (output, error, cancelled) = await steps.RunAsync(reviewerId, ExecutionProfiles.ForRole(agents[reviewerId].AsReadOnly(), profile, "final-review", models), prompt, info, path, reviewerId + "/final", ct);
                     if (cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
                     if (error is not null) return await End(ProjectStatus.Failed, $"The final review failed: {error}");
                     if (!ReviewDecision.TryParse(output!, out var decision, out var problem)) return await End(ProjectStatus.Failed, $"The final review did not answer with a valid decision ({problem}).");

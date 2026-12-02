@@ -406,3 +406,13 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .proj-approval { margin: 10px 0; padding: 10px; border: 1px solid #3fb950; border-radius: 8px; background: rgba(63, 185, 80, .07); }
 .proj-preview { min-height: 0; max-height: 180px; margin: 6px 0; padding: 6px; background: #15181c; border-radius: 6px; font-size: .75rem; }
 .proj-approval button { margin-right: 8px; }
+
+/* Token economy */
+.proj-profile-row { margin: 6px 0 2px; }
+.proj-profile-text { font-size: .75rem; }
+.proj-costs, .proj-task-costs { width: 100%; border-collapse: collapse; margin: 8px 0 4px; font-size: .75rem; }
+.proj-costs th, .proj-costs td, .proj-task-costs th, .proj-task-costs td { padding: 3px 6px; border-bottom: 1px solid #2a2f36; text-align: right; }
+.proj-costs th:first-child, .proj-costs td:first-child, .proj-task-costs th:first-child, .proj-task-costs td:first-child { text-align: left; }
+.proj-cost-total td { border-top: 1px solid #768390; }
+.task-cost { color: #9aa4b2; }
+.task-deferred { color: #58a6ff; }

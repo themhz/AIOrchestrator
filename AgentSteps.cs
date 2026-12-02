@@ -28,6 +28,8 @@ public sealed class AgentStepRunner(StepCallbacks callbacks, Action<StepRecord>?
             var (onActivity, activity) = WorkflowExecutor.CollectActivity(nodeId, callbacks.AgentActivity);
             var usage = new WorkflowExecutor.UsageCollector();
             var resume = agent.ReuseSession ? sessions?.Get(sessionKey) : null;
+            // a session is only resumed with the model and effort it was started with: when a profile gives a correction more reasoning, a new session starts
+            if (resume is not null && (resume.Model != agent.Model || resume.Effort != agent.ReasoningEffort)) resume = null;
             string? sessionId = null; ModelInfo? model = null;
             StepRecord Step(string? output, string? err, bool cancelled, ActivityStatus closeAs, string? decision = null)
             {

@@ -19,12 +19,14 @@ public static class ProjectManager
         You are the Project Manager of a software team. You turn the requirements, and the plan of the architect when there is one, into a short list of concrete tasks for the team's agents. You only plan: you do not write code and you change nothing.
 
         Answer with ONE JSON object and nothing else:
-        {"tasks":[{"key":"t1","title":"...","description":"...","priority":"High","acceptanceCriteria":["..."],"dependsOn":["..."],"agent":"agent-2"}]}
+        {"tasks":[{"key":"t1","title":"...","description":"...","priority":"High","complexity":"normal","acceptanceCriteria":["..."],"dependsOn":["..."],"agent":"agent-2"}]}
 
         Rules:
         - key: a short label you choose for the task (letters, digits, - or _), unique in your answer. It is only used inside your answer.
         - title: one line, at most 120 characters, specific. description: what has to be done and why.
         - priority: exactly one of Low, Medium, High, Critical.
+        - complexity: simple (a small, well-defined change), normal, or complex (several parts, risky, or new design). It decides how much reasoning the agent gets.
+        - Keep every description short (at most 80 words): the agent also gets the parts of the requirements that concern its task.
         - acceptanceCriteria: 1 to 20 short statements that a reviewer can check.
         - dependsOn: the keys of the tasks of your answer, or the ids (task-N) of tasks that already exist, that must be completed first. Never create a circle. Use [] when there is none.
         - agent: the id of one of the listed agents (for example agent-2), copied exactly. Never an agent that is not listed and never the reviewer.
@@ -37,7 +39,7 @@ public static class ProjectManager
 
     // The prompt: always starts with "Requirements:" like every agent prompt. <source> = the plan of the architect (null: none).
     public static string BuildPrompt(string requirements, string? sourceName, string? source, IEnumerable<(string Id, string Name, string Instructions)> agents,
-                                     string? reviewerId, IEnumerable<TaskItem> existing, string? feedback = null)
+                                     string? reviewerId, IEnumerable<TaskItem> existing, string? feedback = null, bool project = false)
     {
         var sb = new StringBuilder();
         sb.Append("Requirements:\n").Append(requirements.Trim());
@@ -60,6 +62,9 @@ public static class ProjectManager
             sb.Append("\n\nTasks that already exist (do not repeat them; you may depend on them by id):");
             foreach (var t in tasks.Take(100)) sb.Append($"\n- {t.Id} [{TaskBoard.StateLabel(t.State)}] {t.Title}");
         }
+        if (project)
+            sb.Append("\n\nThis is an autonomous project: every task is reviewed when it is done, and a final review checks the whole integrated application against the requirements. " +
+                      "Do NOT create tasks that only review, inspect, verify or sign off other work. Tasks that write or run tests are welcome.");
         if (!string.IsNullOrWhiteSpace(feedback))
         {
             var text = ExecutionStore.Clean(feedback.Trim())!;
@@ -82,15 +87,15 @@ public static class ProjectManager
     // usage) and, when it answered, the validated, all-or-nothing application of its plan to the board. <agentList> is what it may assign to, <agentIds> what is
     // accepted (the same set). The step is recorded as Failed when the plan was refused.
     public static async Task<PlanRun> RunPlanAsync(AgentStepRunner steps, TaskBoard board, string requirements, string? sourceName, string? source,
-        IEnumerable<(string Id, string Name, string Instructions)> agentList, IReadOnlySet<string> agentIds, string? feedback, string? where, CancellationToken ct, Action<TaskBoard>? save = null, Agent? manager = null)
+        IEnumerable<(string Id, string Name, string Instructions)> agentList, IReadOnlySet<string> agentIds, string? feedback, string? where, CancellationToken ct, Action<TaskBoard>? save = null, Agent? manager = null, bool project = false)
     {
         Outcome? outcome = null;
-        var prompt = BuildPrompt(requirements, sourceName, source, agentList, board.ReviewerAgentId, board.Tasks, feedback);
+        var prompt = BuildPrompt(requirements, sourceName, source, agentList, board.ReviewerAgentId, board.Tasks, feedback, project);
         var info = new StepInfo(null, "plan", null, answer =>
         {
             try
             {
-                outcome = Apply(board, ParsePlan(answer), agentIds);
+                outcome = Apply(board, ParsePlan(answer), agentIds, dropReviewOnly: project);
                 if (!outcome.Ok) return (null, "The plan was not applied: " + string.Join(" ", outcome.Errors));
                 if (outcome.Created.Count > 0) save?.Invoke(board);
                 return ($"{outcome.Created.Count} task(s) created, {outcome.Skipped.Count} duplicate(s) skipped", null);
@@ -103,7 +108,7 @@ public static class ProjectManager
 
     // ---- the answer --------------------------------------------------------------------------------------------------
 
-    public sealed record PlannedTask(string Key, string Title, string Description, string Priority, IReadOnlyList<string> Criteria, IReadOnlyList<string> DependsOn, string? Agent);
+    public sealed record PlannedTask(string Key, string Title, string Description, string Priority, IReadOnlyList<string> Criteria, IReadOnlyList<string> DependsOn, string? Agent, string Complexity = "");
 
     private static readonly Regex KeyPattern = new(@"\A[A-Za-z0-9_-]{1,32}\z"), TaskIdLike = new(@"\Atask-[0-9]+\z", RegexOptions.IgnoreCase);
 
@@ -141,7 +146,7 @@ public static class ProjectManager
                 }
                 if (item.ValueKind != JsonValueKind.Object) throw new InvalidDataException($"Task {n} is not an object.");
                 var agent = Text("agent", false);
-                result.Add(new PlannedTask(Text("key", true), Text("title", true), Text("description", false), Text("priority", false), Texts("acceptanceCriteria", true), Texts("dependsOn", false), agent.Length == 0 ? null : agent));
+                result.Add(new PlannedTask(Text("key", true), Text("title", true), Text("description", false), Text("priority", false), Texts("acceptanceCriteria", true), Texts("dependsOn", false), agent.Length == 0 ? null : agent, Text("complexity", false)));
             }
             return result;
         }
@@ -166,7 +171,9 @@ public static class ProjectManager
 
     // Validates the whole plan against the board and the agents of the workflow, and only then adds it - all of it or nothing.
     // Every error is reported (at most 10 shown); duplicates are not errors, they are skipped.
-    public static Outcome Apply(TaskBoard board, IReadOnlyList<PlannedTask> plan, IReadOnlySet<string> agentIds)
+    // dropReviewOnly (autonomous projects): tasks that only review / inspect / sign off other work are left out - the reviews and the final review do that - and the
+    // tasks that depended on them depend on what they depended on instead.
+    public static Outcome Apply(TaskBoard board, IReadOnlyList<PlannedTask> plan, IReadOnlySet<string> agentIds, bool dropReviewOnly = false)
     {
         var outcome = new Outcome();
         void Err(string message) { if (outcome.Errors.Count < 10) outcome.Errors.Add(message); }
@@ -185,21 +192,34 @@ public static class ProjectManager
             { Err($"{label}: unknown priority '{p.Priority}'."); continue; }
             if (p.Criteria.Count == 0 || p.Criteria.All(string.IsNullOrWhiteSpace)) { Err($"{label}: at least one acceptance criterion is required."); continue; }
             if (p.Agent is null) { Err($"{label}: no agent is assigned."); continue; }
+            if (!Enum.TryParse<TaskComplexity>(string.IsNullOrWhiteSpace(p.Complexity) ? nameof(TaskComplexity.Normal) : p.Complexity.Trim(), ignoreCase: true, out var complexity) || !Enum.IsDefined(complexity))
+            { Err($"{label}: unknown complexity '{p.Complexity}' (simple, normal or complex)."); continue; }
             if (!agentIds.Contains(p.Agent)) { Err($"{label}: {p.Agent} is not an agent of this workflow."); continue; }
             if (p.Agent == board.ReviewerAgentId) { Err($"{label}: {p.Agent} is the reviewer and cannot be assigned tasks."); continue; }
             // dependencies are checked below, once every key is known
-            var input = TaskBoard.Sanitize(new TaskInput(p.Title, p.Description, priority, p.Criteria, [], p.Agent, TaskState.Pending));
+            var input = TaskBoard.Sanitize(new TaskInput(p.Title, p.Description, priority, p.Criteria, [], p.Agent, TaskState.Pending, complexity));
             if (TaskBoard.ValidateShape(input) is { } shape) { Err($"{label}: {shape}"); continue; }
             shaped[p.Key] = (input, p);
         }
         if (!outcome.Ok) return outcome;
+
+        // 1b. review-only tasks (projects): left out; their dependents inherit their dependencies
+        var dropped = new Dictionary<string, IReadOnlyList<string>>();
+        if (dropReviewOnly)
+            foreach (var p in plan.Where(p => ExecutionProfiles.IsReviewOnly(shaped[p.Key].Input.Title, shaped[p.Key].Input.Description)))
+            {
+                dropped[p.Key] = p.DependsOn;
+                outcome.Skipped.Add($"{shaped[p.Key].Input.Title} (review only: the task reviews and the final review cover it)");
+            }
+        IEnumerable<string> Resolve(string raw, HashSet<string> seen) =>
+            dropped.TryGetValue(raw, out var through) ? (seen.Add(raw) ? through.Select(d => d.Trim()).Where(d => d.Length > 0).SelectMany(d => Resolve(d, seen)) : []) : [raw];
 
         // 2. duplicates: a title that already exists on the board, or an earlier task of this plan, is not added again
         var existingByTitle = new Dictionary<string, string>();
         foreach (var t in board.Tasks) existingByTitle.TryAdd(Normalize(t.Title), t.Id);
         var canonical = new Dictionary<string, string>();   // plan key -> the task that stands for it (an existing id, or the key of the first plan task with that title)
         var firstOfTitle = new Dictionary<string, string>();
-        foreach (var p in plan)
+        foreach (var p in plan.Where(p => !dropped.ContainsKey(p.Key)))
         {
             var norm = Normalize(shaped[p.Key].Input.Title);
             if (norm.Length == 0) { Err($"'{p.Key}': the title has no letters or digits."); continue; }
@@ -208,7 +228,7 @@ public static class ProjectManager
             else { firstOfTitle[norm] = p.Key; canonical[p.Key] = p.Key; }
         }
         if (!outcome.Ok) return outcome;
-        var kept = plan.Where(p => canonical[p.Key] == p.Key).ToList();
+        var kept = plan.Where(p => !dropped.ContainsKey(p.Key) && canonical[p.Key] == p.Key).ToList();
 
         // 3. dependencies: keys of this plan (a duplicate stands for the task it duplicates) or tasks that exist; no task on itself, no circle
         var deps = new Dictionary<string, List<string>>();  // kept key -> the keys / existing ids it depends on
@@ -216,7 +236,7 @@ public static class ProjectManager
         {
             var list = new List<string>();
             if (p.DependsOn.Count > TaskBoard.MaxDependencies) { Err($"'{p.Key}': more than {TaskBoard.MaxDependencies} dependencies."); continue; }
-            foreach (var raw in p.DependsOn.Select(d => d.Trim()).Where(d => d.Length > 0))
+            foreach (var raw in p.DependsOn.Select(d => d.Trim()).Where(d => d.Length > 0).SelectMany(d => Resolve(d, [])).Distinct())
             {
                 var dep = canonical.TryGetValue(raw, out var c) ? c : raw;
                 if (!canonical.ContainsKey(raw) && board.Get(raw) is null) { Err($"'{p.Key}': depends on '{raw}', which is neither a task of the plan nor an existing task."); continue; }

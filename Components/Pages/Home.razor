@@ -618,6 +618,18 @@
                 {
                     <p class="hint proj-readonly-hint">@string.Join(", ", ReadOnlyDevelopers) @(ReadOnlyDevelopers.Count() == 1 ? "is" : "are") read-only (Agent Settings → Sandbox): they cannot change files, so their tasks will not produce any work.</p>
                 }
+                <div class="task-pm-row proj-profile-row">
+                    <label class="task-inline">Profile
+                        <select class="proj-profile" value="@pj.Profile" @onchange="SetProfile" disabled="@(running || pj.Status == ProjectStatus.Running)">
+                            @foreach (var pr in Enum.GetValues<ExecutionProfile>()) { <option value="@pr">@pr</option> }
+                        </select>
+                    </label>
+                    <span class="mcp-meta proj-profile-text">@ProfileText(pj.Profile)</span>
+                </div>
+                @if (!TeamHasModels && pjDevs.Count > 0)
+                {
+                    <p class="mcp-meta proj-profile-hint">The agents of the team use Codex's Default model: the profile still keeps prompts and reports short, but it can only choose reasoning efforts for agents with a model set (Agent Settings → Model).</p>
+                }
                 <div class="task-pm-row proj-controls">
                     <button class="proj-start" @onclick="StartProjectAsync" disabled="@(blocker is not null || pj.Status != ProjectStatus.Idle)" title="Run the whole project: Architect, planning, tasks, final review">Start Project</button>
                     <button class="secondary proj-continue" @onclick="ContinueProjectAsync" disabled="@(blocker is not null || pj.Status is not (ProjectStatus.Stopped or ProjectStatus.Failed or ProjectStatus.NeedsAttention))" title="Go on from where the project stopped (Retry): nothing that is done is done again">Retry / Continue</button>
@@ -654,6 +666,33 @@
                 @if (runUsage is { } projectUsage)
                 {
                     <div class="wf-usage proj-usage"><span class="usage-label">Project</span>@UsageView((projectUsage, runWallMs is { } wall ? FormatDuration(TimeSpan.FromMilliseconds(wall)) : "running…"))@CostView(projectUsage)<p class="cost-note">Estimates only: not your actual subscription charges.</p></div>
+                }
+                @if (pj.PhaseCosts.Count > 0)
+                {
+                    <table class="proj-costs">
+                        <thead><tr><th>Phase</th><th>Runs</th><th>Input</th><th>Cached</th><th>Output</th><th>≈ Credits</th><th>≈ USD</th></tr></thead>
+                        <tbody>
+                            @foreach (var phase in TaskBoard.ProjectPhaseNames.Where(pj.PhaseCosts.ContainsKey))
+                            {
+                                var c = pj.PhaseCosts[phase];
+                                <tr class="proj-cost-@phase"><td>@PhaseLabel(phase)</td><td>@c.Runs</td><td>@Tokens(c.Input)</td><td>@Tokens(c.Cached)</td><td>@Tokens(c.Output)</td><td>@Credits2(c.Credits)@(c.Unpriced > 0 ? "*" : "")</td><td>$@Usd2(c.Credits)</td></tr>
+                            }
+                            <tr class="proj-cost-total"><td><b>Project</b></td><td>@pj.PhaseCosts.Values.Sum(c => c.Runs)</td><td>@Tokens(pj.PhaseCosts.Values.Sum(c => c.Input))</td><td>@Tokens(pj.PhaseCosts.Values.Sum(c => c.Cached))</td><td>@Tokens(pj.PhaseCosts.Values.Sum(c => c.Output))</td><td><b>@Credits2(pj.PhaseCosts.Values.Sum(c => c.Credits))</b></td><td>$@Usd2(pj.PhaseCosts.Values.Sum(c => c.Credits))</td></tr>
+                        </tbody>
+                    </table>
+                    @if (board.Tasks.Any(t => t.Cost is { Runs: > 0 }))
+                    {
+                        <table class="proj-task-costs">
+                            <thead><tr><th>Task</th><th>Complexity</th><th>Runs</th><th>Input</th><th>Output</th><th>≈ Credits</th></tr></thead>
+                            <tbody>
+                                @foreach (var t in board.Tasks.Where(t => t.Cost is { Runs: > 0 }))
+                                {
+                                    <tr class="proj-task-cost" data-task="@t.Id"><td>@t.Id @t.Title@(t.ReviewDeferred ? " (final review)" : "")</td><td>@t.Complexity.ToString().ToLowerInvariant()</td><td>@t.Cost!.Runs</td><td>@Tokens(t.Cost.Input)</td><td>@Tokens(t.Cost.Output)</td><td>@Credits2(t.Cost.Credits)</td></tr>
+                                }
+                            </tbody>
+                        </table>
+                    }
+                    <p class="cost-note">Tokens as reported by Codex; credits and USD are ESTIMATES from the public price list (* = some runs could not be priced).</p>
                 }
                 @if (pj.Status == ProjectStatus.Completed)
                 {
@@ -725,6 +764,12 @@
                         <label>Status</label>
                         <select class="task-status-select" @bind="tfState">
                             @foreach (var s in Enum.GetValues<TaskState>()) { <option value="@s">@TaskBoard.StateLabel(s)</option> }
+                        </select>
+                    </div>
+                    <div>
+                        <label>Complexity</label>
+                        <select class="task-complexity" @bind="tfComplexity" title="In an autonomous project it decides how much reasoning the agent gets">
+                            @foreach (var c in Enum.GetValues<TaskComplexity>()) { <option value="@c">@c</option> }
                         </select>
                     </div>
                     <div>
@@ -866,6 +911,12 @@
                                             TaskIntegration.Merged => "merged" + (t.IntegratedCommit is null ? "" : " (" + Short(t.IntegratedCommit) + ")"),
                                             _ => "CONFLICT: worktree and branch are kept",
                                         })</div>
+                                    }
+                                    @if (t.Complexity != TaskComplexity.Normal) { <div class="task-meta task-complexity-info">Complexity: @t.Complexity.ToString().ToLowerInvariant()</div> }
+                                    @if (t.ReviewDeferred) { <div class="task-meta task-deferred">Reviewed by the final review</div> }
+                                    @if (t.Cost is { Runs: > 0 } tc)
+                                    {
+                                        <div class="task-meta task-cost" title="Tokens reported by Codex for every agent run of this task (implementation and reviews), and the ESTIMATED cost">Tokens @Tokens(tc.Input) in · @Tokens(tc.Output) out · ≈ @Credits2(tc.Credits) credits@(tc.Unpriced > 0 ? " (+" + tc.Unpriced + " not priced)" : "") · @tc.Runs run(s)</div>
                                     }
                                     @if (t.State == TaskState.Completed && t.Worktree is not null)
                                     {

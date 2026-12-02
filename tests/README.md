@@ -13,12 +13,13 @@ tests/
 │   ├── SharedMemory.Tests/     shared memory: validation, limits, thread safety
 │   ├── TaskBoard.Tests/        Task Board: validation, circular dependencies, persistence, isolation, untrusted files
 │   ├── TaskRunner.Tests/       Project Manager plan validation and the task runner: scheduling, review, limits, Stop (fake agents)
+│   ├── Profiles.Tests/         token economy of projects: efforts per profile, focused prompts, review-only tasks, deferred reviews, cost per task and phase (fake agents)
 │   ├── UsageBudget.Tests/      Usage Budget: the arithmetic, the self-pausing gate, chains / parallel / loops / Retry / Continue Loop / tasks (fake agents)
 │   └── Worktrees.Tests/        Git worktree isolation and the autonomous project with REAL Git in temp repositories: hooks off, worktrees, merges, conflicts, parallel tasks, phases, approval (fake agents)
 ├── e2e/                   browser end-to-end suites (Node.js) + runners
 │   ├── run-e2e.ps1             run ONE suite
 │   ├── run-all.ps1             FULL REGRESSION (all suites, one after the other)
-│   ├── e2e.mjs, e2e2.mjs … e2e39.mjs
+│   ├── e2e.mjs, e2e2.mjs … e2e40.mjs
 │   ├── mock/                   mock MCP servers (stdio and HTTP) used by the MCP suites
 │   ├── CATALOG.md              what every suite covers (generated: node tests/e2e/make-catalog.mjs)
 │   └── make-catalog.mjs
@@ -46,6 +47,7 @@ dotnet run --project tests/unit/AgentActivity.Tests       # live agent activity:
 dotnet run --project tests/unit/SharedMemory.Tests       # shared memory
 dotnet run --project tests/unit/TaskBoard.Tests           # Task Board (a throw-away folder in %TEMP%)
 dotnet run --project tests/unit/TaskRunner.Tests          # Project Manager plans and the task runner (fake agents)
+dotnet run --project tests/unit/Profiles.Tests            # execution profiles (token economy) of autonomous projects
 dotnet run --project tests/unit/UsageBudget.Tests         # Usage Budget Control (fake agents that report 20 credits per run)
 dotnet run --project tests/unit/Worktrees.Tests           # Git worktree isolation (needs git on the PATH; repositories in %TEMP%, no remote)
 ```
@@ -87,6 +89,7 @@ suite covers; for example:
 | `e2e33` | Continue Loop |
 | `e2e34` | Live agent activity: the current activity and elapsed time, the scrollable list, redaction, loops, parallel branches, Stop, Retry, history |
 | `e2e35` | Task Board: create / edit / assign / move / delete, circular dependencies, persistence, isolation per workflow and workspace, storage outside the workspace |
+| `e2e40` | Execution profiles (real Git, fake Codex): Economy vs Quality efforts per role and complexity, review-only tasks left out, deferred reviews, concise prompts, cost per phase and task |
 | `e2e39` | Autonomous team (Start Project, real Git, fake Codex): team selection, all phases, read-only Architect and final review, explicit approval before the user's branch, Stop / Continue, budget pause between phases |
 | `e2e38` | Git worktree isolation (real Git, fake Codex): parallel tasks in their own worktrees, dependencies, integration before Completed, conflicts, no changes to the workspace's branch, no hooks, removal, sequential mode |
 | `e2e37` | Usage Budget: entry and validation, the progress display, pausing when it is reached or the cost is unknown, raising it and resuming, Retry / Continue Loop / parallel / tasks, the history |
@@ -100,7 +103,7 @@ To keep a change cheap, run **the suites that touch it**, not everything (a hand
 .\tests\e2e\run-all.ps1 -Only e2e29,e2e33       # a selection, with a summary
 .\tests\e2e\run-all.ps1 -Skip e2e8              # everything except some suites
 ```
-The full regression runs all 38 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
+The full regression runs all 39 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
 deliberately take a moment to run. A summary goes to `tests/.work/full-regression/summary.txt` with one log per suite; the exit
 code is 0 only if every suite passed. Live tests are never part of it.
 
