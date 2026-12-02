@@ -91,15 +91,27 @@ Remove-Item $env:STUBLIMITSFILE, $env:STUBAPPLOG -ErrorAction SilentlyContinue
 Remove-Item $env:STUBLOG, $env:STUBARGSLOG, "$($env:STUBLOG).times" -ErrorAction SilentlyContinue
 Set-Content $env:STUBMCPFILE "[]"   # default: no MCP servers configured
 
+# The app only accepts the browser that signed in with its access token (see LocalAccess.cs). As its launcher, the runner chooses the token (random,
+# for this run only; the app removes it from its own environment) and the headless browser starts at the sign-in link. The app opens no browser itself.
+$tokenBytes = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($tokenBytes)
+$env:AIORCHESTRATOR_ACCESS_TOKEN = -join ($tokenBytes | ForEach-Object { $_.ToString('x2') })
+$env:AIORCHESTRATOR_NO_BROWSER = "1"
+
 $app = $null; $code = 1
 try {
   $app = Start-Process dotnet -ArgumentList 'run', '-c', $Configuration, '--no-build', '--launch-profile', 'http' -WorkingDirectory $appDir -PassThru -WindowStyle Hidden
-  for ($i = 0; $i -lt 60; $i++) {                       # wait (up to 30 s) until the app answers
-    try { Invoke-WebRequest "http://localhost:5199/" -UseBasicParsing -TimeoutSec 2 | Out-Null; break } catch { Start-Sleep -Milliseconds 500 }
+  for ($i = 0; $i -lt 60; $i++) {                       # wait (up to 30 s) until the app answers (its sign-in page needs no session)
+    try { Invoke-WebRequest "http://localhost:5199/auth" -UseBasicParsing -TimeoutSec 2 | Out-Null; break } catch { Start-Sleep -Milliseconds 500 }
   }
   $profileDir = "$work\profile-$($Test -replace '[\\/]', '-')"; Remove-Item $profileDir -Recurse -Force -ErrorAction SilentlyContinue
-  Start-Process $browser -ArgumentList '--headless=new', '--disable-gpu', '--window-size=1300,900', '--remote-debugging-port=9333', "--user-data-dir=$profileDir", 'about:blank' | Out-Null
-  Start-Sleep 4
+  Start-Process $browser -ArgumentList '--headless=new', '--disable-gpu', '--window-size=1300,900', '--remote-debugging-port=9333', "--user-data-dir=$profileDir", "http://localhost:5199/auth#$($env:AIORCHESTRATOR_ACCESS_TOKEN)" | Out-Null
+  $signedIn = $false                                     # the sign-in page posts the token and moves on to the app: wait (up to 20 s) until it is there
+  for ($i = 0; $i -lt 40 -and -not $signedIn; $i++) {
+    Start-Sleep -Milliseconds 500
+    try { $signedIn = (Invoke-WebRequest "http://127.0.0.1:9333/json" -UseBasicParsing -TimeoutSec 3).Content -match '"url":\s*"http://localhost:5199/"' } catch { }   # (the DevTools port is IPv4 only: "localhost" would try ::1 first)
+  }
+  if (-not $signedIn) { Write-Warning "The test browser did not get past the app's sign-in page." }
+  Start-Sleep 1
   node $suite
   $code = $LASTEXITCODE
 } finally {

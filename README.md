@@ -93,8 +93,8 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   from their work. A merge conflict is aborted cleanly and **Blocks only that task**, whose worktree and branch are kept untouched. The
   board shows each task's branch, worktree and integration status. It never merges into your own branch (except the one merge a person approves at the end of an autonomous project), never pushes, never deletes
   uncommitted work (a finished task's worktree can be removed on request with the plain `git worktree remove`, which refuses when
-  anything is uncommitted), every worktree is checked again before every agent run, and **Git hooks are disabled** for all Git commands
-  the orchestrator runs. Sequential execution in the workspace stays available (the default).
+  anything is uncommitted), every worktree is checked again before every agent run and before every Git operation on it, and **Git hooks are disabled** for all Git commands
+  the orchestrator runs. Git never starts a program the repository controls (see *Security*). Sequential execution in the workspace stays available (the default).
 - Every agent run is an ordinary one (same sandbox, MCP isolation, workspace and security verification); the sessions of agents with
   *Reuse session*, the token usage and the Execution History steps (with the task and its role) go on across the runs of one execution.
 
@@ -161,6 +161,31 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   and the arguments and results of tool calls are never read, shown or stored.
 - Workflow files, history files and memory are validated as untrusted input.
 
+### Security (the orchestrator's own Git commands)
+Agents write files in their worktree (and, in sequential mode, in the Project Workspace), so nothing there may decide what Git starts:
+- The Git metadata is located from trusted places only, by reading files: the workspace's own `.git` folder and, for a worktree, its registration in
+  `.git\worktrees`. A worktree's `.git` file is only compared with that registration (a changed one refuses everything), never followed; links and a
+  `commondir` that leads elsewhere are refused. Git is always started with `--git-dir` / `--work-tree`, from an absolute path, without any `GIT_*`
+  variable of the app, with hooks, fsmonitor, signing, editors, pagers, submodule recursion, automatic maintenance and every transport switched off.
+- While Git runs, the repository's config and the worktree's registration and `.git` file are held open read-only: nobody can change them between the
+  check and the use.
+- If the repository's **own** configuration (`.git/config`, not your global one) defines a program Git could start - a filter, textconv, diff or merge
+  driver, an external diff, an `include`, a Git LFS transfer program - the orchestrator runs no Git there and says why. Git LFS and other filters
+  installed in your **global** configuration keep working. Diffs never use external diff or textconv.
+- Anything that cannot be verified is refused: the task is Blocked (or the project step fails) with the reason; nothing was run.
+
+### Security (who may use the app)
+- It listens on **this computer only** (loopback): another address in `--urls`, `ASPNETCORE_URLS`, the Kestrel configuration or `HTTP_PORTS` stops it
+  before it starts, and the addresses it really bound are checked again.
+- Every request must come from a loopback address, name the app in its `Host` header (`localhost`, `127.0.0.1` or `[::1]` with its own port) and,
+  when the browser says where it comes from (`Origin`, `Sec-Fetch-Site`), come from the app's own page. This defeats **DNS rebinding** and
+  cross-site requests, also on the Blazor / SignalR WebSocket.
+- **Sign-in**: every page, file and the Blazor connection needs a session cookie (HttpOnly, SameSite=Strict). When the app starts it opens your
+  default browser at its **sign-in link** (`http://localhost:<port>/auth#<token>`). The token is random and new at every start, kept in memory, and sits
+  in the link's *fragment*, which browsers never send to a server, so it never appears in a request or a log; the console only says where the app runs.
+  To open the app again (another browser, or after closing it), use the shortcut `Open AI Orchestrator (<port>).url` in
+  `%LOCALAPPDATA%\AIOrchestrator` (removed when the app stops). After a restart a new link is made.
+
 ---
 
 ## Built with
@@ -194,11 +219,13 @@ git clone <your-repository-url>
 cd AIOrchestrator
 dotnet run
 ```
-Open <http://localhost:5199>. (A Debug run opens the browser for you.) For a Release run:
+The app opens your default browser at its sign-in link and you are in (see *Security (who may use the app)*). To open it again later, use the
+shortcut `Open AI Orchestrator (5199).url` in `%LOCALAPPDATA%\AIOrchestrator`: just opening <http://localhost:5199> shows *Sign-in required*.
+For a Release run:
 ```powershell
 dotnet run -c Release
 ```
-To use another address: `dotnet run --urls http://localhost:6000`.
+To use another address on this computer: `dotnet run --urls http://localhost:6000`. Set `AIORCHESTRATOR_NO_BROWSER=1` to not open a browser.
 
 ### Quick start
 1. Type what to build in the **Requirements** box.
@@ -221,8 +248,11 @@ Data is kept under `%LOCALAPPDATA%\AIOrchestrator\`. Each folder can be moved wi
 | `AIORCHESTRATOR_AGENTMEMORY` | `%LOCALAPPDATA%\AIOrchestrator\agent-memory` | persistent agent memories |
 | `AIORCHESTRATOR_TASKS` | `%LOCALAPPDATA%\AIOrchestrator\tasks` | Task Board data (one folder per workflow) |
 
+| `AIORCHESTRATOR_NO_BROWSER` | (not set) | `1`: do not open the browser at start (use the shortcut instead) |
+| `AIORCHESTRATOR_ACCESS_TOKEN` | (random) | for launchers only (the test runners): the sign-in token to use, 32-256 letters, digits, `-` or `_`; removed from the app's environment at once and never printed |
+
 The listening address is set in [`Properties/launchSettings.json`](Properties/launchSettings.json) (default `http://localhost:5199`)
-or with `--urls`. The app has no authentication: run it only on `localhost` and do not expose the port.
+or with `--urls`. Only loopback addresses are accepted, and only the browser that opened the sign-in link can use the app.
 
 ---
 
@@ -231,6 +261,7 @@ or with `--urls`. The app has no authentication: run it only on `localhost` and 
 ```
 AIOrchestrator.csproj        the web app
 Program.cs                   host setup
+LocalAccess.cs               who may use the app: loopback only, Host / Origin checks, the sign-in link and the session cookie
 Components/Pages/Home.*      the single page: canvas, run/retry/continue, history, memory, MCP, usage (partial classes)
 WorkflowExecutor.cs          runs a graph: parallel branches, IF, Loop, pause/stop, retry, continue loop
 RetryState.cs                what is kept to retry a failed agent or continue an exhausted loop
@@ -239,14 +270,14 @@ ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, 
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
 ProjectDirector.cs, AgentSteps.cs   the autonomous team (phases, correction limits, the approval merge) and the shared "run an agent as a step"
-GitWorktrees.cs               Git worktree isolation: the Git command runner (hooks off) and the worktree / integration manager
+GitWorktrees.cs               Git worktree isolation: the guarded Git command runner (verified metadata, no hooks or repository programs) and the worktree / integration manager
 ExecutionProfiles.cs          the token economy of projects: reasoning efforts, focused prompts, review-only tasks, cost per task and phase
 UsageBudget.cs                the usage budget: the arithmetic and the gate that pauses new agent runs (see also PauseControl.cs)
 SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
 tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles)
-tests/e2e                    39 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
+tests/e2e                    40 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README

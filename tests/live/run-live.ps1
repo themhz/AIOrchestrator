@@ -49,13 +49,17 @@ if (Get-NetTCPConnection -LocalPort 5199, 9333 -State Listen -ErrorAction Silent
 $env:PATH = "$(Join-Path $live 'codex-shim');$env:PATH"
 $env:AIO_LIVE_WORK = $work; $env:AIO_APP_DIR = $appDir
 $env:AIORCHESTRATOR_WORKFLOWS = "$work\workflows"; $env:AIORCHESTRATOR_HISTORY = "$work\history"; $env:AIORCHESTRATOR_AGENTMEMORY = "$work\agentmem"; $env:AIORCHESTRATOR_TASKS = "$work\tasks"
+# the app only accepts the browser that signed in with its access token (see LocalAccess.cs): the runner chooses it and the browser starts at the sign-in link
+$tokenBytes = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($tokenBytes)
+$env:AIORCHESTRATOR_ACCESS_TOKEN = -join ($tokenBytes | ForEach-Object { $_.ToString('x2') })
+$env:AIORCHESTRATOR_NO_BROWSER = "1"
 $app = $null; $code = 1
 try {
   $app = Start-Process dotnet -ArgumentList 'run', '-c', $Configuration, '--no-build', '--launch-profile', 'http' -WorkingDirectory $appDir -PassThru -WindowStyle Hidden
-  for ($i = 0; $i -lt 60; $i++) { try { Invoke-WebRequest "http://localhost:5199/" -UseBasicParsing -TimeoutSec 2 | Out-Null; break } catch { Start-Sleep -Milliseconds 500 } }
+  for ($i = 0; $i -lt 60; $i++) { try { Invoke-WebRequest "http://localhost:5199/auth" -UseBasicParsing -TimeoutSec 2 | Out-Null; break } catch { Start-Sleep -Milliseconds 500 } }
   $profileDir = "$work\profile-$Test"; Remove-Item $profileDir -Recurse -Force -ErrorAction SilentlyContinue
-  Start-Process $browser -ArgumentList '--headless=new', '--disable-gpu', '--window-size=1300,1000', '--remote-debugging-port=9333', "--user-data-dir=$profileDir", 'about:blank' | Out-Null
-  Start-Sleep 4
+  Start-Process $browser -ArgumentList '--headless=new', '--disable-gpu', '--window-size=1300,1000', '--remote-debugging-port=9333', "--user-data-dir=$profileDir", "http://localhost:5199/auth#$($env:AIORCHESTRATOR_ACCESS_TOKEN)" | Out-Null
+  Start-Sleep 5
   node (Join-Path $live "$Test.mjs")
   $code = $LASTEXITCODE
 } finally {

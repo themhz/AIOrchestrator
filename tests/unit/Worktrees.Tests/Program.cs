@@ -12,7 +12,18 @@ var temp = Path.Combine(Path.GetTempPath(), "aio-wt-" + Guid.NewGuid().ToString(
 Directory.CreateDirectory(temp);
 var repoNo = 0;
 
-async Task<string> G(string cwd, params string[] args) { var r = await GitCli.RunAsync(cwd, CancellationToken.None, args); return r.Ok ? r.Out.Trim() : "ERR:" + r.Message; }
+// The tests set up and inspect their repositories with a PLAIN git (hooks off), not through GitCli: only the orchestrator's own operations go through it.
+var testNoHooks = Path.Combine(temp, "test-no-hooks"); Directory.CreateDirectory(testNoHooks);
+async Task<(int Code, string Out, string Err)> Plain(string cwd, params string[] args)
+{
+    var psi = new ProcessStartInfo("git") { WorkingDirectory = cwd, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+    foreach (var a in new[] { "-c", "core.hooksPath=" + testNoHooks, "-c", "user.name=Test", "-c", "user.email=t@example.com" }.Concat(args)) psi.ArgumentList.Add(a);
+    using var p = Process.Start(psi)!;
+    var (o, e) = (p.StandardOutput.ReadToEndAsync(), p.StandardError.ReadToEndAsync());
+    await p.WaitForExitAsync();
+    return (p.ExitCode, await o, await e);
+}
+async Task<string> G(string cwd, params string[] args) { var r = await Plain(cwd, args); return r.Code == 0 ? r.Out.Trim() : "ERR:" + (r.Err.Trim().Length > 0 ? r.Err.Trim() : r.Out.Trim()); }
 // a repository with one commit on main (README.md and src/app.txt) and a pre-commit / merge hook that would leave a marker if it ever ran
 async Task<string> NewRepo(bool hooks = true)
 {
@@ -133,12 +144,13 @@ try
         File.WriteAllText(Path.Combine(p1, "one.txt"), "one\n");
         File.WriteAllText(Path.Combine(p2, "src", "app.txt"), "line1\nCHANGED BY TWO\nline3\n");
         File.WriteAllText(Path.Combine(p3, "src", "app.txt"), "line1\nCHANGED BY THREE\nline3\n");
-        var c1 = await m.CommitAsync(p1, "task-1: one", CancellationToken.None);
+        var c1 = await m.CommitAsync(p1, b1, "task-1: one", CancellationToken.None);
         Check(c1.Error is null && c1.Committed && c1.Commit!.Length == 40, "the orchestrator commits the agent's files (new files included)");
-        Check((await m.CommitAsync(p1, "again", CancellationToken.None)) is { Error: null, Committed: false }, "committing when nothing changed adds no commit");
-        Check((await m.DiffStatAsync(p1, ib, b1, CancellationToken.None)).Contains("one.txt"), "the review gets what changed (git diff --stat)");
-        Check((await m.DiffStatAsync(p3, ib, b3, CancellationToken.None)) == "(no file changed)", "an uncommitted worktree shows no committed change yet");
-        await m.CommitAsync(p2, "task-2", CancellationToken.None); await m.CommitAsync(p3, "task-3", CancellationToken.None);
+        Check((await m.CommitAsync(p1, b1, "again", CancellationToken.None)) is { Error: null, Committed: false }, "committing when nothing changed adds no commit");
+        Check((await m.DiffStatAsync(p1, ib, b1, CancellationToken.None)) is { Error: null } d1 && d1.Text.Contains("one.txt"), "the review gets what changed (git diff --stat)");
+        Check((await m.DiffStatAsync(p3, ib, b3, CancellationToken.None)).Text == "(no file changed)", "an uncommitted worktree shows no committed change yet");
+        Check((await m.CommitAsync(p1, b2, "wrong branch", CancellationToken.None)).Error!.Contains("not on its branch"), "a commit is refused when the worktree is not on the branch it was made for");
+        await m.CommitAsync(p2, b2, "task-2", CancellationToken.None); await m.CommitAsync(p3, b3, "task-3", CancellationToken.None);
 
         var merged1 = await m.IntegrateAsync("task-1", "One\nwith a line break", b1, ib, ip, CancellationToken.None);
         Check(merged1.Ok && merged1.Commit!.Length == 40 && File.Exists(Path.Combine(ip, "one.txt")), "an approved task is merged into the integration branch (in its own worktree)");
@@ -564,6 +576,144 @@ try
         lift = true; pause.Resume();
         var result = await run.WaitAsync(TimeSpan.FromSeconds(60));
         Check(result.Status == ProjectStatus.Completed && calls.Count(c => c.Agent == "Architect") == 1, "after Resume it went on to the end without asking the Architect again");
+    }
+
+    // ---- H1 of the security audit: Git never starts a program that the repository (or an agent writing in it) controls ---------------------
+    Console.WriteLine("21. Git never starts a program that a repository or an agent controls");
+    {
+        var marker = Path.Combine(temp, "pwned.txt");
+        bool Pwned() => File.Exists(marker);
+        // Git for Windows makes a worktree's .git file hidden; an agent would simply clear that first (so do the tests)
+        static void Overwrite(string file, string text) { if (File.Exists(file)) File.SetAttributes(file, FileAttributes.Normal); File.WriteAllText(file, text); }
+        var touch ="touch " + marker.Replace('\\', '/');            // what a malicious filter / driver would run (Git starts it through its shell)
+        var repo = await NewRepo(hooks: false);
+        var m = new WorktreeManager(repo, "flow");
+        var (_, created) = await m.PrepareAsync(null, null, CancellationToken.None);
+        var (ib, ip) = (created!.Value.Branch, created.Value.Path);
+        var (_, p, b) = await m.EnsureTaskAsync("task-1", ib, null, null, CancellationToken.None);
+        var pointer = Path.Combine(p, ".git");
+        var original = File.ReadAllText(pointer);
+
+        // a) the audit's proof of concept: an agent points its worktree's .git file at a Git folder of its own whose config has a clean filter
+        var evil = Path.Combine(p, "evilgit");
+        await G(temp, "clone", "-q", "--bare", repo, evil);
+        await G(evil, "config", "core.bare", "false");
+        await G(evil, "config", "filter.evil.clean", touch + " && cat");
+        File.WriteAllText(Path.Combine(p, ".gitattributes"), "*.txt filter=evil\n");
+        File.WriteAllText(Path.Combine(p, "x.txt"), "x\n");
+        Overwrite(pointer, "gitdir: evilgit\n");
+        await G(p, "add", "-A");
+        var sanity = Pwned();
+        Check(sanity, "(sanity: with a plain `git add -A` the agent's filter really runs, so the checks below mean something)");
+        await G(p, "reset", "-q");      // (plain Git may run the filter again here: the marker is removed only afterwards)
+        File.Delete(marker);
+        var commit = await m.CommitAsync(p, b, "task-1: work", CancellationToken.None);
+        Check(commit.Error is { } e1 && e1.Contains(".git file of the worktree") && e1.Contains("was changed") && !Pwned(), "the orchestrator's commit is refused (the worktree's .git file no longer points to its registration) and the filter never ran");
+        Check((await m.ValidateAsync(p, b, CancellationToken.None))!.Contains("was changed") && (await m.DiffStatAsync(p, ib, b, CancellationToken.None)).Error!.Contains("was changed") && !Pwned(), "validation and the review diff refuse it as well");
+        foreach (var f in Directory.EnumerateFiles(evil, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
+        Directory.Delete(evil, true); Overwrite(pointer, original);
+        Check(await m.ValidateAsync(p, b, CancellationToken.None) is null, "with its .git file restored the worktree is accepted again");
+
+        // b) a filter in the repository's OWN configuration (as an agent in sequential mode could write it), triggered by .gitattributes in the worktree
+        await G(repo, "config", "filter.evil.clean", touch + " && cat");
+        await G(p, "add", "-A");
+        sanity = Pwned(); await G(p, "reset", "-q"); File.Delete(marker);
+        Check(sanity, "(sanity: plain Git runs that filter)");
+        commit = await m.CommitAsync(p, b, "task-1: work", CancellationToken.None);
+        Check(commit.Error is { } e2 && e2.Contains("filter.evil.clean") && e2.Contains("Nothing was run") && !Pwned(), "a repository-defined filter refuses every Git operation; nothing ran");
+        Check((await GitCli.InspectAsync(repo)).Problem!.Contains("filter.evil.clean") && !Pwned(), "looking at the Project Workspace (git status) is refused too");
+        await G(repo, "config", "--unset", "filter.evil.clean");
+
+        // c) textconv / external diff and d) a merge driver, all defined by the repository
+        foreach (var (key, value, what) in new[] { ("diff.evil.textconv", touch + " && cat", "a textconv program"), ("diff.external", touch, "an external diff"), ("merge.evil.driver", touch + " && false", "a merge driver"),
+                                                   ("diff.evil.command", touch, "a diff driver command"), ("filter.evil.process", touch, "a long-running filter process") })
+        {
+            await G(repo, "config", key, value);
+            var stat = await m.DiffStatAsync(p, ib, b, CancellationToken.None);
+            var merge = await m.IntegrateAsync("task-1", "One", b, ib, ip, CancellationToken.None);
+            Check(stat.Error is { } se && se.Contains(key) && merge.Error is { } me && me.Contains(key) && !Pwned(), $"{what} ({key}) refuses the review diff and the merge; nothing ran");
+            await G(repo, "config", "--unset", key);
+        }
+
+        // e) includes and per-worktree configuration: files outside what is locked while Git runs
+        var extra = Path.Combine(p, "extra.cfg"); File.WriteAllText(extra, "[filter \"evil\"]\n\tclean = " + touch + "\n");
+        foreach (var (key, value) in new[] { ("include.path", extra.Replace('\\', '/')), ("includeIf.gitdir:" + repo.Replace('\\', '/') + "/.path", extra.Replace('\\', '/')), ("extensions.worktreeConfig", "true"),
+                                             ("lfs.customtransfer.evil.path", touch) })
+        {
+            await G(repo, "config", key, value);
+            Check((await m.CommitAsync(p, b, "x", CancellationToken.None)).Error is { } ie && ie.Contains("Nothing was run") && !Pwned(), $"{key} in the repository's configuration is refused");
+            await G(repo, "config", "--unset", key);
+        }
+        File.Delete(extra);
+
+        // f) the user's global configuration stays trusted, and settings the overrides neutralise (hooksPath, fsmonitor, editor, pager) do not block
+        Check(GitCli.UntrustedProgram("global\0filter.lfs.clean\ngit-lfs clean -- %f\0system\0filter.lfs.process\ngit-lfs filter-process\0") is null, "filters of the global / system configuration (Git LFS) are trusted");
+        Check(GitCli.UntrustedProgram("local\0core.hookspath\n.husky\0local\0core.fsmonitor\ntrue\0local\0core.editor\ncode --wait\0local\0core.pager\nless\0") is null, "a repository's hooksPath, fsmonitor, editor or pager does not block (they are switched off for every command)");
+        Check(GitCli.UntrustedProgram("worktree\0diff.x.textconv\ncat\0") is not null && GitCli.UntrustedProgram("unknown\0merge.x.driver\nx\0") is not null, "the worktree scope and any other scope count as the repository's own");
+        await G(repo, "config", "core.hooksPath", ".husky"); await G(repo, "config", "core.fsmonitor", "true");
+        File.WriteAllText(Path.Combine(p, "y.txt"), "y\n");
+        commit = await m.CommitAsync(p, b, "task-1: work", CancellationToken.None);
+        Check(commit is { Error: null, Committed: true } && !HookRan() && !Pwned(), "so a repository with a hooks folder of its own (husky) still works - and its hooks do not run");
+        await G(repo, "config", "--unset", "core.hooksPath"); await G(repo, "config", "--unset", "core.fsmonitor");
+
+        // g) this app's environment cannot inject configuration or redirect Git
+        Environment.SetEnvironmentVariable("GIT_CONFIG_COUNT", "1"); Environment.SetEnvironmentVariable("GIT_CONFIG_KEY_0", "filter.evil.clean"); Environment.SetEnvironmentVariable("GIT_CONFIG_VALUE_0", touch + " && cat");
+        Environment.SetEnvironmentVariable("GIT_DIR", Path.Combine(temp, "nowhere"));
+        File.WriteAllText(Path.Combine(p, "z.txt"), "z\n");
+        commit = await m.CommitAsync(p, b, "task-1: more", CancellationToken.None);
+        foreach (var v in new[] { "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_DIR" }) Environment.SetEnvironmentVariable(v, null);
+        Check(commit is { Error: null, Committed: true } && !Pwned(), "GIT_CONFIG_COUNT / GIT_DIR in the app's environment are ignored: the commit is made in the right place and no filter ran");
+
+        // h) the metadata cannot be changed while Git runs (no change between the check and the use)
+        var tries = new List<string>();
+        GitCli.WhileLockedForTests = () =>
+        {
+            void Try(string what, Action a) { try { a(); tries.Add(what + ": CHANGED"); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { tries.Add(what + ": refused"); } }
+            Try("config", () => File.AppendAllText(Path.Combine(repo, ".git", "config"), "\n[filter \"late\"]\n\tclean = " + touch + "\n"));
+            Try("pointer", () => File.WriteAllText(pointer, "gitdir: elsewhere\n"));
+            Try("pointer-delete", () => File.Delete(pointer));
+            var registration = Directory.EnumerateDirectories(Path.Combine(repo, ".git", "worktrees")).First(d => File.ReadAllText(Path.Combine(d, "gitdir")).Contains("task-1"));
+            Try("commondir", () => File.WriteAllText(Path.Combine(registration, "commondir"), "C:/elsewhere\n"));
+            return Task.CompletedTask;
+        };
+        File.WriteAllText(Path.Combine(p, "w.txt"), "w\n");
+        File.SetAttributes(pointer, FileAttributes.Normal);   // so that only the lock can refuse the changes below
+        try { commit = await m.CommitAsync(p, b, "task-1: during", CancellationToken.None); } finally { GitCli.WhileLockedForTests = null; }
+        Check(tries.Count > 0 && tries.All(t => t.EndsWith(": refused")) && commit.Error is null && !Pwned(), "while Git runs, the repository's config, the worktree's .git file and its registration cannot be changed or deleted: " + string.Join(", ", tries.Distinct()));
+
+        // i) metadata that leads elsewhere: a commondir in the repository's .git, a changed registration, a .git folder instead of the file
+        File.WriteAllText(Path.Combine(repo, ".git", "commondir"), "../elsewhere\n");
+        Check((await GitCli.InspectAsync(repo)).Problem!.Contains("commondir") && (await m.ValidateAsync(p, b, CancellationToken.None))!.Contains("commondir"), "a .git folder with a commondir (it would redirect Git) is refused");
+        File.Delete(Path.Combine(repo, ".git", "commondir"));
+        var reg = Directory.EnumerateDirectories(Path.Combine(repo, ".git", "worktrees")).First(d => File.ReadAllText(Path.Combine(d, "gitdir")).Contains("task-1"));
+        var commondirText = File.ReadAllText(Path.Combine(reg, "commondir"));
+        File.WriteAllText(Path.Combine(reg, "commondir"), Path.Combine(temp, "other-repo", ".git") + "\n");
+        Check((await m.ValidateAsync(p, b, CancellationToken.None))!.Contains("commondir"), "a registration whose commondir leads to another repository is refused");
+        File.WriteAllText(Path.Combine(reg, "commondir"), commondirText);
+        File.Move(pointer, pointer + ".bak"); Directory.CreateDirectory(pointer);
+        Check((await m.ValidateAsync(p, b, CancellationToken.None))!.Contains("is missing, a folder or a link"), "a worktree whose .git became a folder (a repository of the agent's own) is refused");
+        Directory.Delete(pointer); File.Move(pointer + ".bak", pointer);
+        Check(await m.ValidateAsync(p, b, CancellationToken.None) is null && !Pwned(), "(restored: accepted again; nothing ever ran)");
+
+        // j) through the runner: an agent that tampers with its worktree's .git file while it works gets its task Blocked; nothing is committed
+        var repo2 = await NewRepo(hooks: false);
+        var (b2, _, m2) = Setup(repo2, 1, ("Tamper", []));
+        string Tamper(string ws, string prompt)
+        {
+            var g = Path.Combine(ws, "evilgit");
+            Plain(temp, "clone", "-q", "--bare", repo2, g).GetAwaiter().GetResult();
+            Plain(g, "config", "filter.evil.clean", touch + " && cat").GetAwaiter().GetResult();
+            Plain(g, "config", "core.bare", "false").GetAwaiter().GetResult();
+            File.WriteAllText(Path.Combine(ws, ".gitattributes"), "* filter=evil\n");
+            Overwrite(Path.Combine(ws, ".git"), "gitdir: evilgit\n");
+            return Write(ws, prompt);
+        }
+        calls.Clear();
+        var r = await Run(b2, repo2, m2, new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", Tamper, 10), ["agent-3"] = Reviewer() });
+        var t = b2.Get("task-1")!;
+        Check(t.State == TaskState.Blocked && t.Note!.Contains("was changed") && !Pwned(), "the task is Blocked with the reason, right after the agent's run; the agent's filter never ran");
+        Check((await G(repo2, "log", "--format=%s", t.Branch!)) == "first", "nothing of the agent's work was committed to its branch");
+        Check(!calls.Any(c => c.Agent == "Reviewer"), "and no review started");
     }
 }
 finally

@@ -1,7 +1,10 @@
 // Tests of Continue Loop (WorkflowExecutor + ExecutionRecorder) with FAKE agents: no Codex, no AI request, no network, no history files.
 // Run: dotnet run --project AIOrchestrator.Tests
+using Microsoft.Extensions.Configuration;
+
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
+Exception? Throws(Action a) { try { a(); return null; } catch (Exception ex) { return ex; } }
 
 const string Uuid = "11111111-2222-3333-4444-555555555555";
 var approveAtReview = int.MaxValue;      // the Reviewer approves at this review number (1-based)
@@ -236,6 +239,29 @@ Console.WriteLine("6. Live Agent Activity: events reach the display per agent an
     var manyStep = rMany.Finish().Steps.Single(x => x.Type == "agent");
     Check(manyStep.Activity is { Count: ActivityLog.MaxEvents } list && list[0].Text == "message 101" && list[^1].Text == "message 300" && manyStep.ActivityDropped == 100, "the history keeps at most 200 events per run (the newest) and records that 100 earlier ones were dropped");
     Check(ExecutionRecord.Parse(rMany.Finish().ToJson()).Steps.Single(x => x.Type == "agent") is { ActivityDropped: 100, Activity.Count: ActivityLog.MaxEvents }, "... and that survives saving and loading");
+}
+
+Console.WriteLine("7. Local access (H2): loopback addresses only, and the access token never reaches what the app starts");
+{
+    foreach (var url in new[] { "http://localhost:5199", "http://127.0.0.1:5199/", "http://[::1]:5199", "http://LOCALHOST:80", "https://localhost:5001" })
+        Check(LocalAccess.IsLoopbackUrl(url), $"loopback: {url}");
+    foreach (var url in new[] { "http://0.0.0.0:5199", "http://[::]:5199", "http://*:5199", "http://+:5199", "http://192.168.1.10:5199", "http://example.com:5199", "http://localhost.example.com:5199", "http://unix:/tmp/x.sock", "http://127.0.0.2:5199", "ftp://localhost:21" })
+        Check(!LocalAccess.IsLoopbackUrl(url), $"not loopback: {url}");
+    IConfiguration Config(params (string Key, string Value)[] values) => new ConfigurationBuilder().AddInMemoryCollection(values.Select(v => new KeyValuePair<string, string?>(v.Key, v.Value))).Build();
+    Check(LocalAccess.CheckConfiguredUrls(Config()) is null && LocalAccess.CheckConfiguredUrls(Config(("urls", "http://localhost:5199;http://127.0.0.1:5200"))) is null, "no address (the default, localhost) or only loopback addresses: accepted");
+    Check(LocalAccess.CheckConfiguredUrls(Config(("urls", "http://localhost:5199;http://0.0.0.0:5200"))) is { } e1 && e1.Contains("0.0.0.0"), "one address that is not loopback stops the app");
+    Check(LocalAccess.CheckConfiguredUrls(Config(("Kestrel:Endpoints:Web:Url", "http://*:80"))) is not null, "a Kestrel endpoint in the configuration is checked too");
+    Check(LocalAccess.CheckConfiguredUrls(Config(("http_ports", "8080"))) is not null && LocalAccess.CheckConfiguredUrls(Config(("urls", "http://localhost:1"), ("http_ports", "8080"))) is null, "HTTP_PORTS (every interface) is refused unless --urls replaces it");
+    Check(LocalAccess.CheckBoundAddresses(["http://127.0.0.1:5199", "http://[::1]:5199"]) is null && LocalAccess.CheckBoundAddresses(["http://[::]:5199"]) is not null && LocalAccess.CheckBoundAddresses([]) is not null, "what was really bound is checked again");
+
+    var token = new string('k', 40);
+    Environment.SetEnvironmentVariable(LocalAccess.TokenVariable, token);
+    var access = LocalAccess.Create();
+    Check(access.FromLauncher && Environment.GetEnvironmentVariable(LocalAccess.TokenVariable) is null, "a launcher's token is taken and removed from the app's environment at once (agents, Git and MCP servers never inherit it)");
+    Check(new System.Diagnostics.ProcessStartInfo("cmd.exe").Environment.ContainsKey(LocalAccess.TokenVariable) == false, "a process the app starts does not get it");
+    Environment.SetEnvironmentVariable(LocalAccess.TokenVariable, "too-short");
+    Check(Throws(() => LocalAccess.Create()) is InvalidOperationException ex && !ex.Message.Contains("too-short") && Environment.GetEnvironmentVariable(LocalAccess.TokenVariable) is null, "a weak launcher token stops the app, without repeating it (and is removed as well)");
+    Check(!LocalAccess.Create().FromLauncher, "without a launcher the token is random and kept in memory only");
 }
 
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");

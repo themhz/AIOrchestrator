@@ -52,7 +52,7 @@ const killApp = async () => {
 };
 const startApp = async () => {
   spawn("dotnet", ["run", "-c", "Release", "--no-build", "--launch-profile", "http"], { cwd: E.AIO_APP_DIR, env: process.env, stdio: "ignore", windowsHide: true }).unref();   // the suite must be able to end while it runs
-  for (let i = 0; i < 120; i++) { try { if ((await fetch("http://localhost:5199/")).ok) return true; } catch { } await sleep(500); }
+  for (let i = 0; i < 120; i++) { try { if ((await fetch("http://localhost:5199/auth")).ok) return true; } catch { } await sleep(500); }   // (the sign-in page needs no session; the same token keeps the browser's cookie valid)
   return false;
 };
 

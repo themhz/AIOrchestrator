@@ -221,7 +221,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                         try
                         {
                             // whatever the review left in the worktree is committed too: nothing uncommitted is ever lost or left out
-                            var (commitError, _, _) = await manager.CommitAsync(path, $"{id}: changes made during the review", ct);
+                            var (commitError, _, _) = await manager.CommitAsync(path, branch, $"{id}: changes made during the review", ct);
                             if (commitError is not null) { lock (gate) board.MarkConflict(id, $"Could not commit the worktree before the merge: {commitError}"); await Changed(); return true; }
                             var mergeStarted = DateTime.UtcNow;
                             var merged = await manager.IntegrateAsync(id, title, branch, integrationBranch, integrationPath, ct);
@@ -266,7 +266,8 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                             return false;
                         }
                         lock (gate) board.Submit(id, output!);
-                        var (commitError, _, _) = await manager.CommitAsync(path, $"{id}: {title}", ct);
+                        // the agent has just worked in the worktree: CommitAsync checks it (and its Git metadata) again before Git touches it
+                        var (commitError, _, _) = await manager.CommitAsync(path, branch, $"{id}: {title}", ct);
                         if (commitError is not null) lock (gate) board.Block(id, $"Could not commit the work of the agent: {FirstLine(commitError)}");
                         else if (options is not null && ExecutionProfiles.DeferReview(options.Profile, t)) lock (gate) board.DeferReview(id, integrate: true); // merged now, checked by the final review
                         await Changed();
@@ -274,7 +275,8 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                     else
                     {
                         // review: inside the task's own worktree, with what changed
-                        var changes = await manager.DiffStatAsync(path, integrationBranch, branch, ct);
+                        var (diffError, changes) = await manager.DiffStatAsync(path, integrationBranch, branch, ct);
+                        if (diffError is not null) { lock (gate) board.Block(id, diffError); await Changed(); return true; }
                         string reviewerId, prompt;
                         lock (gate)
                         {

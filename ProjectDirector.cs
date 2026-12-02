@@ -168,7 +168,8 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     if (board.IntegrationBranch is not { } branch || board.IntegrationPath is not { } path || board.BaseCommit is not { } baseCommit)
                         return await End(ProjectStatus.Failed, "There is no integration branch: the tasks did not run in worktrees.");
                     if (await Manager.ValidateAsync(path, branch, ct) is { } bad) return await End(ProjectStatus.Failed, $"The integration worktree is not usable: {bad}");
-                    var changes = await Manager.DiffStatAsync(path, baseCommit, branch, ct);
+                    var (diffError, changes) = await Manager.DiffStatAsync(path, baseCommit, branch, ct);
+                    if (diffError is not null) return await End(ProjectStatus.Failed, $"The integration worktree is not usable: {diffError}");
                     var reviewerId = board.ReviewerAgentId!;
                     var prompt = FinalPrompt(requirements, board.Tasks, branch, changes, limits);
                     var info = new StepInfo(null, "final-review", null, output => (ReviewDecision.TryParse(output, out var d, out _) ? (d!.Approved ? "final review: approved" : "final review: sent back") : "final review: no valid decision", null));
