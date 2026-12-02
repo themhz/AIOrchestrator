@@ -150,6 +150,7 @@ public partial class Home
         (initialMemory, runMemory, memError) = (new SharedMemory(), null, null);
         CloseAgentMemory();
         CloseTasks();
+        taskGit = null;
         (budgetSetting, budgetSteps, budgetRecorder, budgetError, pauseReason) = (new BudgetSetting(null), null, null, null, null);
         taskCtx = null; // another workflow: its tasks have their own execution
         (taskReport, taskReportIsError) = ([], false);

@@ -59,10 +59,12 @@ public partial class Home
         if (board is null) return "The board is not available.";
         if (string.IsNullOrWhiteSpace(requirements)) return "Enter the Requirements first.";
         if (WorkspaceBlocker() is { } workspaceProblem) return workspaceProblem;
+        if (board.UseWorktrees && taskGit is { Problem: { } gitProblem }) return "Worktree isolation: " + gitProblem;
         return NewTaskRunner().Validate();
     }
 
-    private TaskRunner NewTaskRunner() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace, TaskStore.Save);
+    private TaskRunner NewTaskRunner() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace, TaskStore.Save,
+        board!.UseWorktrees && workspace is not null && wfName is not null ? new WorktreeManager(workspace, wfName) : null);
 
     private void SetReviewer(ChangeEventArgs e)
     {

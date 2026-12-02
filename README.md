@@ -85,6 +85,16 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   task goes back to its agent with the feedback; after a limit of rejections (1–5, default 3) it is **Blocked** instead. A failing agent
   blocks its task and stops the run. Stop puts the running task back where it was. At most 100 agent runs per click, and nothing starts
   by itself: every run is a click.
+- **Git worktree isolation** (optional, off by default; needs a Project Workspace that is the root of a Git repository). Every task
+  works in its own **worktree and branch** (`aio/<workflow>/task-N`, in a folder next to the workspace), so up to **3 independent
+  tasks run at once**. Each task is implemented, committed by the orchestrator and **reviewed inside its own worktree**; approved work is
+  merged, **one task at a time**, into a dedicated **integration branch** (`aio/<workflow>/integration`, with its own worktree), and a
+  task is **Completed only after that merge succeeded**. A task starts only when everything it depends on is integrated, so it begins
+  from their work. A merge conflict is aborted cleanly and **Blocks only that task**, whose worktree and branch are kept untouched. The
+  board shows each task's branch, worktree and integration status. It never merges into your own branch, never pushes, never deletes
+  uncommitted work (a finished task's worktree can be removed on request with the plain `git worktree remove`, which refuses when
+  anything is uncommitted), every worktree is checked again before every agent run, and **Git hooks are disabled** for all Git commands
+  the orchestrator runs. Sequential execution in the workspace stays available (the default).
 - Every agent run is an ordinary one (same sandbox, MCP isolation, workspace and security verification); the sessions of agents with
   *Reuse session*, the token usage and the Execution History steps (with the task and its role) go on across the runs of one execution.
 
@@ -195,12 +205,13 @@ Agent.cs                     one `codex exec` run, with every security check
 ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, MCP calls and the live agent activity (redaction, limits)
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
+GitWorktrees.cs               Git worktree isolation: the Git command runner (hooks off) and the worktree / integration manager
 UsageBudget.cs                the usage budget: the arithmetic and the gate that pauses new agent runs (see also PauseControl.cs)
 SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
-tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget)
-tests/e2e                    36 browser end-to-end suites and their runners
+tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees)
+tests/e2e                    37 browser end-to-end suites and their runners
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README
@@ -229,6 +240,9 @@ Codex exist too, but only run if you opt in explicitly. See [`tests/README.md`](
 - Only one Loop node per workflow, and an execution never exceeds 50 loop iterations, however often it is continued.
 - Retry and Continue Loop only exist for the execution that just ran; stopping a run discards that state, and so does editing the
   workflow or the requirements.
+- Git worktree isolation needs Git for Windows on the PATH. The worktrees are made in `<workspace>.aio-worktrees\<workflow>\` next to the
+  workspace; they and the `aio/...` branches are never removed automatically. Changes that are not committed in the workspace are not part
+  of the worktrees (they start from the last commit), and the workspace must be the main checkout of the repository, not a sub-folder.
 - A Task Board belongs to a **saved** workflow and to the Project Workspace saved with it: save the workflow after choosing a workspace,
   otherwise its board is not found again when the workflow is loaded. Deleting a workflow deletes its task boards; "Save As" starts
   an empty board for the new name.

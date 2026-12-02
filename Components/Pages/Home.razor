@@ -667,6 +667,24 @@
                             </select> rejection(s)
                         </label>
                     </div>
+                    @* Git worktree isolation (optional): every task in its own worktree and branch, up to 3 at once, merged one at a time into an integration branch *@
+                    <div class="task-pm-row task-iso">
+                        <label class="task-inline" title="Every task works in its own Git worktree and branch (next to the workspace); approved work is merged into an integration branch, never into your own branch. Off: the tasks run one at a time in the workspace.">
+                            <input type="checkbox" class="task-worktrees" checked="@board.UseWorktrees" @onchange="SetWorktrees" disabled="@(running || workspace is null)" /> Isolated Git worktrees</label>
+                        <label class="task-inline">Tasks at once
+                            <select class="task-parallel" value="@board.ParallelTasks" @onchange="SetParallel" disabled="@(running || !board.UseWorktrees)" title="How many independent tasks may run at the same time (at most 3)">
+                                @for (var n = 1; n <= TaskBoard.MaxParallelTasks; n++) { <option value="@n">@n</option> }
+                            </select>
+                        </label>
+                        @if (workspace is null) { <span class="mcp-meta task-iso-hint">needs a Project Workspace that is a Git repository</span> }
+                        else if (board.UseWorktrees) { <span class="mcp-meta task-git @(taskGit?.Problem is not null ? "task-git-problem" : "")">@GitSummary()</span> }
+                    </div>
+                    @if (board.UseWorktrees && board.IntegrationBranch is not null)
+                    {
+                        <p class="mcp-meta task-integration-info">Integration branch <b class="task-integration-branch">@board.IntegrationBranch</b> (from @(board.BaseBranch ?? "HEAD") at @Short(board.BaseCommit)) ·
+                            <span class="task-merged-count">@board.Tasks.Count(t => t.Integration == TaskIntegration.Merged) merged</span>, @board.Tasks.Count(t => t.Integration == TaskIntegration.Approved) waiting to merge, <span class="task-conflict-count">@board.Tasks.Count(t => t.Integration == TaskIntegration.Conflict) in conflict</span>.
+                            Approved tasks are merged there one at a time; nothing is merged into your own branch, pushed or deleted. Worktrees: @board.IntegrationPath</p>
+                    }
                     <div class="task-pm-row">
                         <label class="task-inline">Plan of
                             <select class="task-plan-source" value="@PlanSourceId" @onchange="SetPlanSource" disabled="@running" title="The output of this agent (the Architect's plan) is given to the Project Manager with the Requirements">
@@ -717,6 +735,21 @@
                                     @if (t.Rounds > 0) { <div class="task-meta task-rounds-info">Sent back @t.Rounds time(s)</div> }
                                     @if (t.ReviewFeedback is { Length: > 0 } feedback && t.State is TaskState.InProgress or TaskState.Blocked) { <div class="task-meta task-feedback" title="@feedback">Feedback: @Snippet(feedback)</div> }
                                     @if (t.Note is { Length: > 0 } note) { <div class="task-meta task-note-text" title="@note">@Snippet(note)</div> }
+                                    @if (t.Branch is not null) { <div class="task-meta task-branch" title="@t.Branch">Branch: @t.Branch</div> }
+                                    @if (t.Worktree is not null) { <div class="task-meta task-worktree" title="@t.Worktree">Worktree: @t.Worktree</div> }
+                                    @if (t.Integration != TaskIntegration.None)
+                                    {
+                                        <div class="task-meta task-integration task-integration-@t.Integration.ToString().ToLowerInvariant()">Integration: @(t.Integration switch
+                                        {
+                                            TaskIntegration.Approved => "approved, waiting to be merged",
+                                            TaskIntegration.Merged => "merged" + (t.IntegratedCommit is null ? "" : " (" + Short(t.IntegratedCommit) + ")"),
+                                            _ => "CONFLICT: worktree and branch are kept",
+                                        })</div>
+                                    }
+                                    @if (t.State == TaskState.Completed && t.Worktree is not null)
+                                    {
+                                        <button class="secondary task-rm-wt" @onclick="() => RemoveWorktreeAsync(t)" disabled="@(running || taskGitBusy)" title="Remove this finished task's worktree folder (git worktree remove: refused if anything is uncommitted). Its branch stays.">Remove worktree</button>
+                                    }
                                     <div class="task-card-actions">
                                         <select class="task-move" value="@t.State" @onchange="e => MoveTask(t.Id, e.Value?.ToString())" disabled="@running" title="Change status">
                                             @foreach (var s in Enum.GetValues<TaskState>()) { <option value="@s">@TaskBoard.StateLabel(s)</option> }

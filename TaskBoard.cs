@@ -14,6 +14,8 @@ using System.Text.RegularExpressions;
 
 public enum TaskState { Pending, InProgress, InReview, Completed, Blocked }
 public enum TaskPriority { Low, Medium, High, Critical }
+// Worktree isolation (see GitWorktrees.cs): where a task is on its way into the integration branch.
+public enum TaskIntegration { None, Approved, Merged, Conflict }
 
 public sealed class TaskItem
 {
@@ -33,6 +35,11 @@ public sealed class TaskItem
     public string? ReviewFeedback { get; set; }                    // the reviewer's latest feedback, given to the agent with the correction
     public string? Result { get; set; }                            // the agent's latest result, waiting for or kept after the review
     public string? Note { get; set; }                              // why the runner blocked the task
+    // Worktree isolation: the worktree and branch of the task, and its way into the integration branch. Absent when it ran in the workspace itself.
+    public string? Worktree { get; set; }                          // the task's own worktree folder (kept, also when the task is Blocked)
+    public string? Branch { get; set; }                            // aio/<workflow>/task-N
+    public TaskIntegration Integration { get; set; }               // Approved = the reviewer approved, the merge is next; Merged = it is in the integration branch; Conflict = the merge conflicted
+    public string? IntegratedCommit { get; set; }                  // the merge commit on the integration branch
 }
 
 // What the user types in the task form.
@@ -51,6 +58,19 @@ public sealed class TaskBoard
     public int NextNumber { get; private set; } = 1;
     public string? ReviewerAgentId { get; private set; }               // the agent that reviews every finished task (required to run tasks)
     public int MaxReviewRounds { get; private set; } = DefaultReviewRounds; // how often a task may be sent back before it is blocked
+
+    // Worktree isolation (optional, off by default; sequential execution in the workspace is the default). See GitWorktrees.cs.
+    public const int MaxParallelTasks = 3;
+    public bool UseWorktrees { get; private set; }
+    public int ParallelTasks { get; private set; } = MaxParallelTasks;      // how many independent tasks may run at once (worktree mode only)
+    public string? IntegrationBranch { get; private set; }                  // aio/<workflow>/integration: approved tasks are merged here, never into the workspace's own branch
+    public string? IntegrationPath { get; private set; }
+    public string? BaseBranch { get; private set; }                         // the branch of the workspace when the integration branch was made (information only)
+    public string? BaseCommit { get; private set; }                         // and its commit: the integration branch started here
+
+    private static readonly Regex IntegrationBranchPattern = new(@"\Aaio/[a-z0-9-]{1,40}/integration\z"), TaskBranchPattern = new(@"\Aaio/[a-z0-9-]{1,40}/task-[1-9][0-9]{0,5}\z"),
+        CommitPattern = new(@"\A[0-9a-f]{7,64}\z"), BaseBranchPattern = new(@"\A[A-Za-z0-9._/-]{1,100}\z");
+    private static bool GoodPath(string? p) => p is not null && p.Length <= 400 && ProjectWorkspace.Check(p) is null;
     private readonly List<TaskItem> tasks = [];
 
     public TaskBoard(string workflow, string? workspace) => (Workflow, Workspace) = (workflow, workspace);
@@ -150,7 +170,7 @@ public sealed class TaskBoard
         if (CheckAgainstBoard(id, input, knownAgents) is { } error) return error;
         var restarted = task.State != input.State && input.State == TaskState.Pending;
         Apply(task, input);
-        if (restarted) (task.Rounds, task.Note) = (0, null);
+        if (restarted) (task.Rounds, task.Note, task.Integration) = (0, null, TaskIntegration.None);
         task.UpdatedAt = DateTime.UtcNow;
         return null;
     }
@@ -162,7 +182,7 @@ public sealed class TaskBoard
         if (task.State != state)
         {
             (task.State, task.UpdatedAt) = (state, DateTime.UtcNow);
-            if (state == TaskState.Pending) (task.Rounds, task.Note) = (0, null); // started over by the user
+            if (state == TaskState.Pending) (task.Rounds, task.Note, task.Integration) = (0, null, TaskIntegration.None); // started over by the user
         }
         return null;
     }
@@ -202,6 +222,20 @@ public sealed class TaskBoard
         return null;
     }
 
+    public string? SetIsolation(bool useWorktrees, int parallelTasks)
+    {
+        if (parallelTasks < 1 || parallelTasks > MaxParallelTasks) return $"At most {MaxParallelTasks} tasks can run at once.";
+        (UseWorktrees, ParallelTasks) = (useWorktrees, parallelTasks);
+        return null;
+    }
+
+    // Recorded when the integration branch and its worktree were made.
+    public void SetIntegration(string branch, string path, string baseCommit, string? baseBranch)
+    {
+        if (!IntegrationBranchPattern.IsMatch(branch) || !GoodPath(path) || !CommitPattern.IsMatch(baseCommit)) throw new InvalidOperationException("Invalid integration data.");
+        (IntegrationBranch, IntegrationPath, BaseCommit, BaseBranch) = (branch, path, baseCommit, baseBranch is not null && BaseBranchPattern.IsMatch(baseBranch) ? baseBranch : null);
+    }
+
     public string? SetMaxReviewRounds(int rounds)
     {
         if (rounds < 1 || rounds > MaxReviewRoundsLimit) return $"The number of review rounds must be between 1 and {MaxReviewRoundsLimit}.";
@@ -225,6 +259,44 @@ public sealed class TaskBoard
     {
         var t = InState(id, TaskState.Pending, TaskState.InProgress);
         (t.State, t.Note, t.UpdatedAt) = (TaskState.InProgress, null, DateTime.UtcNow);
+    }
+
+    // ---- worktree isolation: the extra steps of a task ----
+
+    public void AttachWorktree(string id, string path, string branch)
+    {
+        var t = InState(id, TaskState.Pending, TaskState.InProgress, TaskState.InReview, TaskState.Blocked);
+        if (!GoodPath(path) || !TaskBranchPattern.IsMatch(branch)) throw new InvalidOperationException("Invalid worktree data.");
+        (t.Worktree, t.Branch, t.UpdatedAt) = (path, branch, DateTime.UtcNow);
+    }
+
+    // The reviewer approved: the task now waits for its merge into the integration branch (it is NOT Completed yet).
+    public void ApproveForIntegration(string id)
+    {
+        var t = InState(id, TaskState.InReview);
+        (t.Integration, t.Note, t.UpdatedAt) = (TaskIntegration.Approved, null, DateTime.UtcNow);
+    }
+
+    // The merge succeeded: only now is the task Completed.
+    public void MarkIntegrated(string id, string? commit)
+    {
+        var t = InState(id, TaskState.InReview);
+        if (t.Integration != TaskIntegration.Approved) throw new InvalidOperationException($"{id} was not approved for integration.");
+        (t.State, t.Integration, t.IntegratedCommit, t.Note, t.UpdatedAt) = (TaskState.Completed, TaskIntegration.Merged, commit is not null && CommitPattern.IsMatch(commit) ? commit : null, null, DateTime.UtcNow);
+    }
+
+    // The merge conflicted (or could not be done): the task is Blocked; its worktree and branch stay exactly as they are.
+    public void MarkConflict(string id, string note)
+    {
+        var t = InState(id, TaskState.InReview);
+        (t.State, t.Integration, t.Note, t.UpdatedAt) = (TaskState.Blocked, TaskIntegration.Conflict, Cut(note, MaxNote), DateTime.UtcNow);
+    }
+
+    // A finished task's worktree folder was removed (the branch stays).
+    public void DetachWorktree(string id)
+    {
+        var t = InState(id, TaskState.Completed);
+        (t.Worktree, t.UpdatedAt) = (null, DateTime.UtcNow);
     }
 
     // The agent finished: its result goes to the review.
@@ -295,6 +367,7 @@ public sealed class TaskBoard
         tasks.Clear();
         tasks.AddRange(old.tasks);
         (NextNumber, ReviewerAgentId, MaxReviewRounds) = (old.NextNumber, old.ReviewerAgentId, old.MaxReviewRounds);
+        (UseWorktrees, ParallelTasks, IntegrationBranch, IntegrationPath, BaseBranch, BaseCommit) = (old.UseWorktrees, old.ParallelTasks, old.IntegrationBranch, old.IntegrationPath, old.BaseBranch, old.BaseCommit);
     }
 
     private static void Apply(TaskItem t, TaskInput i) =>
@@ -311,6 +384,12 @@ public sealed class TaskBoard
         public int NextNumber { get; set; } = 1;
         public string? ReviewerAgentId { get; set; }
         public int MaxReviewRounds { get; set; } = DefaultReviewRounds;
+        public bool UseWorktrees { get; set; }
+        public int ParallelTasks { get; set; } = MaxParallelTasks;
+        public string? IntegrationBranch { get; set; }
+        public string? IntegrationPath { get; set; }
+        public string? BaseBranch { get; set; }
+        public string? BaseCommit { get; set; }
         public List<TaskItem>? Tasks { get; set; }
     }
 
@@ -323,7 +402,8 @@ public sealed class TaskBoard
     };
     private static readonly JsonSerializerOptions ReadOptions = new() { PropertyNameCaseInsensitive = true, Converters = { new JsonStringEnumConverter() } };
 
-    public string ToJson() => JsonSerializer.Serialize(new BoardFile { Workflow = Workflow, Workspace = Workspace, NextNumber = NextNumber, ReviewerAgentId = ReviewerAgentId, MaxReviewRounds = MaxReviewRounds, Tasks = tasks }, WriteOptions);
+    public string ToJson() => JsonSerializer.Serialize(new BoardFile { Workflow = Workflow, Workspace = Workspace, NextNumber = NextNumber, ReviewerAgentId = ReviewerAgentId, MaxReviewRounds = MaxReviewRounds,
+        UseWorktrees = UseWorktrees, ParallelTasks = ParallelTasks, IntegrationBranch = IntegrationBranch, IntegrationPath = IntegrationPath, BaseBranch = BaseBranch, BaseCommit = BaseCommit, Tasks = tasks }, WriteOptions);
 
     // Reads and VALIDATES a stored board (untrusted input): it must belong to this workflow + workspace, and every task and
     // dependency must be valid, without circles. Throws InvalidDataException with a readable reason.
@@ -360,13 +440,23 @@ public sealed class TaskBoard
             if (t.Dependencies.Distinct().Count() != t.Dependencies.Count) throw Bad($"{t.Id} lists a dependency twice.");
             if (t.Rounds is < 0 or > 1000 || (t.ReviewFeedback?.Length ?? 0) > MaxFeedback + 20 || (t.Result?.Length ?? 0) > MaxResult + 20 || (t.Note?.Length ?? 0) > MaxNote + 20)
                 throw Bad($"{t.Id} has invalid work data.");
+            if (!Enum.IsDefined(t.Integration) || (t.Worktree is not null && !GoodPath(t.Worktree)) || (t.Branch is not null && !TaskBranchPattern.IsMatch(t.Branch)) || (t.IntegratedCommit is not null && !CommitPattern.IsMatch(t.IntegratedCommit)))
+                throw Bad($"{t.Id} has invalid worktree data.");
         }
         if (file.NextNumber < 1 || file.NextNumber > 999_999 || file.NextNumber <= highest) throw Bad("the next task number is invalid.");
 
         if (file.ReviewerAgentId is not null && !AgentIdPattern.IsMatch(file.ReviewerAgentId)) throw Bad("the reviewer is not a valid agent id.");
         if (file.MaxReviewRounds is < 1 or > MaxReviewRoundsLimit) throw Bad("the number of review rounds is invalid.");
         if (file.ReviewerAgentId is not null && list.Any(t => t.AssignedAgentId == file.ReviewerAgentId)) throw Bad("the reviewer is also assigned a task.");
-        var board = new TaskBoard(workflow, workspace) { NextNumber = file.NextNumber, ReviewerAgentId = file.ReviewerAgentId, MaxReviewRounds = file.MaxReviewRounds };
+        if (file.ParallelTasks is < 1 or > MaxParallelTasks) throw Bad("the number of parallel tasks is invalid.");
+        if ((file.IntegrationBranch is not null && !IntegrationBranchPattern.IsMatch(file.IntegrationBranch)) || (file.IntegrationPath is not null && !GoodPath(file.IntegrationPath))
+            || (file.BaseCommit is not null && !CommitPattern.IsMatch(file.BaseCommit)) || (file.BaseBranch is not null && !BaseBranchPattern.IsMatch(file.BaseBranch)))
+            throw Bad("the integration data is invalid.");
+        var board = new TaskBoard(workflow, workspace)
+        {
+            NextNumber = file.NextNumber, ReviewerAgentId = file.ReviewerAgentId, MaxReviewRounds = file.MaxReviewRounds,
+            UseWorktrees = file.UseWorktrees, ParallelTasks = file.ParallelTasks, IntegrationBranch = file.IntegrationBranch, IntegrationPath = file.IntegrationPath, BaseBranch = file.BaseBranch, BaseCommit = file.BaseCommit,
+        };
         board.tasks.AddRange(list);
         foreach (var t in list)
         {

@@ -26,6 +26,8 @@ public partial class Home
         (taskNotice, taskConfirmDelete) = (null, null);
         CloseTaskForm();
         LoadBoard();
+        taskGit = null;
+        _ = RefreshGitInfoAsync();
     }
 
     private void CloseTasks() => (taskOpen, taskFormOpen, taskNotice, taskConfirmDelete, tfError) = (false, false, null, null, null);

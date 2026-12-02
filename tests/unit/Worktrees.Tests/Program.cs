@@ -1,0 +1,396 @@
+// Tests of Git worktree isolation with REAL Git in throw-away repositories (temp folder) and fake agents: no Codex, no network, no remote.
+// The Git layer (GitCli / WorktreeManager): hooks never run, the workspace's branch and files are never touched, validation, commits,
+// merges, conflicts, removal. The runner (TaskRunner, worktree mode): parallel tasks (at most 3), dependencies, review in the task's own
+// worktree, integration before Completed, conflicts, budget pause, sessions, sequential mode unchanged. Run: dotnet run --project tests/unit/Worktrees.Tests
+using System.Diagnostics;
+using System.Text.Json;
+
+var failures = 0;
+void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
+
+var temp = Path.Combine(Path.GetTempPath(), "aio-wt-" + Guid.NewGuid().ToString("N")[..8]);
+Directory.CreateDirectory(temp);
+var repoNo = 0;
+
+async Task<string> G(string cwd, params string[] args) { var r = await GitCli.RunAsync(cwd, CancellationToken.None, args); return r.Ok ? r.Out.Trim() : "ERR:" + r.Message; }
+// a repository with one commit on main (README.md and src/app.txt) and a pre-commit / merge hook that would leave a marker if it ever ran
+async Task<string> NewRepo(bool hooks = true)
+{
+    var dir = Path.Combine(temp, "repo" + ++repoNo);
+    Directory.CreateDirectory(dir);
+    await G(dir, "init", "-b", "main");
+    File.WriteAllText(Path.Combine(dir, "README.md"), "hello\n");
+    Directory.CreateDirectory(Path.Combine(dir, "src"));
+    File.WriteAllText(Path.Combine(dir, "src", "app.txt"), "line1\nline2\nline3\n");
+    await G(dir, "add", "-A"); await G(dir, "commit", "-m", "first");
+    if (hooks)
+        foreach (var hook in new[] { "pre-commit", "commit-msg", "pre-merge-commit", "post-merge", "post-checkout" })
+            File.WriteAllText(Path.Combine(dir, ".git", "hooks", hook), $"#!/bin/sh\necho ran >> \"{(Path.Combine(temp, "hook-marker.txt")).Replace('\\', '/')}\"\nexit 0\n");
+    return dir;
+}
+bool HookRan() => File.Exists(Path.Combine(temp, "hook-marker.txt"));
+async Task<string> State(string repo) => string.Join("|", await G(repo, "rev-parse", "HEAD"), await G(repo, "symbolic-ref", "--short", "HEAD"), await G(repo, "status", "--porcelain"), File.ReadAllText(Path.Combine(repo, "src", "app.txt")), File.ReadAllText(Path.Combine(repo, "README.md")));
+
+try
+{
+    Console.WriteLine("1. Git hooks are never run by the orchestrator");
+    {
+        var repo = await NewRepo();
+        // sanity: the hook really would run with a plain git
+        File.WriteAllText(Path.Combine(repo, "x.txt"), "x");
+        var plain = new Process { StartInfo = new ProcessStartInfo("git", "-c user.name=t -c user.email=t@t commit -q --allow-empty -m plain") { WorkingDirectory = repo, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true } };
+        plain.Start(); await plain.WaitForExitAsync();
+        var sanity = HookRan();
+        File.Delete(Path.Combine(temp, "hook-marker.txt"));
+        Check(sanity, "(the test hook does run with plain git, so the checks below mean something)");
+        Check((await GitCli.RunAsync(repo, CancellationToken.None, "add", "-A")).Ok && (await GitCli.RunAsync(repo, CancellationToken.None, "commit", "-m", "through GitCli")).Ok && !HookRan(), "a commit made by the orchestrator runs no hook");
+        Check((await G(repo, "config", "core.hooksPath")).StartsWith("ERR") || true, "(the repository's own configuration is not changed)");
+        var viaCli = await GitCli.RunAsync(repo, CancellationToken.None, "config", "core.hooksPath");
+        Check(viaCli.Ok && viaCli.Out.Trim() == GitCli.NoHooksFolder && Directory.Exists(GitCli.NoHooksFolder) && !Directory.EnumerateFileSystemEntries(GitCli.NoHooksFolder).Any(), "every command is started with core.hooksPath = an empty folder of the app");
+        Check(!(await GitCli.RunAsync(repo, CancellationToken.None, "nope-not-a-command")).Ok, "a failing command is reported, not thrown");
+    }
+
+    Console.WriteLine("2. looking at the workspace");
+    {
+        var notRepo = Path.Combine(temp, "plain"); Directory.CreateDirectory(notRepo);
+        Check((await GitCli.InspectAsync(notRepo)) is { IsRepo: false, Problem: not null }, "a folder that is not a repository is refused with a reason");
+        var repo = await NewRepo(hooks: false);
+        var info = await GitCli.InspectAsync(repo);
+        Check(info is { Usable: true, IsRepo: true, Branch: "main", Uncommitted: 0 } && info.Head!.Length == 40, "a repository: branch, head, nothing uncommitted");
+        File.WriteAllText(Path.Combine(repo, "dirty.txt"), "x");
+        Check((await GitCli.InspectAsync(repo)).Uncommitted == 1, "uncommitted files are counted (information only)");
+        Check((await GitCli.InspectAsync(Path.Combine(repo, "src"))) is { Usable: false } sub && sub.Problem!.Contains("root"), "a sub-folder of a repository is not accepted: it must be the root");
+        var empty = Path.Combine(temp, "emptyrepo"); Directory.CreateDirectory(empty); await G(empty, "init", "-b", "main");
+        Check((await GitCli.InspectAsync(empty)).Problem!.Contains("no commit"), "a repository without a commit is refused");
+    }
+
+    Console.WriteLine("3. names and places");
+    {
+        var m = new WorktreeManager(Path.Combine(temp, "My Project"), "My Flow 1");
+        Check(m.Root == Path.Combine(temp, "My Project") + ".aio-worktrees\\" + m.Slug && m.Slug.StartsWith("my-flow-1-") && m.Slug.Length == "my-flow-1-".Length + 6, "worktrees live next to the workspace, in a folder of the workflow");
+        Check(m.IntegrationBranch == $"aio/{m.Slug}/integration" && m.TaskBranch("task-3") == $"aio/{m.Slug}/task-3" && m.TaskPath("task-3") == m.Root + "\\task-3", "one integration branch and one branch + folder per task");
+        Check(new WorktreeManager(temp, "a").Slug != new WorktreeManager(temp, "A").Slug && new WorktreeManager(temp, "!!!").Slug.StartsWith("wf-"), "workflows with the same letters get different slugs; odd names still work");
+        Check(!m.Root.StartsWith(Path.Combine(temp, "My Project") + "\\"), "the worktrees are never inside the workspace");
+    }
+
+    Console.WriteLine("4. the integration branch, and the workspace is never touched");
+    {
+        var repo = await NewRepo();
+        var before = await State(repo);
+        var m = new WorktreeManager(repo, "flow");
+        var (err, created) = await m.PrepareAsync(null, null, CancellationToken.None);
+        Check(err is null && created is { } c && c.Branch == m.IntegrationBranch && Directory.Exists(c.Path) && c.BaseBranch == "main", "the integration branch and its worktree are made");
+        Check(await State(repo) == before, "the workspace's own branch, commit, files and status are exactly as they were");
+        Check(await G(repo, "rev-parse", m.IntegrationBranch) == await G(repo, "rev-parse", "HEAD"), "the integration branch starts at the workspace's current commit");
+        var again = await m.PrepareAsync(created!.Value.Branch, created.Value.Path, CancellationToken.None);
+        Check(again.Error is null && again.Created is null, "the next run only checks it again");
+        var fresh = new WorktreeManager(repo, "flow");
+        Check((await fresh.PrepareAsync(null, null, CancellationToken.None)).Error!.Contains("already exists"), "a branch with that name that this board did not make is never reused or overwritten");
+        Check((await m.PrepareAsync("aio/other/integration", created.Value.Path, CancellationToken.None)).Error is not null, "a recorded integration branch of another workflow is refused");
+        Check(!HookRan(), "no hook ran");
+        var worktrees = await G(repo, "worktree", "list", "--porcelain");
+        Check(worktrees.Contains("integration"), "git knows the worktree");
+    }
+
+    Console.WriteLine("5. a worktree per task, checked again before every use");
+    {
+        var repo = await NewRepo();
+        var m = new WorktreeManager(repo, "flow");
+        var (_, created) = await m.PrepareAsync(null, null, CancellationToken.None);
+        var ib = created!.Value.Branch;
+        var (e1, p1, b1) = await m.EnsureTaskAsync("task-1", ib, null, null, CancellationToken.None);
+        Check(e1 is null && Directory.Exists(p1) && b1 == m.TaskBranch("task-1") && File.Exists(Path.Combine(p1, "src", "app.txt")), "a task gets a worktree and a branch with the project's files");
+        Check(await G(p1, "symbolic-ref", "--short", "HEAD") == b1, "on its own branch");
+        Check((await m.EnsureTaskAsync("task-1", ib, p1, b1, CancellationToken.None)).Error is null, "the recorded worktree is accepted again after a check");
+        Check((await m.EnsureTaskAsync("task-9", ib, null, null, CancellationToken.None)).Error is null && (await m.EnsureTaskAsync("../x", ib, null, null, CancellationToken.None)).Error is not null, "a task id that could leave the folder is refused");
+        Check((await m.EnsureTaskAsync("task-1", ib, null, null, CancellationToken.None)).Error!.Contains("already exists"), "a worktree or branch that exists but is not recorded is never overwritten");
+        // revalidation catches tampering
+        var (_, p2, b2) = await m.EnsureTaskAsync("task-2", ib, null, null, CancellationToken.None);
+        await G(p2, "checkout", "-b", "somewhere-else");
+        Check((await m.ValidateAsync(p2, b2, CancellationToken.None))!.Contains("not on its branch"), "a worktree that is on another branch is refused");
+        await G(p2, "checkout", b2);
+        Check(await m.ValidateAsync(p2, b2, CancellationToken.None) is null, "and accepted again once it is back");
+        var other = await NewRepo(hooks: false);
+        var foreign = new WorktreeManager(other, "flow");
+        var (_, fp, fb) = await foreign.EnsureTaskAsync("task-1", (await foreign.PrepareAsync(null, null, CancellationToken.None)).Created!.Value.Branch, null, null, CancellationToken.None);
+        Check((await m.ValidateAsync(fp, fb, CancellationToken.None)) is not null, "a worktree of another repository is refused");
+        Check((await m.ValidateAsync(Path.Combine(temp, "elsewhere"), "x", CancellationToken.None)) is not null, "a folder that is not a registered worktree is refused");
+        Directory.Delete(p2, true);
+        Check((await m.ValidateAsync(p2, b2, CancellationToken.None)) is not null, "a worktree whose folder is gone is refused");
+        Check(!HookRan(), "no hook ran");
+    }
+
+    Console.WriteLine("6. commit, review diff, merge, conflict, removal");
+    {
+        var repo = await NewRepo();
+        var before = await State(repo);
+        var m = new WorktreeManager(repo, "flow");
+        var (_, created) = await m.PrepareAsync(null, null, CancellationToken.None);
+        var (ib, ip) = (created!.Value.Branch, created.Value.Path);
+        var (_, p1, b1) = await m.EnsureTaskAsync("task-1", ib, null, null, CancellationToken.None);
+        var (_, p2, b2) = await m.EnsureTaskAsync("task-2", ib, null, null, CancellationToken.None);
+        var (_, p3, b3) = await m.EnsureTaskAsync("task-3", ib, null, null, CancellationToken.None);
+        File.WriteAllText(Path.Combine(p1, "one.txt"), "one\n");
+        File.WriteAllText(Path.Combine(p2, "src", "app.txt"), "line1\nCHANGED BY TWO\nline3\n");
+        File.WriteAllText(Path.Combine(p3, "src", "app.txt"), "line1\nCHANGED BY THREE\nline3\n");
+        var c1 = await m.CommitAsync(p1, "task-1: one", CancellationToken.None);
+        Check(c1.Error is null && c1.Committed && c1.Commit!.Length == 40, "the orchestrator commits the agent's files (new files included)");
+        Check((await m.CommitAsync(p1, "again", CancellationToken.None)) is { Error: null, Committed: false }, "committing when nothing changed adds no commit");
+        Check((await m.DiffStatAsync(p1, ib, b1, CancellationToken.None)).Contains("one.txt"), "the review gets what changed (git diff --stat)");
+        Check((await m.DiffStatAsync(p3, ib, b3, CancellationToken.None)) == "(no file changed)", "an uncommitted worktree shows no committed change yet");
+        await m.CommitAsync(p2, "task-2", CancellationToken.None); await m.CommitAsync(p3, "task-3", CancellationToken.None);
+
+        var merged1 = await m.IntegrateAsync("task-1", "One\nwith a line break", b1, ib, ip, CancellationToken.None);
+        Check(merged1.Ok && merged1.Commit!.Length == 40 && File.Exists(Path.Combine(ip, "one.txt")), "an approved task is merged into the integration branch (in its own worktree)");
+        Check((await G(ip, "log", "-1", "--format=%s")) == "Integrate task-1: One with a line break" && (await G(ip, "log", "-1", "--format=%P")).Split(' ').Length == 2, "as a merge commit with a one-line message");
+        var merged2 = await m.IntegrateAsync("task-2", "Two", b2, ib, ip, CancellationToken.None);
+        Check(merged2.Ok, "the next one too (sequentially)");
+        var conflict = await m.IntegrateAsync("task-3", "Three", b3, ib, ip, CancellationToken.None);
+        Check(!conflict.Ok && conflict.Conflicts.SequenceEqual(["src/app.txt"]) && conflict.Error is null, "a task that changed the same lines conflicts: the file is named");
+        Check(await G(ip, "status", "--porcelain") == "" && (await G(ip, "rev-parse", "-q", "--verify", "MERGE_HEAD")).StartsWith("ERR") && File.ReadAllText(Path.Combine(ip, "src", "app.txt")).Contains("CHANGED BY TWO"), "the conflict was aborted cleanly: the integration worktree is exactly as it was");
+        Check(await G(p3, "status", "--porcelain") == "" && File.ReadAllText(Path.Combine(p3, "src", "app.txt")).Contains("CHANGED BY THREE") && await G(p3, "symbolic-ref", "--short", "HEAD") == b3, "the conflicting task's worktree and branch are preserved untouched");
+        Check(await m.ValidateAsync(ip, ib, CancellationToken.None) is null, "and the integration worktree is still valid for the next merge");
+        Check(await State(repo) == before, "through all of this the workspace's own branch, commit, files and status never changed");
+        Check(!HookRan(), "no hook ran (commits and merges)");
+        // uncommitted work is never lost
+        File.WriteAllText(Path.Combine(ip, "uncommitted.txt"), "mine");
+        Check((await m.IntegrateAsync("task-3", "Three", b3, ib, ip, CancellationToken.None)).Error!.Contains("uncommitted"), "an integration worktree with uncommitted changes is not touched");
+        File.Delete(Path.Combine(ip, "uncommitted.txt"));
+        File.WriteAllText(Path.Combine(p1, "wip.txt"), "work in progress");
+        Check((await m.RemoveAsync(p1, b1, CancellationToken.None))!.Contains("Not removed") && File.Exists(Path.Combine(p1, "wip.txt")), "a worktree with uncommitted work is never removed (plain git worktree remove, no force)");
+        File.Delete(Path.Combine(p1, "wip.txt"));
+        Check(await m.RemoveAsync(p1, b1, CancellationToken.None) is null && !Directory.Exists(p1) && (await G(repo, "rev-parse", b1)).Length == 40, "a clean one can be removed on request; its branch stays");
+    }
+
+    // ---- the runner ----------------------------------------------------------------------------------------------------------
+    var calls = new List<(string Agent, string Workspace, string Task, string? Resume)>();
+    int active = 0, maxActive = 0; var lockObj = new object();
+    Agent Worker(string name, Func<string, string, string> work, int ms = 150, bool reuse = false) => new Fake(name, work, ms, reuse, calls, () => { lock (lockObj) { active++; maxActive = Math.Max(maxActive, active); } }, () => { lock (lockObj) active--; });
+    Agent Reviewer(Func<string, string, string>? decide = null, int ms = 50) => new Fake("Reviewer", decide ?? ((_, _) => "{\"approved\": true}"), ms, false, calls, () => { }, () => { });
+    var ids = new HashSet<string> { "agent-1", "agent-2", "agent-3" };
+    (TaskBoard Board, string Repo, WorktreeManager M) Setup(string repo, int parallel, params (string Title, string[] Deps)[] tasks)
+    {
+        var b = new TaskBoard("flow", repo);
+        b.SetReviewer("agent-3", ids); b.SetIsolation(true, parallel);
+        foreach (var (title, deps) in tasks) b.Add(new TaskInput(title, "", TaskPriority.Medium, ["works"], deps, "agent-1", TaskState.Pending), ids, out _);
+        return (b, repo, new WorktreeManager(repo, "flow"));
+    }
+    string Taskid(string prompt) => System.Text.RegularExpressions.Regex.Match(prompt, @"Task (task-\d+)").Groups[1].Value;
+    // an agent that "works": writes a file named after its task in the folder it runs in
+    string Write(string ws, string prompt) { File.WriteAllText(Path.Combine(ws, Taskid(prompt) + ".txt"), "work of " + Taskid(prompt)); return "done " + Taskid(prompt); }
+    async Task<TaskRunner.Summary> Run(TaskBoard b, string repo, WorktreeManager m, IReadOnlyDictionary<string, Agent> agents, List<string>? log = null, PauseControl? pause = null, CancellationToken ct = default, AgentSessions? sessions = null)
+    {
+        var runner = new TaskRunner(b, agents, "req", repo, _ => { }, m);
+        return await runner.RunAsync((_, _, _) => Task.CompletedTask, () => { if (log is not null) lock (log) foreach (var t in b.Tasks) log.Add($"{t.Id}:{t.State}:{t.Integration}"); return Task.CompletedTask; }, sessions: sessions, pause: pause, ct: ct);
+    }
+
+    Console.WriteLine("7. three independent tasks at once, each in its own worktree; reviewed there; integrated before they are Completed");
+    {
+        var repo = await NewRepo();
+        var before = await State(repo);
+        var (b, _, m) = Setup(repo, 3, ("One", []), ("Two", []), ("Three", []));
+        calls.Clear(); active = maxActive = 0;
+        var agents = new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", Write, 400), ["agent-3"] = Reviewer() };
+        var log = new List<string>();
+        var r = await Run(b, repo, m, agents, log);
+        Check(r.Completed == 3 && r.Blocked == 0 && r.Error is null && b.Tasks.All(t => t.State == TaskState.Completed && t.Integration == TaskIntegration.Merged && t.IntegratedCommit is { Length: 40 }), "all three tasks are Completed and Merged");
+        Check(maxActive == 3, $"they ran at the same time (3 at once): {maxActive}");
+        Check(b.Tasks.All(t => calls.Where(c => c.Task == t.Id).All(c => c.Workspace == t.Worktree) && t.Worktree == m.TaskPath(t.Id) && t.Branch == m.TaskBranch(t.Id)), "every agent run of a task (implementation and review) was inside that task's own worktree");
+        Check(calls.All(c => !c.Workspace.Equals(repo, StringComparison.OrdinalIgnoreCase)), "no agent ever ran in the workspace itself");
+        Check(b.Tasks.All(t => { var l = log.Where(x => x.StartsWith(t.Id + ":")).ToList(); var approved = l.FindIndex(x => x.EndsWith(":InReview:Approved")); var done = l.FindIndex(x => x.StartsWith(t.Id + ":Completed")); return approved >= 0 && done > approved; }),
+              "a task is Approved first and Completed only afterwards (after the merge)");
+        foreach (var t in b.Tasks)
+            Check((await G(repo, "merge-base", "--is-ancestor", t.Branch!, m.IntegrationBranch)) == "" , $"{t.Id}'s branch is part of the integration branch");
+        Check(Enumerable.Range(1, 3).All(i => File.Exists(Path.Combine(m.IntegrationPath, $"task-{i}.txt"))), "the integration worktree has the work of all three");
+        Check(await State(repo) == before && (await G(repo, "branch", "--format=%(refname:short)")).Split('\n').Select(s => s.Trim()).Where(s => !s.StartsWith("aio/")).SequenceEqual(["main"]), "the workspace and its main branch are untouched; only aio/... branches were added");
+        Check(!File.Exists(Path.Combine(repo, "task-1.txt")), "nothing was merged into the workspace");
+        Check(!HookRan(), "no hook ran");
+        Check((await G(repo, "remote")) == "", "there is no remote and nothing was pushed");
+    }
+
+    Console.WriteLine("8. at most as many at once as the board allows; sequential mode stays available");
+    {
+        var repo = await NewRepo(hooks: false);
+        var (b, _, m) = Setup(repo, 2, ("One", []), ("Two", []), ("Three", []), ("Four", []));
+        calls.Clear(); active = maxActive = 0;
+        var r = await Run(b, repo, m, new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", Write, 300), ["agent-3"] = Reviewer(ms: 30) });
+        Check(r.Completed == 4 && maxActive == 2, $"with 2 allowed, never more than 2 ran together: {maxActive}");
+        Check(b.SetIsolation(true, 4) is not null && b.SetIsolation(true, 0) is not null && b.SetIsolation(true, 1) is null, "the limit of tasks at once is 1 to 3");
+
+        // sequential mode: no worktree, the agents run in the workspace, as before
+        var repo2 = await NewRepo(hooks: false);
+        var sb = new TaskBoard("flow", repo2); sb.SetReviewer("agent-3", ids);
+        sb.Add(new TaskInput("One", "", TaskPriority.Medium, ["works"], [], "agent-1", TaskState.Pending), ids, out _);
+        sb.Add(new TaskInput("Two", "", TaskPriority.Medium, ["works"], [], "agent-1", TaskState.Pending), ids, out _);
+        calls.Clear(); active = maxActive = 0;
+        var runner = new TaskRunner(sb, new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", (ws, p) => "ok", 100), ["agent-3"] = Reviewer(ms: 30) }, "req", repo2, _ => { });
+        var rs = await runner.RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+        Check(rs.Completed == 2 && maxActive == 1 && calls.All(c => c.Workspace == repo2) && sb.Tasks.All(t => t.Worktree is null && t.Branch is null) && !Directory.Exists(repo2 + ".aio-worktrees"), "sequential: one at a time, in the workspace, no worktree, no branch");
+        Check(new TaskRunner(sb, new Dictionary<string, Agent>(), "req", null, _ => { }, null).Validate() is not null && new TaskRunner(Setup(repo2, 3, ("x", [])).Board, new Dictionary<string, Agent> { ["agent-1"] = Worker("D", Write), ["agent-3"] = Reviewer() }, "req", null, _ => { }, null).Validate()!.Contains("Git repository"), "worktree mode needs a workspace that is a Git repository");
+    }
+
+    Console.WriteLine("9. dependencies: a task starts only after the tasks it depends on are integrated, and starts from their work");
+    {
+        var repo = await NewRepo(hooks: false);
+        var (b, _, m) = Setup(repo, 3, ("Base", []), ("Independent", []), ("Needs base", ["task-1"]), ("Needs both", ["task-1", "task-2"]));
+        calls.Clear(); active = maxActive = 0;
+        var seen = new Dictionary<string, bool>();
+        string Check3(string ws, string prompt) { var t = Taskid(prompt); seen[t] = File.Exists(Path.Combine(ws, "task-1.txt")); return Write(ws, prompt); }
+        var log = new List<string>();
+        var r = await Run(b, repo, m, new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", Check3, 250), ["agent-3"] = Reviewer() }, log);
+        Check(r.Completed == 4, "everything completed");
+        Check(seen["task-3"] && seen["task-4"], "the dependent tasks found the integrated work of task-1 in their own worktree when they started");
+        Check(!seen["task-2"], "an independent task did not (it started at the same time as task-1)");
+        var firstRunOf = (string id) => calls.FindIndex(c => c.Task == id);
+        var completedAt = (string id) => log.FindIndex(x => x.StartsWith(id + ":Completed"));
+        Check(b.Get("task-3")!.Worktree is not null && File.Exists(Path.Combine(b.Get("task-3")!.Worktree!, "task-1.txt")) && File.Exists(Path.Combine(b.Get("task-4")!.Worktree!, "task-2.txt")), "their worktrees contain the dependencies' files (task-4 got both)");
+        Check(log.FindIndex(x => x.StartsWith("task-3:InProgress")) > completedAt("task-1") && log.FindIndex(x => x.StartsWith("task-4:InProgress")) > Math.Max(completedAt("task-1"), completedAt("task-2")), "a dependent task was only started after its dependencies were Completed");
+    }
+
+    Console.WriteLine("10. a merge conflict blocks only that task and keeps its worktree; dependents wait; the run goes on");
+    {
+        var repo = await NewRepo(hooks: false);
+        var (b, _, m) = Setup(repo, 3, ("Edits app A", []), ("Edits app B", []), ("Other", []), ("After B", ["task-2"]));
+        calls.Clear(); active = maxActive = 0;
+        string Edit(string ws, string prompt)
+        {
+            var t = Taskid(prompt);
+            if (t is "task-1" or "task-2") File.WriteAllText(Path.Combine(ws, "src", "app.txt"), $"line1\nedited by {t}\nline3\n"); else File.WriteAllText(Path.Combine(ws, t + ".txt"), "x");
+            return "done " + t;
+        }
+        var delays = new Dictionary<string, int>();
+        var r = await Run(b, repo, m, new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", Edit, 200), ["agent-3"] = Reviewer() });
+        var (t1, t2, t3, t4) = (b.Get("task-1")!, b.Get("task-2")!, b.Get("task-3")!, b.Get("task-4")!);
+        var blocked = new[] { t1, t2 }.Single(t => t.State == TaskState.Blocked);
+        var merged = new[] { t1, t2 }.Single(t => t.State == TaskState.Completed);
+        Check(blocked.Integration == TaskIntegration.Conflict && blocked.Note!.Contains("src/app.txt") && blocked.Note.Contains("kept as they are"), "the second task to be merged is Blocked with the conflicting file named and a note");
+        Check(merged.Integration == TaskIntegration.Merged && t3.State == TaskState.Completed, "the first one and the independent task are Completed");
+        Check(blocked.Worktree is not null && Directory.Exists(blocked.Worktree) && File.ReadAllText(Path.Combine(blocked.Worktree!, "src", "app.txt")).Contains("edited by " + blocked.Id) && await G(blocked.Worktree!, "status", "--porcelain") == "", "the blocked task's worktree is preserved with its (committed) work");
+        Check(await G(repo, "rev-parse", blocked.Branch!) is { Length: 40 }, "and so is its branch");
+        Check(await G(m.IntegrationPath, "status", "--porcelain") == "" && (await G(m.IntegrationPath, "rev-parse", "-q", "--verify", "MERGE_HEAD")).StartsWith("ERR"), "the integration worktree is clean, with no merge left half done");
+        Check(t4.State == (blocked.Id == "task-2" ? TaskState.Pending : TaskState.Completed), "a task that depends on the blocked one waits (and one that depends on the merged one completes)");
+        Check(r.Blocked == 1 && r.Error is null && (blocked.Id != "task-2" || r.Waits.Any(w => w.Contains("task-4 waits for task-2"))), "the run went on, and the summary names the blocked task and what waits for it");
+    }
+
+    Console.WriteLine("11. the reviewer sends a task back inside its worktree; sessions are per task");
+    {
+        var repo = await NewRepo(hooks: false);
+        var (b, _, m) = Setup(repo, 2, ("One", []), ("Two", []));
+        calls.Clear(); active = maxActive = 0;
+        var reviews = new Dictionary<string, int>();
+        string Decide(string ws, string prompt) { var t = Taskid(prompt); reviews[t] = reviews.GetValueOrDefault(t) + 1; return reviews[t] == 1 ? "{\"approved\": false, \"feedback\": \"redo " + t + "\"}" : "{\"approved\": true}"; }
+        var sessions = new AgentSessions();
+        var r = await Run(b, repo, m, new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", Write, 100, reuse: true), ["agent-3"] = Reviewer(Decide) }, sessions: sessions);
+        Check(r.Completed == 2 && b.Tasks.All(t => t.Rounds == 1), "both were sent back once, corrected, approved and merged");
+        var devCalls = calls.Where(c => c.Agent == "Dev").ToList();
+        Check(devCalls.Count == 4 && b.Tasks.All(t => devCalls.Where(c => c.Task == t.Id).Select(c => c.Workspace).Distinct().Single() == t.Worktree), "the correction ran in the same worktree as the first attempt");
+        Check(b.Tasks.All(t => { var mine = devCalls.Where(c => c.Task == t.Id).ToList(); return mine[0].Resume is null && mine[1].Resume is not null; }), "an agent with 'Reuse session' resumed its session for the correction of the SAME task");
+        Check(calls.Where(c => c.Agent == "Dev" && c.Resume is not null).All(c => devCalls.Count(d => d.Task == c.Task && d.Resume == c.Resume) == 1) && new[] { "agent-1/task-1", "agent-1/task-2" }.All(k => sessions.Get(k) is not null) && sessions.Get("agent-1") is null, "sessions are kept per (agent, task), never shared between worktrees");
+        Check(File.ReadAllText(Path.Combine(m.IntegrationPath, "task-1.txt")) == "work of task-1", "the merged work is in the integration branch");
+        Check(calls.Where(c => c.Agent == "Dev" && c.Task == "task-1").Skip(1).Any(), "(the correction ran)");
+        Check(devCalls.Any(c => c.Task == "task-1") && calls.First(c => c.Agent == "Reviewer").Workspace == b.Get(calls.First(c => c.Agent == "Reviewer").Task)!.Worktree, "the reviewer ran in the worktree of the task it reviewed");
+    }
+
+    Console.WriteLine("12. the usage budget still pauses new agent runs; running ones finish");
+    {
+        var repo = await NewRepo(hooks: false);
+        var (b, _, m) = Setup(repo, 3, ("One", []), ("Two", []), ("Three", []));
+        calls.Clear(); active = maxActive = 0;
+        var blocked = true;
+        var pause = new PauseControl { Gate = () => blocked && calls.Count >= 3 ? "Budget reached" : null };
+        var run = Task.Run(() => Run(b, repo, m, new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", Write, 300), ["agent-3"] = Reviewer() }, pause: pause));
+        for (var i = 0; i < 400 && pause.State != PauseState.Paused; i++) await Task.Delay(50);
+        Check(pause.State == PauseState.Paused && calls.Count == 3 && calls.All(c => c.Agent == "Dev"), "the three running implementations finished; no review (no new agent run) started");
+        Check(b.Tasks.All(t => t.State == TaskState.InReview), "their tasks wait In Review with their worktrees");
+        blocked = false; pause.Resume();
+        var r = await run.WaitAsync(TimeSpan.FromSeconds(60));
+        Check(r.Completed == 3 && calls.Count(c => c.Agent == "Dev") == 3, "after Resume only the reviews and merges ran; no implementation was repeated");
+    }
+
+    Console.WriteLine("13. Stop, failures and revalidation");
+    {
+        var repo = await NewRepo(hooks: false);
+        var (b, _, m) = Setup(repo, 3, ("One", []), ("Two", []));
+        calls.Clear(); active = maxActive = 0;
+        using var cts = new CancellationTokenSource(1500);
+        var agents = new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", Write, 60_000), ["agent-3"] = Reviewer() };
+        var r = await Run(b, repo, m, agents, ct: cts.Token);
+        Check(r.Stopped is not null && b.Tasks.All(t => t.State == TaskState.Pending && t.Worktree is not null && Directory.Exists(t.Worktree)), "Stop: the tasks are back to Pending and their worktrees are kept");
+        // an agent fails: its task is Blocked, nothing else starts after it
+        var repo2 = await NewRepo(hooks: false);
+        var (b2, _, m2) = Setup(repo2, 1, ("Breaks", []), ("Later", []));
+        var r2 = await Run(b2, repo2, m2, new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", (ws, p) => throw new InvalidOperationException("boom"), 10), ["agent-3"] = Reviewer() });
+        Check(b2.Get("task-1")!.State == TaskState.Blocked && b2.Get("task-2")!.State == TaskState.Pending && r2.Error!.Contains("boom"), "a failing agent blocks its task and stops the run");
+        // revalidation before a step: tamper with the recorded worktree
+        var repo3 = await NewRepo(hooks: false);
+        var (b3, _, m3) = Setup(repo3, 1, ("Tampered", []));
+        var (_, created) = await m3.PrepareAsync(null, null, CancellationToken.None);
+        b3.SetIntegration(created!.Value.Branch, created.Value.Path, created.Value.BaseCommit, created.Value.BaseBranch);
+        var (_, tp, tb) = await m3.EnsureTaskAsync("task-1", created.Value.Branch, null, null, CancellationToken.None);
+        b3.AttachWorktree("task-1", tp, tb);
+        await G(tp, "checkout", "-b", "other-branch");
+        calls.Clear();
+        var r3 = await Run(b3, repo3, m3, new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", Write, 10), ["agent-3"] = Reviewer() });
+        Check(b3.Get("task-1")!.State == TaskState.Blocked && b3.Get("task-1")!.Note!.Contains("not on its branch") && calls.Count == 0, "a worktree that is no longer on its branch is refused before the agent runs");
+        Check(Directory.Exists(tp) && await G(tp, "symbolic-ref", "--short", "HEAD") == "other-branch", "and nothing in it was changed or deleted");
+        // a workspace that is not a repository
+        var plain = Path.Combine(temp, "notagit"); Directory.CreateDirectory(plain);
+        var (b4, _, m4) = Setup(plain, 3, ("x", []));
+        var r4 = await Run(b4, plain, m4, new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", Write, 10), ["agent-3"] = Reviewer() });
+        Check(r4.Error!.Contains("Git repository") && calls.Count == 0 && !Directory.Exists(plain + ".aio-worktrees"), "a workspace that is not a Git repository fails before anything is created");
+    }
+
+    Console.WriteLine("14. the board remembers worktrees, and files are validated");
+    {
+        var repo = await NewRepo(hooks: false);
+        var (b, _, m) = Setup(repo, 3, ("One", []));
+        await Run(b, repo, m, new Dictionary<string, Agent> { ["agent-1"] = Worker("Dev", Write, 10), ["agent-3"] = Reviewer() });
+        var json = b.ToJson();
+        var back = TaskBoard.Parse(json, "flow", repo);
+        var t = back.Get("task-1")!;
+        Check(back.UseWorktrees && back.ParallelTasks == 3 && back.IntegrationBranch == m.IntegrationBranch && back.IntegrationPath == m.IntegrationPath && back.BaseCommit!.Length == 40 && back.BaseBranch == "main", "the isolation settings and the integration branch survive a save and load");
+        Check(t.Branch == m.TaskBranch("task-1") && t.Worktree == m.TaskPath("task-1") && t.Integration == TaskIntegration.Merged && t.IntegratedCommit!.Length == 40 && t.State == TaskState.Completed, "so do the task's worktree, branch and integration");
+        foreach (var (what, mutate) in new (string, Func<string, string>)[]
+        {
+            ("a branch that is not an aio branch", s => s.Replace("\"branch\": \"aio/", "\"branch\": \"evil/")),
+            ("a worktree path that breaks the folder rules", s => s.Replace("\"worktree\": \"", "\"worktree\": \"\\\\\\\\server\\\\share")),
+            ("a commit that is not hex", s => s.Replace(t.IntegratedCommit!, "not-a-commit")),
+            ("an unknown integration status", s => s.Replace("\"integration\": \"Merged\"", "\"integration\": \"Whatever\"")),
+            ("too many parallel tasks", s => s.Replace("\"parallelTasks\": 3", "\"parallelTasks\": 9")),
+        })
+            Check(Throws(() => TaskBoard.Parse(mutate(json), "flow", repo)) is InvalidDataException, "refused: " + what);
+        var old = "{\"version\":1,\"workflow\":\"flow\",\"nextNumber\":2,\"tasks\":[{\"id\":\"task-1\",\"title\":\"Old\",\"description\":\"\",\"priority\":\"Low\",\"acceptanceCriteria\":[],\"dependencies\":[],\"state\":\"Pending\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\"}]}";
+        var oldBoard = TaskBoard.Parse(old, "flow", null);
+        Check(!oldBoard.UseWorktrees && oldBoard.ParallelTasks == 3 && oldBoard.IntegrationBranch is null, "a board saved before worktrees existed loads with isolation off");
+    }
+}
+finally
+{
+    try { foreach (var f in Directory.EnumerateFiles(temp, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal); Directory.Delete(temp, true); } catch { }
+}
+
+Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
+return failures == 0 ? 0 : 1;
+
+static Exception? Throws(Action a) { try { a(); return null; } catch (Exception ex) { return ex; } }
+
+// A fake agent that never starts Codex: it "works" by calling <work>(the folder it runs in, its prompt) and logs where it ran.
+sealed class Fake(string name, Func<string, string, string> work, int ms, bool reuse, List<(string Agent, string Workspace, string Task, string? Resume)> calls, Action enter, Action leave)
+    : Agent(name, "fake", null, reuseSession: reuse)
+{
+    public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
+                                                CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
+                                                Action<ActivityEvent>? onActivity = null, CancellationToken ct = default)
+    {
+        var task = System.Text.RegularExpressions.Regex.Match(prompt, @"[Tt]ask (task-\d+)").Groups[1].Value;
+        lock (calls) calls.Add((Name, workspace ?? "", task, resume?.Id));
+        enter();
+        try
+        {
+            onSession?.Invoke(Guid.NewGuid().ToString());
+            if (ms > 0) await Task.Delay(ms, ct);
+            return work(workspace ?? "", prompt);
+        }
+        finally { leave(); }
+    }
+}

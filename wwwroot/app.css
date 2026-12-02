@@ -374,3 +374,13 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .budget-error { margin: 0; }
 .budget-paused { margin: 6px 0 0; }
 .hist-budget { margin: 4px 0; }
+
+/* Task Board: worktree isolation */
+.task-git, .task-iso-hint { font-size: .75rem; }
+.task-git-problem { color: #ff6d5a; }
+.task-integration-info { margin: 2px 0 8px; overflow-wrap: anywhere; }
+.task-branch, .task-worktree { word-break: break-all; }
+.task-integration-merged { color: #3fb950; }
+.task-integration-conflict { color: #f85149; }
+.task-integration-approved { color: #58a6ff; }
+.task-rm-wt { margin: 4px 0 0; padding: 2px 8px; font-size: .72rem; }
