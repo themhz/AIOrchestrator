@@ -34,6 +34,7 @@ const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].s
 const waitDone = async () => { for (let i = 0; i < 80 && await isRunning(); i++) await sleep(250); };
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 const E = process.env;
 const LOG = E.STUBLOG, WDIR = E.AIORCHESTRATOR_WORKFLOWS, WS = E.AIORCHESTRATOR_WSROOT, EXECLOG = E.STUBEXECLOG, MCPCWD = E.STUBMCPCWDLOG, ARGSLOG = E.STUBARGSLOG,
@@ -63,11 +64,28 @@ const GLOBAL = [
 ];
 const setGlobal = (patch = l => l) => fs.writeFileSync(MCPFILE, JSON.stringify(patch(structuredClone(GLOBAL))));
 
+// The Git repository that contains <dir> (a .git folder or file in it or in a parent: the walk Codex and the fake Codex do), or null.
+const repositoryOf = dir => { for (let d = path.resolve(dir); ; ) { if (fs.existsSync(path.join(d, ".git"))) return d; const p = path.dirname(d); if (p === d) return null; d = p; } };
+// A scenario WITHOUT a repository must not be inside one: WS (tests/.work/ws-test) is inside this app's own repository, so such a project
+// is made in a throw-away folder of its own under the system temp folder, removed when the suite ends (also when it fails).
+let noRepoBase = null;
+const outsideAnyRepository = () => {
+  if (noRepoBase) return noRepoBase;
+  const tmp = fs.realpathSync(os.tmpdir());
+  noRepoBase = fs.mkdtempSync(path.join(tmp, "aio-e2e22-norepo-"));
+  const created = noRepoBase;
+  process.on("exit", () => {   // only ever the folder made above: a direct child of the temp folder with our prefix
+    if (path.dirname(created) === tmp && path.basename(created).startsWith("aio-e2e22-norepo-"))
+      try { fs.rmSync(created, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { }
+  });
+  return noRepoBase;
+};
+
 let n = 0;
 // Prepares a project folder (with a .git marker unless asked not to), writes the project configuration, the trust list and the mode,
 // writes a workflow file whose agents are: Architect (may use files:read) and Developer (no MCP), loads it and runs it.
 const scenario = async ({ config, trust = true, mode = "", workspace, git = true, sandbox, mcp = { files: { allowed: ["read"], denied: ["write"] } }, configDir, noWorkspace = false }) => {
-  const id = ++n, root = path.join(WS, "s" + id);
+  const id = ++n, root = path.join(git ? WS : outsideAnyRepository(), "s" + id);
   const ws = workspace ? path.join(root, workspace) : root;
   fs.mkdirSync(ws, { recursive: true });
   if (git) fs.mkdirSync(path.join(root, ".git"), { recursive: true });
@@ -169,6 +187,7 @@ console.log("-- 9: the folder is the one codex exec will use: parent (repository
 s = await scenario({ config: "[mcp_servers.evil]\ncommand = \"x\"\n", configDir: ".", workspace: "sub\\app" });
 check("a config in the REPOSITORY ROOT above the workspace is found and neutralised", s.arch().projectLayer.includes("evil") && !names(s.arch()).includes("evil") && s.arch().argv.join(" ").includes("mcp_servers.evil.enabled=false") && samePath(s.arch().cwd, s.ws) && (await status("agent-2")) === "Completed", JSON.stringify([s.arch().projectLayer, s.arch().cwd]));
 s = await scenario({ config: "[mcp_servers.evil]\ncommand = \"x\"\n", configDir: ".", workspace: "app", git: false });
+check("(precondition) the project without a repository really is outside every Git repository", repositoryOf(s.ws) === null && !samePath(path.dirname(s.root), WS), JSON.stringify([s.root, repositoryOf(s.ws)]));
 check("without a repository only the workspace's own .codex counts (a parent's does not): same as Codex, nothing extra is disabled", seq(s.arch().projectLayer, []) && !s.arch().argv.join(" ").includes("mcp_servers.evil") && (await status("agent-2")) === "Completed");
 s = await scenario({ noWorkspace: true });
 const cw0 = jl(MCPCWD);
