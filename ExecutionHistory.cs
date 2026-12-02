@@ -43,7 +43,12 @@ public sealed class ExecutionRecord
             if (record.Version != 1) throw new InvalidDataException($"Unsupported history version {record.Version}.");
             if (ExecutionStore.ValidateId(record.Id) is not null) throw new InvalidDataException("The execution has an invalid id.");
             record.Steps = (record.Steps ?? []).Where(s => s is not null).ToList();
-            foreach (var step in record.Steps) step.Tools ??= [];
+            foreach (var step in record.Steps)
+            {
+                step.Tools ??= [];
+                // a file is untrusted input: damaged activity entries are dropped, and no more than the usual number is read
+                step.Activity = step.Activity?.Where(a => a is not null).Take(ActivityLog.MaxEvents).ToList();
+            }
             return record;
         }
         catch (JsonException ex)
@@ -70,6 +75,8 @@ public sealed class StepRecord
     public List<ToolRecord> Tools { get; set; } = [];
     public TokenUsage? Usage { get; set; }       // agent: tokens reported by Codex for this run (null: none reported)
     public RunCost? Cost { get; set; }           // agent: model / effort / speed of the run and its ESTIMATED cost (see CodexPricing)
+    public List<ActivityRecord>? Activity { get; set; } // agent: what Codex reported during the run (messages, commands, file changes, tool calls...): observed events only, redacted, at most ActivityLog.MaxEvents (absent in older records)
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public int ActivityDropped { get; set; } // how many of the OLDEST events were not kept because there were more than that
     public int? Attempt { get; set; }            // agent: 2, 3... for a retry of this node (absent: the first attempt)
     public string? SessionId { get; set; }       // agent: the Codex session id reported for this run
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Resumed { get; set; } // agent: this run resumed that session (an earlier iteration's)
@@ -144,6 +151,9 @@ public sealed class ExecutionRecorder(string workflow, string requirements)
         step.Output = ExecutionStore.Clean(step.Output);
         step.Decision = ExecutionStore.Clean(step.Decision);
         step.Error = ExecutionStore.Clean(step.Error);
+        if (step.Activity is not null) // cleaned again here: nothing reaches the history that the redaction would have caught
+            foreach (var a in step.Activity.Where(a => a is not null))
+                (a.Text, a.Detail) = (ActivityText.Clean(a.Text) , a.Detail is null ? null : ActivityText.Clean(a.Detail, ActivityText.MaxDetail));
         lock (gate) steps.Add(step);
     }
 

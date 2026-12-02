@@ -52,6 +52,11 @@ Reviewer feedback; the Architect and everything completed are not repeated.
 - Sequential or **parallel** branches (at most 3 agents at once); an agent with several inputs waits for all of them.
 - **IF / ELSE** on a field of the previous agent's JSON output (`equals` / `not equals`); only the chosen branch is followed.
 - **Loop**: repeat the nodes after it (1–10 iterations), typically Developer → Reviewer → IF approved.
+- **Live agent activity**: while an agent runs, its node shows what Codex is doing right now ("Running command: dotnet build") with the
+  elapsed time, and an expandable, scrollable list of everything Codex reported: agent messages, commands, file changes, plan updates,
+  web searches and MCP tool calls. Only events that were really observed are shown, in real time, and the list follows the newest event
+  until you scroll up to read. It works for loops (each iteration starts a fresh list), parallel branches (each agent has its own),
+  resumed sessions, failures and Stop (what was running is shown as cancelled). The existing MCP *Activity* panel is unchanged.
 - **Pause / Resume** (running agents finish, nothing new starts) and **Stop** (only the Codex processes this app started are killed).
 - **Retry**: after a failure, re-run only the failed agents and continue; completed agents never run again.
 - **Continue Loop**: when a loop reaches its maximum iterations without approval, add more iterations (1–10 at a time, at most 50 per
@@ -62,7 +67,7 @@ Reviewer feedback; the Architect and everything completed are not repeated.
 ### Workflows, history and usage
 - **Save / Load / Delete** workflows as validated, versioned JSON files.
 - **Execution History**: every run is saved locally (what each agent was given and answered, timing, loop iterations, IF decisions,
-  MCP call *metadata*). Credentials are redacted; tool arguments and results are never stored.
+  MCP call *metadata* and the live activity of every agent run). Credentials are redacted; tool arguments and results are never stored.
 - **Usage**: tokens and time per agent and per workflow, and an **estimated** cost from the official Codex price list
   (an estimate only, never an actual charge).
 - **Usage Limits**: your subscription limits and reset times, read from the official `codex app-server` interface.
@@ -76,6 +81,9 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   never modified by a run.
 - The effective configuration is read back from Codex (`config/read`) and **verified before every run**, including retries and
   continued loops. If it cannot be verified, the agent does not run.
+- Live activity shows the command *lines* and messages Codex reports, redacted for credentials (tokens, passwords, keys, URLs with
+  passwords) and cut in length; at most 200 events are kept per agent run. The **output** of commands, the text of the model's reasoning
+  and the arguments and results of tool calls are never read, shown or stored.
 - Workflow files, history files and memory are validated as untrusted input.
 
 ---
@@ -151,11 +159,12 @@ Components/Pages/Home.*      the single page: canvas, run/retry/continue, histor
 WorkflowExecutor.cs          runs a graph: parallel branches, IF, Loop, pause/stop, retry, continue loop
 RetryState.cs                what is kept to retry a failed agent or continue an exhausted loop
 Agent.cs                     one `codex exec` run, with every security check
+ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, MCP calls and the live agent activity (redaction, limits)
 SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
 tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory)
-tests/e2e                    32 browser end-to-end suites and their runners
+tests/e2e                    33 browser end-to-end suites and their runners
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README

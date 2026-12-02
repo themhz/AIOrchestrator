@@ -162,6 +162,31 @@
                         </div>
                     }
                 </div>
+                @* Live activity: what Codex really reported during the run (observed events only: messages, commands, file changes, tool calls...) *@
+                @if (node.RunStartedAt is { } runStart)
+                {
+                    var current = node.Live.Current;
+                    <div class="live-now" title="The latest thing Codex reported, and how long this run has taken">
+                        <span class="live-state live-state-@node.Status.ToString().ToLowerInvariant()">@(node.Status == NodeStatus.Running ? "Now" : "Last")</span>
+                        <span class="live-text">@(current is null ? (node.Status == NodeStatus.Running ? "Waiting for the first event from Codex…" : "No events were reported") : ActivityText.Describe(current))</span>
+                        <span class="live-elapsed">@FormatDuration((node.RunEndedAt ?? DateTime.UtcNow) - runStart)</span>
+                    </div>
+                    <details class="live-activity">
+                        <summary>Live activity <span class="mcp-meta">(@node.Live.Count@(node.Live.Dropped > 0 ? " + " + node.Live.Dropped + " earlier" : "") events)</span></summary>
+                        <ul class="live-log">
+                            @foreach (var ev in node.Live.Snapshot())
+                            {
+                                <li class="live-ev live-ev-@ev.Kind.ToString().ToLowerInvariant() live-st-@ev.Status.ToString().ToLowerInvariant()" @key="ev.Id">
+                                    <span class="live-t">+@Offset(ev.At - runStart)</span>
+                                    <span class="live-k">@KindLabel(ev.Kind.ToString())</span>
+                                    <span class="live-x">@ev.Text</span>
+                                    @if (ev.Detail is not null) { <span class="live-d">@ev.Detail</span> }
+                                    <span class="live-s">@EventStatus(ev.Status.ToString(), ev.Duration is { } took ? (long)took.TotalMilliseconds : null)</span>
+                                </li>
+                            }
+                        </ul>
+                    </details>
+                }
                 <pre>@node.Response</pre>
             </div>
             <span class="port out"></span>
@@ -456,6 +481,24 @@
                                 <span class="act-status act-@call.Status.ToLowerInvariant()">@call.Status</span>
                                 <span class="act-duration">@(call.DurationMs is { } ms ? FormatDuration(TimeSpan.FromMilliseconds(ms)) : "")</span>
                             </div>
+                        }
+                        @if (step.Activity is { Count: > 0 } acts)
+                        {
+                            <details class="hist-activity">
+                                <summary>Activity <span class="mcp-meta">(@acts.Count events@(step.ActivityDropped > 0 ? " + " + step.ActivityDropped + " earlier not kept" : ""))</span></summary>
+                                <ul class="live-log hist-live-log">
+                                    @foreach (var a in acts)
+                                    {
+                                        <li class="live-ev live-ev-@a.Kind.ToLowerInvariant() live-st-@a.Status.ToLowerInvariant()">
+                                            <span class="live-t">+@Offset(a.At - step.StartedAt)</span>
+                                            <span class="live-k">@KindLabel(a.Kind)</span>
+                                            <span class="live-x">@a.Text</span>
+                                            @if (a.Detail is not null) { <span class="live-d">@a.Detail</span> }
+                                            <span class="live-s">@EventStatus(a.Status, a.DurationMs)</span>
+                                        </li>
+                                    }
+                                </ul>
+                            </details>
                         }
                         @if (step.Type == "agent")
                         {
@@ -810,6 +853,9 @@
         public string? SessionId { get; set; }     // the Codex session id of the agent's last run
         public int ResumedRuns { get; set; }       // how many of its runs in this execution resumed that session
         public List<ToolActivity> Activity { get; } = []; // MCP tool calls of the current/last run
+        public ActivityLog Live { get; } = new();         // everything Codex reported during the current/last run (observed events only, redacted, limited)
+        public DateTime? RunStartedAt { get; set; }       // when the current/last run of this agent started (null: it has not run yet)
+        public DateTime? RunEndedAt { get; set; }         // and when it ended (null while it runs)
         public NodeStatus Status { get; set; }
         public int X { get; set; } = SlotX(slot); // position on the canvas (saved with the workflow)
         public int Y { get; set; } = SlotY(slot);
@@ -1260,6 +1306,27 @@
     private static string FormatDuration(TimeSpan t) =>
         t.TotalSeconds < 1 ? $"{Math.Max(0, t.TotalMilliseconds):0} ms" : $"{t.TotalSeconds:0.0} s";
 
+    private volatile bool anyAgentRunning; // lets the timer refresh the elapsed time shown for a running agent
+
+    // Live activity: the time since the start of the run, the kind of an event and how it ended (kind and status come as text so that the
+    // history, which stores them as text, uses the same helpers)
+    private static string Offset(TimeSpan t) => t < TimeSpan.Zero ? "0 ms" : FormatDuration(t);
+    private static string KindLabel(string kind) => kind switch
+    {
+        "Command" => "Command", "FileChange" => "Files", "Message" => "Message", "Reasoning" => "Reasoning", "Tool" => "MCP tool", "Plan" => "Plan",
+        "Search" => "Web search", "Session" => "Session", "Turn" => "Turn", "Error" => "Error", _ => "Event",
+    };
+    private static string EventStatus(string status, long? durationMs) => status switch
+    {
+        "Running" => "running…",
+        "Failed" => "failed",
+        "Cancelled" => "cancelled",
+        "Interrupted" => "interrupted",
+        "Completed" when durationMs is { } ms => FormatDuration(TimeSpan.FromMilliseconds(ms)),
+        "Completed" => "done",
+        _ => "",
+    };
+
     private PauseControl? pauseCtl;               // Pause / Resume of the running execution
     private PauseState pauseState;
     private void PauseRun() { if (running && !stopping) pauseCtl?.Pause(); }
@@ -1301,12 +1368,13 @@
         wfDialog = WfDialog.None; // and no workflow changes
         selected = null;
         anyToolRunning = false;
+        anyAgentRunning = false;
         retryCtx = null; // a new run or a retry starts from a clean slate: the old retry state is consumed
         ExecutionRecorder recorder; SharedMemory memory; AgentSessions sessions; AgentMemories? agentMemories;
         if (ctx is null)
         {
             followedEdges.Clear();
-            foreach (var n in nodes) n.Activity.Clear();
+            foreach (var n in nodes) { n.Activity.Clear(); n.Live.Clear(); (n.RunStartedAt, n.RunEndedAt) = (null, null); }
             recorder = new ExecutionRecorder(wfName ?? "Untitled", requirements);
             StartUsage();
             memory = StartRunMemory(); // this run's own copy of the shared memory: isolated from other runs and the editor
@@ -1337,7 +1405,7 @@
         pauseState = PauseState.Running;
         pause.Changed += state => { pauseState = state; _ = InvokeAsync(StateHasChanged); };
         // Refreshes the elapsed time of tool calls that are still running.
-        using var tick = new System.Threading.Timer(_ => { if (anyToolRunning) _ = InvokeAsync(StateHasChanged); }, null, 500, 500);
+        using var tick = new System.Threading.Timer(_ => { if (anyToolRunning || anyAgentRunning) _ = InvokeAsync(StateHasChanged); }, null, 500, 500);
         try
         {
             next = await executor.RunAsync(requirements, async (id, status, output) =>
@@ -1354,7 +1422,18 @@
                 {
                     var node = nodes.First(n => n.Id == id);
                     node.Status = status;
-                    if (status == NodeStatus.Running) node.Activity.Clear(); // a new execution of this agent
+                    if (status == NodeStatus.Running)
+                    {
+                        node.Activity.Clear(); // a new execution of this agent
+                        node.Live.Clear();
+                        (node.RunStartedAt, node.RunEndedAt) = (DateTime.UtcNow, null);
+                    }
+                    else if (status != NodeStatus.Idle) // the run is over: what was still running did not finish
+                    {
+                        node.Live.CloseRunning(status == NodeStatus.Cancelled ? ActivityStatus.Cancelled : ActivityStatus.Interrupted, DateTime.UtcNow);
+                        node.RunEndedAt ??= DateTime.UtcNow;
+                    }
+                    anyAgentRunning = nodes.Any(n => n.Status == NodeStatus.Running);
                     if (output is not null) node.Response = output;
                     if (status != NodeStatus.Running) RefreshUsage(recorder); // the agent's step is already recorded
                     if (status != NodeStatus.Running && amNode == node) ReloadAgentMemory(); // the agent may have updated its memory
@@ -1373,7 +1452,13 @@
                 if (i >= 0) node.Activity[i] = call; else node.Activity.Add(call);
                 anyToolRunning = nodes.Any(n => n.Activity.Any(a => a.Status == ToolStatus.Running));
                 StateHasChanged();
-            }), recorder, memory, agentMemories, sessions, pause, cts.Token, ctx?.State, extraIterations);
+            }), recorder, memory, agentMemories, sessions, pause, cts.Token, ctx?.State, extraIterations,
+            (id, liveEvent) =>
+            {
+                // every event Codex reports while an agent runs, in the order it arrives (the log is thread safe); nothing is added or guessed
+                if (nodes.FirstOrDefault(n => n.Id == id) is { } liveNode) liveNode.Live.Apply(liveEvent);
+                return InvokeAsync(StateHasChanged);
+            });
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
@@ -1396,7 +1481,9 @@
                     for (var i = 0; i < n.Activity.Count; i++)
                         if (n.Activity[i].Status == ToolStatus.Running) n.Activity[i] = n.Activity[i] with { Status = ToolStatus.Failed, Duration = DateTime.UtcNow - n.Activity[i].StartedAt };
                 anyToolRunning = false;
+                foreach (var n in nodes) { n.Live.CloseRunning(ActivityStatus.Cancelled, DateTime.UtcNow); if (n.RunStartedAt is not null) n.RunEndedAt ??= DateTime.UtcNow; }
             }
+            anyAgentRunning = false;
             runWallMs = (ctx?.WallMs ?? 0) + clock.ElapsedMilliseconds;
             RefreshUsage(recorder);
             ReloadAgentMemory();

@@ -35,9 +35,11 @@ public class Agent(string name, string instructions, IReadOnlyDictionary<string,
     // onTool (optional) is called in real time for every MCP tool call: server, tool, status and duration only.
     // onUsage (optional) receives the token usage Codex reports (turn.completed events).
     // resume (optional) = the session of this agent to continue; onSession receives the session id Codex reports (also when the run fails).
+    // onActivity (optional) receives every event Codex reports while the agent runs (messages, commands, file changes, tool calls, ...):
+    // see AgentActivity.cs. Only what was observed, redacted and cut; it changes nothing about how the agent is run.
     public virtual async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
                                        CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
-                                       CancellationToken ct = default)
+                                       Action<ActivityEvent>? onActivity = null, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         // A session is only resumed by an agent that asked for it, and only with the sandbox and workspace it was started with.
@@ -89,7 +91,7 @@ public class Agent(string name, string instructions, IReadOnlyDictionary<string,
         // With --json codex prints one JSON event per line, which are read as they arrive; the final response is the last agent_message.
         var sandbox = $"{security} --json --sandbox {ProjectWorkspace.FlagOf(Sandbox)}";
         var cd = workspace is null ? "" : $" --cd \"{ProjectWorkspace.Normalize(workspace)}\""; // validated: no quotes, no cmd.exe metacharacters
-        var events = new ExecEvents(onTool, onUsage);
+        var events = new ExecEvents(onTool, onUsage, onActivity);
         // Resuming: `codex exec resume <id>` takes no --sandbox / --cd, so the SAME security overrides (sandbox_mode, approval_policy, hooks,
         // workspace-write limits, MCP isolation) just verified above are given again, and codex runs in the workspace folder. The id is a
         // validated UUID. The instructions are sent again with the new prompt.

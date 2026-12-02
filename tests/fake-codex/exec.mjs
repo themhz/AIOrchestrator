@@ -79,8 +79,8 @@ console.error("WARN stub: some log line on stderr");
 process.stdout.write("this line is not JSON and must be ignored\n");
 emit({ type: "turn.started" });
 emit({ type: "item.completed", item: { id: "item_0", type: "reasoning", text: "thinking about SECRET-REASONING-000" } });
-emit({ type: "item.started", item: { id: "item_c", type: "command_execution", command: "bash -lc 'echo SECRET-COMMAND-111'", status: "in_progress" } });
-emit({ type: "item.completed", item: { id: "item_c", type: "command_execution", command: "bash -lc 'echo SECRET-COMMAND-111'", aggregated_output: "SECRET-COMMAND-111", exit_code: 0, status: "completed" } });
+emit({ type: "item.started", item: { id: "item_c", type: "command_execution", command: "bash -lc ls", status: "in_progress" } });
+emit({ type: "item.completed", item: { id: "item_c", type: "command_execution", command: "bash -lc ls", aggregated_output: "SECRET-COMMAND-111", exit_code: 0, status: "completed" } });
 
 const instr = stdin.split("\n\nRequirements:")[0]; // directives come from the agent's own instructions, not from echoed earlier output
 let n = 0;
@@ -93,6 +93,42 @@ for (const m of instr.matchAll(/^STUBTOOL (\S+) (\S+) ([\d.]+)( fail)?\s*$/gm)) 
   emit({ type: "item.completed", item: fail
     ? { ...call, error: { message: "SECRET-ERR-789" }, status: "failed" }
     : { ...call, result: { content: [{ type: "text", text: "SECRET-RESULT-456" }] }, status: "completed" } });
+}
+
+// Live agent activity tests (events the app shows while the agent runs), emitted in the order of the directives:
+//   STUBMSG <text>                an agent_message that is not the final response
+//   STUBCMD <seconds> <exit> <command line>   a command_execution that runs for <seconds> and ends with that exit code. Its OUTPUT is the marker
+//                                 SECRET-CMDOUT-222: the app must never show it (a Stop during the sleep leaves the command running)
+//   STUBFILE <add|update|delete> <path>       a file_change   STUBPLAN <done> <total>   a todo_list   STUBSEARCH <query>   a web_search
+//   STUBMANY <n>                  n short agent_messages (to test the limit on the number of events kept)
+//   STUBSECRETCMD                 a command whose line contains credentials (they must be redacted by the app)
+{
+  let a = 0;
+  for (const m of instr.matchAll(/^(STUBMSG|STUBCMD|STUBFILE|STUBPLAN|STUBSEARCH|STUBMANY|STUBSECRETCMD)(?: (.*))?$/gm)) {
+    const [, d, arg = ""] = m, id = `item_a${++a}`;
+    if (d === "STUBMSG") emit({ type: "item.completed", item: { id, type: "agent_message", text: arg } });
+    else if (d === "STUBCMD") {
+      const [sec, code, ...rest] = arg.split(" "), command = rest.join(" ");
+      emit({ type: "item.started", item: { id, type: "command_execution", command, aggregated_output: "", exit_code: null, status: "in_progress" } });
+      await sleep(Number(sec) * 1000);
+      emit({ type: "item.completed", item: { id, type: "command_execution", command, aggregated_output: "SECRET-CMDOUT-222", exit_code: Number(code), status: Number(code) === 0 ? "completed" : "failed" } });
+    }
+    else if (d === "STUBFILE") {
+      const [kind, ...p] = arg.split(" ");
+      emit({ type: "item.completed", item: { id, type: "file_change", changes: [{ path: p.join(" "), kind }], status: "completed" } });
+    }
+    else if (d === "STUBPLAN") {
+      const [done, total] = arg.split(" ").map(Number);
+      emit({ type: "item.updated", item: { id, type: "todo_list", items: Array.from({ length: total }, (_, i) => ({ text: `step ${i + 1}`, completed: i < done })) } });
+    }
+    else if (d === "STUBSEARCH") emit({ type: "item.completed", item: { id, type: "web_search", query: arg } });
+    else if (d === "STUBMANY") for (let i = 1; i <= Number(arg); i++) emit({ type: "item.completed", item: { id: `${id}-${i}`, type: "agent_message", text: `message ${i}` } });
+    else if (d === "STUBSECRETCMD") {
+      const command = "curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789' --token=hunter2secret https://user:p4ssw0rd@example.com/x MY_API_KEY=topsecretvalue123";
+      emit({ type: "item.started", item: { id, type: "command_execution", command, status: "in_progress" } });
+      emit({ type: "item.completed", item: { id, type: "command_execution", command, aggregated_output: "SECRET-CMDOUT-222", exit_code: 0, status: "completed" } });
+    }
+  }
 }
 
 // Simulates the Codex sandbox that the flags select: STUBWRITE <relative path> <text> writes a file only when --sandbox is

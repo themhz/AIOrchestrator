@@ -141,6 +141,103 @@ nT = Fake.Calls.Count;
 Check(await Refused(() => Go(Executor(10), cT, sT, extra: 1)) && Fake.Calls.Count == nT, "nothing beyond the total limit of 50");
 Check(Count("Architect") == 1, "the Architect ran once in the whole 50-iteration execution");
 
+Console.WriteLine("6. Live Agent Activity: events reach the display per agent and are kept per run in the history");
+{
+    static ActivityEvent Ev(string id, string text, ActivityStatus status = ActivityStatus.Completed, ActivityKind kind = ActivityKind.Message) =>
+        new(id, kind, text, status, DateTime.UtcNow, status is ActivityStatus.Running or ActivityStatus.Info ? null : DateTime.UtcNow);
+    var seen = new List<(string Agent, ActivityEvent Event)>();
+    Task Listener(string agent, ActivityEvent e) { lock (seen) seen.Add((agent, e)); return Task.CompletedTask; }
+    async Task<RetryState?> Run(WorkflowExecutor ex, ExecutionRecorder rec, CancellationToken ct = default, Func<string, ActivityEvent, Task>? listener = null) =>
+        await ex.RunAsync("build it", (id, st, text) => Task.CompletedTask, recorder: rec, memory: new SharedMemory(), sessions: new AgentSessions(), ct: ct, agentActivity: listener ?? Listener);
+    var condition = new Dictionary<string, Condition> { ["if-1"] = new("approved", "equals", "true") };
+
+    // a loop: every iteration of the Developer has its own events
+    developers = 0; reviews = 0; approveAtReview = int.MaxValue; seen.Clear();
+    var dev = new Fake("Developer", () => $"{{\"code\": {developers}}}", false, activity: (emit, _) =>
+    {
+        developers++;
+        emit(Ev("c", "dotnet build", ActivityStatus.Running, ActivityKind.Command));
+        emit(Ev("c", "dotnet build", ActivityStatus.Completed, ActivityKind.Command));
+        emit(Ev("m", $"developer run {developers}"));
+        return Task.CompletedTask;
+    });
+    var rev = new Fake("Reviewer", () => "{\"approved\": false}", false);
+    var arch = new Fake("Architect", () => "plan", false);
+    IReadOnlyDictionary<string, Agent> loopAgents = new Dictionary<string, Agent> { ["agent-1"] = arch, ["agent-2"] = dev, ["agent-3"] = rev };
+    var loopWf = new WorkflowExecutor(loopAgents, connections, 2, condition);
+    var rLoop = new ExecutionRecorder("wf", "req");
+    await Run(loopWf, rLoop);
+    var devSteps = rLoop.Finish().Steps.Where(x => x.Type == "agent" && x.Name == "Developer").ToList();
+    Check(devSteps.Count == 2 && devSteps.All(x => x.Activity is { Count: 2 }), "a loop: each iteration's step has its own activity (2 events each)");
+    Check(devSteps[0].Activity![1].Text == "developer run 1" && devSteps[1].Activity![1].Text == "developer run 2", "... the events of iteration 1 and of iteration 2 are not mixed");
+    Check(devSteps[0].Activity![0] is { Kind: "Command", Status: "Completed", Text: "dotnet build" } && devSteps.All(x => x.Activity!.Count(a => a.Text == "dotnet build") == 1), "... a command that started and finished is ONE event, completed (not two)");
+    Check(rLoop.Finish().Steps.Where(x => x.Name is "Architect" or "Reviewer").All(x => x.Activity is null), "an agent that reported nothing has no activity recorded (nothing is made up)");
+    Check(seen.Count == 6 && seen.All(x => x.Agent == "agent-2"), "the display callback received every update (3 per run), tagged with the agent that produced it");
+
+    // parallel branches: two agents report at the same time; nothing is mixed up
+    seen.Clear();
+    Fake Parallel(string n) => new(n, () => n + " done", false, activity: async (emit, _) =>
+    {
+        for (var i = 1; i <= 20; i++) { emit(Ev($"{n}-{i}", $"{n} message {i}")); await Task.Yield(); }
+    });
+    IReadOnlyDictionary<string, Agent> graphAgents = new Dictionary<string, Agent> { ["agent-1"] = Parallel("A"), ["agent-2"] = Parallel("B"), ["agent-3"] = Parallel("C"), ["agent-4"] = Parallel("D") };
+    Connection[] diamond = [new("requirements", "agent-1"), new("agent-1", "agent-2"), new("agent-1", "agent-3"), new("agent-2", "agent-4"), new("agent-3", "agent-4")];
+    var rPar = new ExecutionRecorder("wf", "req");
+    await Run(new WorkflowExecutor(graphAgents, diamond), rPar);
+    var parSteps = rPar.Finish().Steps.Where(x => x.Type == "agent").ToList();
+    Check(parSteps.Count == 4 && parSteps.All(x => x.Activity is { Count: 20 } a && a.All(e => e.Text.StartsWith(x.Name + " message"))), "parallel branches: every step has exactly its own 20 events");
+    Check(new[] { "agent-1", "agent-2", "agent-3", "agent-4" }.All(id => seen.Count(x => x.Agent == id) == 20) && seen.All(x => x.Event.Text.StartsWith(new[] { "A", "B", "C", "D" }[int.Parse(x.Agent[^1..]) - 1] + " ")), "... and the display callback got each agent's events under its own id");
+
+    // Stop: what was running is recorded as Cancelled, and what was observed before is kept
+    seen.Clear();
+    using var cts = new CancellationTokenSource();
+    var stopper = new Fake("Stopper", () => "never", false, activity: async (emit, ct) =>
+    {
+        emit(Ev("m1", "starting"));
+        emit(Ev("c1", "npm test", ActivityStatus.Running, ActivityKind.Command));
+        await Task.Delay(Timeout.Infinite, ct); // a long command: only Stop ends it
+    });
+    var rStop = new ExecutionRecorder("wf", "req");
+    var stopWf = new WorkflowExecutor(new Dictionary<string, Agent> { ["agent-1"] = stopper }, [new("requirements", "agent-1")]);
+    await Run(stopWf, rStop, cts.Token, (agent, e) => { Listener(agent, e); if (e.Id == "c1") cts.Cancel(); return Task.CompletedTask; });
+    var stopStep = rStop.Finish(cancelled: true).Steps.Single(x => x.Type == "agent");
+    Check(stopStep.Status == "Cancelled" && stopStep.Activity is { Count: 2 } && stopStep.Activity[0].Status == "Completed" && stopStep.Activity[1] is { Text: "npm test", Status: "Cancelled" }, "Stop: the command that was running is Cancelled, the message that was observed before is kept");
+    Check(stopStep.Activity![1].DurationMs is not null, "... with the time it ran before it was stopped");
+
+    // a failure: what was running is Interrupted (it did not finish); a retry is a new step with its own events
+    seen.Clear();
+    var flaky = 0;
+    var failing = new Fake("Flaky", () => "ok", false, activity: (emit, _) =>
+    {
+        flaky++;
+        emit(Ev("c1", "make", ActivityStatus.Running, ActivityKind.Command));
+        if (flaky == 1) throw new InvalidOperationException("boom");
+        emit(Ev("c1", "make", ActivityStatus.Completed, ActivityKind.Command));
+        return Task.CompletedTask;
+    });
+    var rFail = new ExecutionRecorder("wf", "req");
+    var failWf = new WorkflowExecutor(new Dictionary<string, Agent> { ["agent-1"] = failing }, [new("requirements", "agent-1")]);
+    var failState = await Run(failWf, rFail);
+    rFail.BeginRetry();
+    await failWf.RunAsync("build it", (id, st, text) => Task.CompletedTask, recorder: rFail, memory: new SharedMemory(), sessions: new AgentSessions(), retry: failState, agentActivity: Listener);
+    var failSteps = rFail.Finish().Steps.Where(x => x.Type == "agent").ToList();
+    Check(failSteps.Count == 2 && failSteps[0] is { Status: "Failed" } && failSteps[0].Activity![0].Status == "Interrupted", "a failed run: the command that was running is Interrupted (not shown as still running)");
+    Check(failSteps[1] is { Status: "Completed", Attempt: 2 } && failSteps[1].Activity![0].Status == "Completed", "the retry is a new step (attempt 2) with its own, completed events");
+
+    // the limit: only the newest events are kept, and the number of dropped ones is recorded
+    seen.Clear();
+    var chatty = new Fake("Chatty", () => "done", false, activity: (emit, _) =>
+    {
+        for (var i = 1; i <= ActivityLog.MaxEvents + 100; i++) emit(Ev("e" + i, "message " + i));
+        return Task.CompletedTask;
+    });
+    var rMany = new ExecutionRecorder("wf", "req");
+    await Run(new WorkflowExecutor(new Dictionary<string, Agent> { ["agent-1"] = chatty }, [new("requirements", "agent-1")]), rMany);
+    var manyStep = rMany.Finish().Steps.Single(x => x.Type == "agent");
+    Check(manyStep.Activity is { Count: ActivityLog.MaxEvents } list && list[0].Text == "message 101" && list[^1].Text == "message 300" && manyStep.ActivityDropped == 100, "the history keeps at most 200 events per run (the newest) and records that 100 earlier ones were dropped");
+    Check(ExecutionRecord.Parse(rMany.Finish().ToJson()).Steps.Single(x => x.Type == "agent") is { ActivityDropped: 100, Activity.Count: ActivityLog.MaxEvents }, "... and that survives saving and loading");
+}
+
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
 
@@ -154,17 +251,19 @@ sealed class RunCtx
 }
 
 // An agent that never starts Codex: it records its calls (name, prompt, resumed session) and answers with the given function.
-sealed class Fake(string name, Func<string> respond, bool reuse, bool writesMemory = false)
+sealed class Fake(string name, Func<string> respond, bool reuse, bool writesMemory = false, Func<Action<ActivityEvent>, CancellationToken, Task>? activity = null)
     : Agent(name, "fake instructions", null, readsMemory: false, writesMemory: writesMemory, reuseSession: reuse)
 {
     public static readonly List<(string Agent, string Prompt, string? Resume)> Calls = [];
 
-    public override Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
-                                          CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null, CancellationToken ct = default)
+    public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
+                                                CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
+                                                Action<ActivityEvent>? onActivity = null, CancellationToken ct = default)
     {
         Calls.Add((Name, prompt, resume?.Id));
         onUsage?.Invoke(new TokenUsage(10, 0, 5));
         onSession?.Invoke("11111111-2222-3333-4444-555555555555");
-        return Task.FromResult(respond());
+        if (activity is not null && onActivity is not null) await activity(onActivity, ct); // may report events, wait for a Stop or fail
+        return respond();
     }
 }

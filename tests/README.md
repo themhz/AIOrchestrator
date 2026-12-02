@@ -8,12 +8,13 @@ you opt in explicitly.
 tests/
 ├── README.md              this file
 ├── unit/                  .NET console tests (no browser, no Codex)
-│   ├── AIOrchestrator.Tests/   executor + history: retry, Continue Loop, limits (fake agents)
+│   ├── AIOrchestrator.Tests/   executor + history: retry, Continue Loop, limits, live activity per run (fake agents)
+│   ├── AgentActivity.Tests/    live agent activity: the event parser, redaction, limits, history
 │   └── SharedMemory.Tests/     shared memory: validation, limits, thread safety
 ├── e2e/                   browser end-to-end suites (Node.js) + runners
 │   ├── run-e2e.ps1             run ONE suite
 │   ├── run-all.ps1             FULL REGRESSION (all suites, one after the other)
-│   ├── e2e.mjs, e2e2.mjs … e2e33.mjs
+│   ├── e2e.mjs, e2e2.mjs … e2e34.mjs
 │   ├── mock/                   mock MCP servers (stdio and HTTP) used by the MCP suites
 │   ├── CATALOG.md              what every suite covers (generated: node tests/e2e/make-catalog.mjs)
 │   └── make-catalog.mjs
@@ -36,7 +37,8 @@ All commands below are run from the repository root (the folder that contains `A
 ## Unit tests
 
 ```powershell
-dotnet run --project tests/unit/AIOrchestrator.Tests     # executor, retry, Continue Loop, history (fake agents)
+dotnet run --project tests/unit/AIOrchestrator.Tests     # executor, retry, Continue Loop, history, live activity per run (fake agents)
+dotnet run --project tests/unit/AgentActivity.Tests       # live agent activity: parser, redaction, limits
 dotnet run --project tests/unit/SharedMemory.Tests       # shared memory
 ```
 Each prints `PASS`/`ok` and `FAIL` lines and exits with a non-zero code if a check fails. They start no Codex and write no files.
@@ -75,6 +77,7 @@ suite covers; for example:
 | `e2e30`, `e2e31` | Requirements saved with a workflow, model and reasoning-effort selection |
 | `e2e32` | connector routing and waypoints |
 | `e2e33` | Continue Loop |
+| `e2e34` | Live agent activity: the current activity and elapsed time, the scrollable list, redaction, loops, parallel branches, Stop, Retry, history |
 
 To keep a change cheap, run **the suites that touch it**, not everything (a handful of suites takes minutes).
 
@@ -84,7 +87,7 @@ To keep a change cheap, run **the suites that touch it**, not everything (a hand
 .\tests\e2e\run-all.ps1 -Only e2e29,e2e33       # a selection, with a summary
 .\tests\e2e\run-all.ps1 -Skip e2e8              # everything except some suites
 ```
-The full regression runs all 32 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
+The full regression runs all 33 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
 deliberately take a moment to run. A summary goes to `tests/.work/full-regression/summary.txt` with one log per suite; the exit
 code is 0 only if every suite passed. Live tests are never part of it.
 
@@ -112,6 +115,10 @@ instructions, and **directives** in the instructions steer what it does:
 | `STUBTOOL <server> <tool> <s> [fail]` | emit an MCP tool call (name, status, duration) |
 | `STUBWRITE <path> <text>` | simulate the sandbox: write only in `workspace-write` and only inside `--cd` |
 | `STUBNOTHREAD` / `STUBBADTHREAD` / `STUBFORGET` / `STUBRESUMEOTHER` | session edge cases (no id, an invalid id, an unsaved session, a different session on resume) |
+| `STUBMSG <text>` | an agent message that is not the final response (live activity) |
+| `STUBCMD <s> <exit> <command line>` | a command that runs for <s> seconds and ends with that exit code; its *output* is a secret marker that must never be shown |
+| `STUBFILE <add\|update\|delete> <path>` / `STUBPLAN <done> <total>` / `STUBSEARCH <query>` | a file change / a plan update / a web search |
+| `STUBMANY <n>` / `STUBSECRETCMD` | n short messages (the limit on kept events) / a command line that contains credentials (they must be redacted) |
 
 Older, simpler markers (`FAILME`, `REVIEW_ALWAYS`, `REVIEW_NEVER`, `REVIEW_SECOND`, `REVIEW_BAD`) are still understood. The full
 list and the exact behaviour are in the header comments of `fake-codex/exec.mjs` and `fake-codex/appserver.mjs`. The runner sets the

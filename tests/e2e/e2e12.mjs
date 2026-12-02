@@ -35,7 +35,9 @@ const waitDone = async () => { for (let i = 0; i < 80 && await isRunning(); i++)
 
 import fs from "node:fs";
 const MCPFILE = process.env.STUBMCPFILE, EXECLOG = process.env.STUBLOG;
-const SECRETS = ["SECRET-ARG-123", "SECRET-RESULT-456", "SECRET-ERR-789", "SECRET-COMMAND-111", "SECRET-REASONING-000", "/etc/secret", "bash -lc"];
+// Never shown: tool arguments / results / errors, the OUTPUT of commands (SECRET-COMMAND-111) and the text of the reasoning. The command LINE itself ("bash -lc ls")
+// used to be on this list; since Live Agent Activity (e2e34) it is shown on purpose, redacted, so it is not a secret any more.
+const SECRETS = ["SECRET-ARG-123", "SECRET-RESULT-456", "SECRET-ERR-789", "SECRET-COMMAND-111", "SECRET-REASONING-000", "/etc/secret"];
 const srv = (name, type = "stdio") => ({ name, enabled: true, disabled_reason: null, transport: type === "stdio" ? { type, command: "node" } : { type, url: "https://example.invalid/mcp" }, auth_status: "unsupported" });
 fs.writeFileSync(MCPFILE, JSON.stringify([srv("files"), srv("docs", "streamable_http")]));
 

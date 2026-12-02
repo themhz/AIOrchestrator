@@ -134,7 +134,32 @@ window.orchestratorCanvas = (() => {
         for (const k of [...wps.keys()]) if (!present.has(k)) wps.delete(k); // a connection that is gone takes its path with it
         drawEdges(layout(c));
         syncHandles(c);
+        followLogs(c);
     }
+
+    // The live-activity lists follow the newest event, unless the user scrolled up to read (data-stick = "0"): then they are left where they are.
+    function toBottom(el) { el.scrollTop = el.scrollHeight; el.dataset.pos = el.scrollTop; } // pos: where WE scrolled to (to tell our scrolling from the user's)
+    function followLogs(c) {
+        c.querySelectorAll(".live-log").forEach(el => { if (el.dataset.stick !== "0") toBottom(el); });
+    }
+    // At the bottom (within a few pixels) = follow. Higher up = the user is reading: leave it alone. The scroll event our own scrolling causes does
+    // not count as the user leaving the bottom (more events may have been added since).
+    document.addEventListener("scroll", e => {
+        const el = e.target;
+        if (!el?.classList?.contains("live-log")) return;
+        const near = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+        const ours = Math.abs(el.scrollTop - Number(el.dataset.pos ?? -1)) < 2;
+        if (near) el.dataset.stick = "1";
+        else if (!ours) el.dataset.stick = "0";
+    }, true);
+    // A list that was collapsed cannot be scrolled: when it is opened it shows the newest event (unless the user had scrolled up in it before).
+    document.addEventListener("toggle", e => {
+        const d = e.target;
+        if (d?.classList?.contains("live-activity") && d.open) {
+            const el = d.querySelector(".live-log");
+            if (el && el.dataset.stick !== "0") toBottom(el);
+        }
+    }, true);
 
     function segDist(p, a, b) {
         const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;

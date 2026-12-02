@@ -285,3 +285,29 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .continue-row { align-items: center; }
 .continue-row label.inline { display: flex; align-items: center; gap: 8px; font-size: .85rem; }
 .continue-row .continue-extra { width: 60px; margin: 0; }
+
+/* Live activity of an Agent node: the current activity with the elapsed time, and an expandable, scrollable list of what Codex reported */
+.live-now { display: flex; align-items: baseline; gap: 6px; margin: 0 0 6px; padding: 5px 8px; background: #15181c; border: 1px solid #2a2f36; border-radius: 6px; font-size: .75rem; }
+.live-state { flex: none; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; font-size: .64rem; color: #9aa4b2; }
+.live-state-running { color: #ff6d5a; }
+.live-state-completed { color: #5ad08a; }
+.live-state-failed { color: #ff8d8d; }
+.live-state-cancelled { color: #e0b050; }
+.live-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #d6dbe1; }
+.live-elapsed { flex: none; color: #9aa4b2; font-variant-numeric: tabular-nums; }
+.live-activity, .hist-activity { margin: 0 0 8px; font-size: .75rem; }
+.live-activity > summary, .hist-activity > summary { cursor: pointer; color: #9aa4b2; padding: 2px 0; }
+.live-log { list-style: none; margin: 4px 0 0; padding: 4px 6px; max-height: 190px; overflow-y: auto; background: #15181c; border: 1px solid #2a2f36; border-radius: 6px; }
+.hist-live-log { max-height: 260px; }
+.live-ev { display: grid; grid-template-columns: auto auto 1fr auto; align-items: baseline; gap: 1px 6px; padding: 2px 0; border-bottom: 1px solid #20252b; }
+.live-ev:last-child { border-bottom: 0; }
+.live-t { color: #768390; font-variant-numeric: tabular-nums; }
+.live-k { color: #8ab4f8; font-weight: 600; }
+.live-x { min-width: 0; overflow-wrap: anywhere; color: #d6dbe1; }
+.live-ev-command .live-x { font-family: Consolas, "Cascadia Mono", monospace; }
+.live-d { grid-column: 3 / 5; color: #9aa4b2; overflow-wrap: anywhere; }
+.live-s { color: #9aa4b2; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.live-st-running .live-s { color: #ff6d5a; }
+.live-st-failed .live-k, .live-st-failed .live-s { color: #ff8d8d; }
+.live-st-cancelled .live-s, .live-st-interrupted .live-s { color: #e0b050; }
+.live-ev-reasoning .live-x, .live-ev-turn .live-x, .live-ev-session .live-x { color: #9aa4b2; }

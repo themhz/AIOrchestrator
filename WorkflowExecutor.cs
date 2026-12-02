@@ -21,6 +21,8 @@ public record Condition(string Field, string Operator, string Value);
 // After a failure no new agent is started (agents that are already running finish).
 // A connection back to the Loop repeats it; a branch/node without a connection ends that branch.
 // toolActivity (optional) receives every MCP tool call of the running agent: (agentId, activity).
+// agentActivity (optional) receives every event Codex reports while an agent runs (messages, commands, file changes, tool calls...): (agentId,
+// event). Only observed events, redacted and cut (see AgentActivity.cs). The events of every agent run are also kept in its history step.
 // recorder (optional) collects the execution history: every agent's input/output/duration, loop iterations, IF decisions.
 // memory (optional) is the shared memory of THIS run: agents that may read it get it in their prompt, agents that may
 // write it can set entries through a validated "memory" object in their JSON output (an invalid one fails that agent).
@@ -76,7 +78,8 @@ public class WorkflowExecutor(
                                PauseControl? pause = null,
                                CancellationToken ct = default,
                                RetryState? retry = null,
-                               int continueIterations = 0)
+                               int continueIterations = 0,
+                               Func<string, ActivityEvent, Task>? agentActivity = null)
     {
         var (error, body) = Plan();
         if (error is not null) throw new InvalidOperationException(error);
@@ -116,7 +119,7 @@ public class WorkflowExecutor(
         }
 
         if (maxIterations is null)
-            return await RunGraphAsync(requirements, state, retrying, report, followed, toolActivity, recorder, memory, agentMemories, sessions, pause, ct);
+            return await RunGraphAsync(requirements, state, retrying, report, followed, toolActivity, agentActivity, recorder, memory, agentMemories, sessions, pause, ct);
 
         // ---- workflow with a Loop: sequential ----
         var seq = retrying ? state.Seq! : new SeqData();
@@ -222,33 +225,34 @@ public class WorkflowExecutor(
                 prompt = WithMemory(agentId, agent, prompt, memory, agentMemories);
                 var agentStarted = DateTime.UtcNow;
                 var (onTool, tools) = CollectTools(agentId, toolActivity);
+                var (onActivity, activity) = CollectActivity(agentId, agentActivity);
                 var usage = new UsageCollector();
                 var resume = agent.ReuseSession ? sessions?.Get(agentId) : null;
                 string? sessionId = null; ModelInfo? model = null;
                 try
                 {
                     // MCP tool calls are reported live (name, status, duration only) while the agent runs.
-                    output = await agent.RunAsync(prompt, onTool, usage.Add, workspace, resume, id => sessionId = id, m => model = m, ct);
+                    output = await agent.RunAsync(prompt, onTool, usage.Add, workspace, resume, id => sessionId = id, m => model = m, onActivity, ct);
                     RememberSession(agentId, agent, sessions, sessionId, workspace);
                     ApplyMemory(agentId, agent, output, memory, agentMemories);
                 }
                 catch (OperationCanceledException oce) when (ct.IsCancellationRequested)
                 {
                     var partial = (oce as RunCancelledException)?.Partial;
-                    recorder?.Add(AgentStep(agentId, agent.Name, iteration > 0 ? iteration : null, agentStarted, prompt, partial, "Cancelled by user.", tools(), usage.Total, sessionId, resume is not null, model, cancelled: true, attempt: attempt));
+                    recorder?.Add(AgentStep(agentId, agent.Name, iteration > 0 ? iteration : null, agentStarted, prompt, partial, "Cancelled by user.", tools(), usage.Total, sessionId, resume is not null, model, cancelled: true, attempt: attempt, activity: activity(ActivityStatus.Cancelled)));
                     await report(cur, NodeStatus.Cancelled, partial ?? "Cancelled by user.");
                     await StopLoop();
                     return null;
                 }
                 catch (Exception ex)
                 {
-                    recorder?.Add(AgentStep(agentId, agent.Name, iteration > 0 ? iteration : null, agentStarted, prompt, null, ex.Message, tools(), usage.Total, sessionId, resume is not null, model, attempt: attempt));
+                    recorder?.Add(AgentStep(agentId, agent.Name, iteration > 0 ? iteration : null, agentStarted, prompt, null, ex.Message, tools(), usage.Total, sessionId, resume is not null, model, attempt: attempt, activity: activity(ActivityStatus.Interrupted)));
                     await Fail(cur, ex.Message); // stop on failure: the remaining agents stay Idle
                     // Kept for Retry: this agent runs again, in this iteration, with this input (output / previousName are unchanged).
                     (state.Seq, seq.Cur, seq.Failed, seq.Output, seq.PreviousName, seq.Iteration, seq.Decided, seq.Max) = (seq, cur, true, output, previousName, iteration, decided, max);
                     return state;
                 }
-                recorder?.Add(AgentStep(agentId, agent.Name, iteration > 0 ? iteration : null, agentStarted, prompt, output, null, tools(), usage.Total, sessionId, resume is not null, model, attempt: attempt));
+                recorder?.Add(AgentStep(agentId, agent.Name, iteration > 0 ? iteration : null, agentStarted, prompt, output, null, tools(), usage.Total, sessionId, resume is not null, model, attempt: attempt, activity: activity(ActivityStatus.Interrupted)));
                 await report(cur, NodeStatus.Completed, output);
                 previousName = agent.Name;
                 }
@@ -268,7 +272,7 @@ public class WorkflowExecutor(
     // A failed agent does not resolve its outgoing connections, and nodes that become ready after a failure are held (not started):
     // that is exactly the state a Retry continues from.
     private async Task<RetryState?> RunGraphAsync(string requirements, RetryState state, bool retrying, Func<string, NodeStatus, string?, Task> report,
-                                     Func<Connection, Task>? followed, Func<string, ToolActivity, Task>? toolActivity,
+                                     Func<Connection, Task>? followed, Func<string, ToolActivity, Task>? toolActivity, Func<string, ActivityEvent, Task>? agentActivity,
                                      ExecutionRecorder? recorder, SharedMemory? memory, AgentMemories? agentMemories, AgentSessions? sessions, PauseControl? pause, CancellationToken ct)
     {
         var edges = connections.Distinct().ToList();
@@ -377,30 +381,31 @@ public class WorkflowExecutor(
                     string text;
                     var agentStarted = DateTime.UtcNow;
                     var (onTool, tools) = CollectTools(id, toolActivity);
+                    var (onActivity, activity) = CollectActivity(id, agentActivity);
                     var usage = new UsageCollector();
                     var resume = agent.ReuseSession ? sessions?.Get(id) : null;
                     string? sessionId = null; ModelInfo? model = null;
                     try
                     {
                         // MCP tool calls are reported live (name, status, duration only) while the agent runs.
-                        text = await agent.RunAsync(prompt, onTool, usage.Add, workspace, resume, sid => sessionId = sid, m => model = m, ct);
+                        text = await agent.RunAsync(prompt, onTool, usage.Add, workspace, resume, sid => sessionId = sid, m => model = m, onActivity, ct);
                         RememberSession(id, agent, sessions, sessionId, workspace);
                         ApplyMemory(id, agent, text, memory, agentMemories);
                     }
                     catch (OperationCanceledException oce) when (ct.IsCancellationRequested)
                     {
                         var partial = (oce as RunCancelledException)?.Partial;
-                        recorder?.Add(AgentStep(id, agent.Name, null, agentStarted, prompt, partial, "Cancelled by user.", tools(), usage.Total, sessionId, resume is not null, model, cancelled: true, attempt: attempt));
+                        recorder?.Add(AgentStep(id, agent.Name, null, agentStarted, prompt, partial, "Cancelled by user.", tools(), usage.Total, sessionId, resume is not null, model, cancelled: true, attempt: attempt, activity: activity(ActivityStatus.Cancelled)));
                         await report(id, NodeStatus.Cancelled, partial ?? "Cancelled by user.");
                         return;
                     }
                     catch (Exception ex)
                     {
-                        recorder?.Add(AgentStep(id, agent.Name, null, agentStarted, prompt, null, ex.Message, tools(), usage.Total, sessionId, resume is not null, model, attempt: attempt));
+                        recorder?.Add(AgentStep(id, agent.Name, null, agentStarted, prompt, null, ex.Message, tools(), usage.Total, sessionId, resume is not null, model, attempt: attempt, activity: activity(ActivityStatus.Interrupted)));
                         await Fail(id, ex.Message, agentFailure: true);
                         return;
                     }
-                    recorder?.Add(AgentStep(id, agent.Name, null, agentStarted, prompt, text, null, tools(), usage.Total, sessionId, resume is not null, model, attempt: attempt));
+                    recorder?.Add(AgentStep(id, agent.Name, null, agentStarted, prompt, text, null, tools(), usage.Total, sessionId, resume is not null, model, attempt: attempt, activity: activity(ActivityStatus.Interrupted)));
                     await report(id, NodeStatus.Completed, text);
                     payload = new Payload(agent.Name, text);
                     }
@@ -514,13 +519,32 @@ public class WorkflowExecutor(
         });
     }
 
-    private static StepRecord AgentStep(string id, string name, int? iteration, DateTime started, string input, string? output, string? error, List<ToolRecord> tools, TokenUsage? usage, string? sessionId, bool resumed, ModelInfo? model, bool cancelled = false, int? attempt = null) => new()
+    // The events Codex reported during one agent run: passed on to the live display as they arrive and kept (at most ActivityLog.MaxEvents) for the
+    // history. When the run ends, whatever was still Running did not finish and is recorded as 'closeRunning' says (Cancelled by Stop, else Interrupted).
+    private static (Action<ActivityEvent> OnActivity, Func<ActivityStatus, (List<ActivityRecord> Events, int Dropped)> Result) CollectActivity(string id, Func<string, ActivityEvent, Task>? agentActivity)
+    {
+        var log = new ActivityLog();
+        return (e =>
+        {
+            log.Apply(e);
+            if (agentActivity is not null) _ = agentActivity(id, e);
+        },
+        closeRunning =>
+        {
+            log.CloseRunning(closeRunning, DateTime.UtcNow);
+            return (log.Snapshot().Select(ActivityRecord.From).ToList(), log.Dropped);
+        });
+    }
+
+    private static StepRecord AgentStep(string id, string name, int? iteration, DateTime started, string input, string? output, string? error, List<ToolRecord> tools, TokenUsage? usage, string? sessionId, bool resumed, ModelInfo? model, bool cancelled = false, int? attempt = null,
+                                        (List<ActivityRecord> Events, int Dropped)? activity = null) => new()
     {
         Type = "agent", NodeId = id, Name = name, Iteration = iteration, Attempt = attempt is > 1 ? attempt : null, StartedAt = started, DurationMs = (long)(DateTime.UtcNow - started).TotalMilliseconds,
         Status = cancelled ? "Cancelled" : error is null ? "Completed" : "Failed", Input = input, Output = output, Error = error, Usage = usage, SessionId = sessionId, Resumed = resumed,
         // a tool call that was still running when the user stopped the run is recorded as cancelled
         Tools = cancelled ? tools.Select(t => { if (t.Status == nameof(ToolStatus.Running)) t.Status = "Cancelled"; return t; }).ToList() : tools,
         Cost = CodexPricing.Estimate(model, usage), // an ESTIMATE (tokens x official price list); "Not available" when model, price or usage is unknown
+        Activity = activity is { Events.Count: > 0 } ? activity.Value.Events : null, ActivityDropped = activity?.Dropped ?? 0, // what Codex reported during the run (observed events only)
     };
 
     // An agent with "Reuse session": its session of this execution is remembered for its next run. Codex must have reported one:
