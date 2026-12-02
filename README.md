@@ -91,13 +91,30 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   merged, **one task at a time**, into a dedicated **integration branch** (`aio/<workflow>/integration`, with its own worktree), and a
   task is **Completed only after that merge succeeded**. A task starts only when everything it depends on is integrated, so it begins
   from their work. A merge conflict is aborted cleanly and **Blocks only that task**, whose worktree and branch are kept untouched. The
-  board shows each task's branch, worktree and integration status. It never merges into your own branch, never pushes, never deletes
+  board shows each task's branch, worktree and integration status. It never merges into your own branch (except the one merge a person approves at the end of an autonomous project), never pushes, never deletes
   uncommitted work (a finished task's worktree can be removed on request with the plain `git worktree remove`, which refuses when
   anything is uncommitted), every worktree is checked again before every agent run, and **Git hooks are disabled** for all Git commands
   the orchestrator runs. Sequential execution in the workspace stays available (the default).
 - Every agent run is an ordinary one (same sandbox, MCP isolation, workspace and security verification); the sessions of agents with
   *Reuse session*, the token usage and the Execution History steps (with the task and its role) go on across the runs of one execution.
 
+### Autonomous development team (Start Project)
+- **Project** (button in the workflow bar): choose an **Architect**, one or more **Developers** and a **Reviewer** from the agents of the workflow, then press
+  **Start Project**. It needs a saved workflow, Requirements and a Project Workspace that is a Git repository (on a branch).
+- One driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
+  turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
+  merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->
+  **Completed**. The Architect and the final review always run read-only, whatever the sandbox of their nodes.
+- Limits against runaway work: a task is sent back at most as often as the board allows (1-5, default 3); the final review can send the project back for
+  corrections at most **2 times** (then it *Needs attention*); one run never starts more than 100 agent runs; a plan that is asked for again only adds
+  tasks that do not exist yet; a project that is running, stopped or finished cannot be started a second time.
+- The panel shows the status, the phase tracker, the task progress, the live activity, usage and estimated cost, and the budget. **Pause, Resume, Stop and the budget
+  work in every phase** (also between phases); **Retry / Continue** goes on from where it stopped or failed without repeating what is done (the Architect's plan,
+  the planning, completed tasks). One Execution History record holds all phases.
+- The project is marked **Completed only after every task is done and the final review succeeded**. Then the work waits on the integration branch for your
+  **explicit approval**: the panel previews what would be merged, asks you to confirm, and only then merges the integration branch into the branch the project
+  started on (a merge commit, hooks off). It is refused if your workspace has uncommitted changes or is on another branch, a conflict is aborted and changes nothing,
+  and **nothing is ever pushed**. Manual workflows and the Task Board stay exactly as they were.
 ### Workflows, history and usage
 - **Save / Load / Delete** workflows as validated, versioned JSON files.
 - **Execution History**: every run is saved locally (what each agent was given and answered, timing, loop iterations, IF decisions,
@@ -205,13 +222,14 @@ Agent.cs                     one `codex exec` run, with every security check
 ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, MCP calls and the live agent activity (redaction, limits)
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
+ProjectDirector.cs, AgentSteps.cs   the autonomous team (phases, correction limits, the approval merge) and the shared "run an agent as a step"
 GitWorktrees.cs               Git worktree isolation: the Git command runner (hooks off) and the worktree / integration manager
 UsageBudget.cs                the usage budget: the arithmetic and the gate that pauses new agent runs (see also PauseControl.cs)
 SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
 tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees)
-tests/e2e                    37 browser end-to-end suites and their runners
+tests/e2e                    38 browser end-to-end suites and their runners
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README

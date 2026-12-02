@@ -84,59 +84,15 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
 
         async Task Changed() { save(board); await changed(); }
 
-        // One agent run: reported, recorded (step, usage, session, activity) and returned as (output, error, cancelled).
-        async Task<(string? Output, string? Error, bool Cancelled)> Run(string agentId, TaskItem task, string prompt, string phase, string? where = null, string? sessionKey = null)
-        {
-            var agent = agents[agentId];
-            where ??= workspace;          // the folder the agent runs in: the Project Workspace, or (worktree mode) the task's own worktree
-            sessionKey ??= agentId;       // a session is only ever resumed in the folder it was started in, so in worktree mode it belongs to (agent, task)
-            IDisposable? token = null;
-            try { token = pause is null ? null : await pause.BeginAsync(ct); }
-            catch (OperationCanceledException) { return (null, null, true); }
-            try
-            {
-                var started = DateTime.UtcNow;
-                await report(agentId, NodeStatus.Running, null);
-                var (onTool, tools) = WorkflowExecutor.CollectTools(agentId, toolActivity);
-                var (onActivity, activity) = WorkflowExecutor.CollectActivity(agentId, agentActivity);
-                var usage = new WorkflowExecutor.UsageCollector();
-                var resume = agent.ReuseSession ? sessions?.Get(sessionKey) : null;
-                string? sessionId = null; ModelInfo? model = null;
-                StepRecord Step(string? output, string? err, bool cancelled, ActivityStatus closeAs)
-                {
-                    var step = WorkflowExecutor.AgentStep(agentId, agent.Name, null, started, prompt, output, err, tools(), usage.Total, sessionId, resume is not null, model, cancelled, null, activity(closeAs));
-                    (step.TaskId, step.TaskPhase, step.TaskRound) = (task.Id, phase, phase == "implement" ? task.Rounds : null);
-                    return step;
-                }
-                try
-                {
-                    var output = await agent.RunAsync(prompt, onTool, usage.Add, where, resume, id => sessionId = id, m => model = m, onActivity, ct);
-                    WorkflowExecutor.RememberSession(sessionKey, agent, sessions, sessionId, where);
-                    var step = Step(output, null, false, ActivityStatus.Interrupted);
-                    if (phase == "review") step.Decision = ReviewDecision.TryParse(output, out var d, out _) ? $"{task.Id} {(d!.Approved ? "approved" : "sent back")}" : $"{task.Id}: no valid decision";
-                    recorder?.Add(step);
-                    await report(agentId, NodeStatus.Completed, output);
-                    return (output, null, false);
-                }
-                catch (OperationCanceledException oce) when (ct.IsCancellationRequested)
-                {
-                    var partial = (oce as RunCancelledException)?.Partial;
-                    recorder?.Add(Step(partial, "Cancelled by user.", true, ActivityStatus.Cancelled));
-                    await report(agentId, NodeStatus.Cancelled, partial ?? "Cancelled by user.");
-                    return (null, null, true);
-                }
-                catch (Exception ex)
-                {
-                    recorder?.Add(Step(null, ex.Message, false, ActivityStatus.Interrupted));
-                    await report(agentId, NodeStatus.Failed, ex.Message);
-                    return (null, ex.Message, false);
-                }
-            }
-            finally
-            {
-                token?.Dispose();
-            }
-        }
+        // One agent run: reported, recorded (step, usage, session, activity) and returned as (output, error, cancelled). The shared AgentStepRunner does it.
+        var steps = new AgentStepRunner(new StepCallbacks(report, null, toolActivity, agentActivity), recorder is null ? null : recorder.Add, sessions, pause);
+        Task<(string? Output, string? Error, bool Cancelled)> Run(string agentId, TaskItem task, string prompt, string phase, string? where = null, string? sessionKey = null) =>
+            steps.RunAsync(agentId, agents[agentId], prompt,
+                new StepInfo(task.Id, phase, phase == "implement" ? task.Rounds : null,
+                    phase == "review" ? output => (ReviewDecision.TryParse(output, out var d, out _) ? $"{task.Id} {(d!.Approved ? "approved" : "sent back")}" : $"{task.Id}: no valid decision", null) : null),
+                where ?? workspace,      // the folder the agent runs in: the Project Workspace, or (worktree mode) the task's own worktree
+                sessionKey ?? agentId,   // a session is only ever resumed in the folder it was started in, so in worktree mode it belongs to (agent, task)
+                ct);
 
         if (board.UseWorktrees) return await RunIsolatedAsync(completedBefore, report, changed, Run, recorder, pause, ct);
 

@@ -31,6 +31,10 @@ public class Agent(string name, string instructions, IReadOnlyDictionary<string,
     // and every tool of a server without allowed tools, is disabled for this agent's run.
     public IReadOnlyDictionary<string, McpPermission> McpPermissions { get; } = mcpPermissions ?? new Dictionary<string, McpPermission>();
 
+    // A copy of this agent that can only READ: sandbox read-only, no memory, no session reuse; instructions, model, reasoning effort and MCP permissions stay. The autonomous
+    // project uses it for the Architect and the final review, whatever sandbox their nodes have. (virtual only so that tests can keep their fake.)
+    public virtual Agent AsReadOnly() => new(Name, Instructions, McpPermissions, false, false, false, SandboxMode.ReadOnly, false, Model, ReasoningEffort);
+
     // (virtual only so that tests can replace the Codex run with a fake: the real run below keeps every check.)
     // onTool (optional) is called in real time for every MCP tool call: server, tool, status and duration only.
     // onUsage (optional) receives the token usage Codex reports (turn.completed events).

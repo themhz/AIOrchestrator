@@ -119,55 +119,15 @@ public partial class Home
         recorder.NoteBudget(budgetCredits);
         var source = nodes.FirstOrDefault(n => n.Id == PlanSourceId && n.Response.Length > 0);
         var agentList = nodes.Select(n => (n.Id, n.Agent.Name, n.Agent.Instructions)).ToList();
-        var prompt = ProjectManager.BuildPrompt(requirements, source?.Agent.Name, source?.Response, agentList, board!.ReviewerAgentId, board.Tasks);
-        var started = DateTime.UtcNow;
-        var clock = System.Diagnostics.Stopwatch.StartNew();
         using var cts = runCts = new CancellationTokenSource();
-        var usage = new WorkflowExecutor.UsageCollector();
-        string? sessionId = null, runError = null; ModelInfo? model = null;
-        var (onTool, tools) = WorkflowExecutor.CollectTools("project-manager", null);
-        var (onActivity, activity) = WorkflowExecutor.CollectActivity("project-manager", (_, e) => { pmLive.Apply(e); return InvokeAsync(StateHasChanged); });
         using var tick = new System.Threading.Timer(_ => _ = InvokeAsync(StateHasChanged), null, 500, 500);
-        var cancelled = false;
-        string? answer = null;
-        try
-        {
-            answer = await ProjectManager.CreateAgent().RunAsync(prompt, onTool, usage.Add, workspace, null, id => sessionId = id, m => model = m, onActivity, cts.Token);
-        }
-        catch (OperationCanceledException) when (cts.IsCancellationRequested)
-        {
-            cancelled = true;
-        }
-        catch (Exception ex)
-        {
-            runError = ex.Message;
-        }
-
-        // What the Project Manager answered is validated as a whole before anything is added to the board.
-        ProjectManager.Outcome? outcome = null;
-        if (answer is not null)
-        {
-            try
-            {
-                outcome = ProjectManager.Apply(board, ProjectManager.ParsePlan(answer), AgentIds);
-                if (!outcome.Ok) runError = "The plan was not applied: " + string.Join(" ", outcome.Errors);
-                else if (outcome.Created.Count > 0) TaskStore.Save(board);
-            }
-            catch (InvalidDataException ex)
-            {
-                runError = "The plan was not applied: " + ex.Message;
-            }
-            catch (Exception ex)
-            {
-                runError = $"The plan could not be saved: {ex.Message}";
-                LoadBoard(); // what is on disk is the truth
-            }
-        }
-        var step = WorkflowExecutor.AgentStep("project-manager", ProjectManager.Name, null, started, prompt, answer, runError, tools(), usage.Total, sessionId, false, model, cancelled, null,
-            activity(cancelled ? ActivityStatus.Cancelled : ActivityStatus.Interrupted));
-        (step.TaskPhase, step.Decision) = ("plan", outcome is { Ok: true } ? $"{outcome.Created.Count} task(s) created, {outcome.Skipped.Count} duplicate(s) skipped" : null);
-        recorder.Add(step);
-        execution.Recorder.AddBudgetOnly(step); // its cost counts for the budget of the task execution
+        // The planning is its own history record, and its cost counts for the budget of the task execution.
+        var steps = new AgentStepRunner(MakeCallbacks(null), step => { recorder.Add(step); execution.Recorder.AddBudgetOnly(step); }, null, null);
+        ProjectManager.PlanRun run;
+        try { run = await ProjectManager.RunPlanAsync(steps, board!, requirements, source?.Agent.Name, source?.Response, agentList, AgentIds, null, workspace, cts.Token, TaskStore.Save); }
+        catch (Exception ex) { run = new ProjectManager.PlanRun(null, ex.Message, false, null); }
+        if (run.Outcome is { Ok: true } && run.Error is not null) LoadBoard(); // the plan was applied but could not be saved: what is on disk is the truth
+        var (cancelled, runError, outcome) = (run.Cancelled, run.Error, run.Outcome);
 
         running = false;
         (runCts, stopping, taskPhase) = (null, false, "");
@@ -187,14 +147,67 @@ public partial class Home
         SaveHistory(recorder, runError, cancelled);
     }
 
+    // What the agents' runs report while they work (node status, live activity, tool calls) and the board changing: the same for the tasks, the Project Manager
+    // and every phase of a project. <usageSource> (null: none) is the execution whose usage is shown after every finished run.
+    private StepCallbacks MakeCallbacks(ExecutionRecorder? usageSource) => new(
+        async (id, status, output) =>
+        {
+            if (nodes.FirstOrDefault(n => n.Id == id) is { } node)
+            {
+                node.Status = status;
+                if (status == NodeStatus.Running)
+                {
+                    node.Activity.Clear();
+                    node.Live.Clear();
+                    (node.RunStartedAt, node.RunEndedAt) = (DateTime.UtcNow, null);
+                    taskNowAgent = id;
+                    taskPhase = $"{node.Agent.Name} is working…";
+                }
+                else
+                {
+                    node.Live.CloseRunning(status == NodeStatus.Cancelled ? ActivityStatus.Cancelled : ActivityStatus.Interrupted, DateTime.UtcNow);
+                    node.RunEndedAt ??= DateTime.UtcNow;
+                }
+                anyAgentRunning = nodes.Any(n => n.Status == NodeStatus.Running);
+                if (output is not null) node.Response = output;
+                if (status != NodeStatus.Running && usageSource is not null) RefreshUsage(usageSource);
+            }
+            else if (status == NodeStatus.Running)
+            {
+                taskNowAgent = null; // the Project Manager: it has no node, its live activity is shown from pmLive
+                pmLive = new ActivityLog();
+            }
+            await InvokeAsync(StateHasChanged);
+        },
+        () => InvokeAsync(StateHasChanged),
+        (id, call) => InvokeAsync(() =>
+        {
+            if (nodes.FirstOrDefault(n => n.Id == id) is not { } node) return;
+            var i = node.Activity.FindIndex(a => a.Id == call.Id);
+            if (i >= 0) node.Activity[i] = call; else node.Activity.Add(call);
+            anyToolRunning = nodes.Any(n => n.Activity.Any(a => a.Status == ToolStatus.Running));
+            StateHasChanged();
+        }),
+        (id, liveEvent) =>
+        {
+            // every event Codex reports while an agent runs, in the order it arrives; nothing is added or guessed
+            if (nodes.FirstOrDefault(n => n.Id == id) is { } liveNode) liveNode.Live.Apply(liveEvent);
+            else if (id == "project-manager") pmLive.Apply(liveEvent);
+            return InvokeAsync(StateHasChanged);
+        });
+
     // ---- running the tasks ----------------------------------------------------------------------------------------------
 
-    private async Task RunTasksAsync()
+    // What a run of the tasks (or of a whole project) tells the user afterwards, and whether the history record is Failed.
+    private sealed record ExecutionOutcome(List<string> Report, string? Failure);
+
+    // The ONE place that sets up and tears down a run on the Task Board's execution: the shared execution (one history record, sessions, usage), the budget, the
+    // pause / stop controls, the live display and the history. <body> does the work with the callbacks and the pause control it is given: running the tasks, or
+    // every phase of an autonomous project.
+    private async Task RunExecutionAsync(string phaseText, Func<TaskExecution, StepCallbacks, PauseControl, CancellationToken, Task<ExecutionOutcome>> body)
     {
-        if (RunTasksBlocker() is not null) return;
         RecheckWorkspace();
         if (WorkspaceBlocker() is not null) return;
-        var runner = NewTaskRunner();
         var ctx = EnsureTaskCtx();
         StartRunState();
         if (ctx.Fresh)
@@ -206,56 +219,16 @@ public partial class Home
         else ctx.Recorder.BeginAnotherRun();
         UseBudget(ctx.Recorder); // everything the execution has used so far counts, also what an earlier run and the planning used
         var recorder = ctx.Recorder;
-        taskPhase = "Running the tasks…";
+        taskPhase = phaseText;
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        TaskRunner.Summary? summary = null;
+        ExecutionOutcome? outcome = null;
         string? runError = null;
         using var cts = runCts = new CancellationTokenSource();
         var pause = NewPause(recorder);
         using var tick = new System.Threading.Timer(_ => { if (anyToolRunning || anyAgentRunning) _ = InvokeAsync(StateHasChanged); }, null, 500, 500);
         try
         {
-            summary = await runner.RunAsync(
-                async (id, status, output) =>
-                {
-                    if (nodes.FirstOrDefault(n => n.Id == id) is { } node)
-                    {
-                        node.Status = status;
-                        if (status == NodeStatus.Running)
-                        {
-                            node.Activity.Clear();
-                            node.Live.Clear();
-                            (node.RunStartedAt, node.RunEndedAt) = (DateTime.UtcNow, null);
-                            taskNowAgent = id;
-                            taskPhase = $"{node.Agent.Name} is working…";
-                        }
-                        else
-                        {
-                            node.Live.CloseRunning(status == NodeStatus.Cancelled ? ActivityStatus.Cancelled : ActivityStatus.Interrupted, DateTime.UtcNow);
-                            node.RunEndedAt ??= DateTime.UtcNow;
-                        }
-                        anyAgentRunning = nodes.Any(n => n.Status == NodeStatus.Running);
-                        if (output is not null) node.Response = output;
-                        if (status != NodeStatus.Running) RefreshUsage(recorder);
-                    }
-                    await InvokeAsync(StateHasChanged);
-                },
-                () => InvokeAsync(StateHasChanged),
-                recorder, ctx.Sessions, pause,
-                (id, call) => InvokeAsync(() =>
-                {
-                    if (nodes.FirstOrDefault(n => n.Id == id) is not { } node) return;
-                    var i = node.Activity.FindIndex(a => a.Id == call.Id);
-                    if (i >= 0) node.Activity[i] = call; else node.Activity.Add(call);
-                    anyToolRunning = nodes.Any(n => n.Activity.Any(a => a.Status == ToolStatus.Running));
-                    StateHasChanged();
-                }),
-                (id, liveEvent) =>
-                {
-                    if (nodes.FirstOrDefault(n => n.Id == id) is { } liveNode) liveNode.Live.Apply(liveEvent);
-                    return InvokeAsync(StateHasChanged);
-                },
-                cts.Token);
+            outcome = await body(ctx, MakeCallbacks(recorder), pause, cts.Token);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
         catch (Exception ex)
@@ -278,21 +251,29 @@ public partial class Home
             runWallMs = ctx.WallMs;
             RefreshUsage(recorder);
             LoadBoardIfFailed(runError);
-            // What the user is told, and what the history says: the execution is Failed when an agent failed or a task ended up Blocked.
-            var blocked = board?.Tasks.Count(t => t.State == TaskState.Blocked) ?? 0;
-            var failure = runError ?? summary?.Error ?? (blocked > 0 && summary?.Stopped is null ? $"{blocked} task(s) are Blocked." : null);
+            var failure = runError ?? outcome?.Failure;
             taskReportIsError = failure is not null;
-            taskReport = [];
-            if (summary is not null)
-            {
-                taskReport.Add($"{summary.Completed} task(s) completed in {summary.AgentRuns} agent run(s)." + (summary.Stopped is not null ? " " + summary.Stopped : ""));
-                if (summary.Error is not null) taskReport.Add(summary.Error);
-                if (summary.Blocked > 0) taskReport.Add($"{summary.Blocked} task(s) are Blocked (see their notes).");
-                if (summary.Waiting > 0) taskReport.Add($"{summary.Waiting} task(s) not finished: {string.Join("; ", summary.Waits)}.");
-            }
+            taskReport = outcome?.Report ?? [];
             if (runError is not null) taskReport.Add(runError);
             SaveHistory(recorder, failure, cancelled);
         }
+    }
+
+    private Task RunTasksAsync()
+    {
+        if (RunTasksBlocker() is not null) return Task.CompletedTask;
+        var runner = NewTaskRunner();
+        return RunExecutionAsync("Running the tasks…", async (ctx, cb, pause, ct) =>
+        {
+            var summary = await runner.RunAsync(cb.Report!, cb.Changed!, ctx.Recorder, ctx.Sessions, pause, cb.ToolActivity, cb.AgentActivity, ct);
+            // What the user is told, and what the history says: the execution is Failed when an agent failed or a task ended up Blocked.
+            var blocked = board?.Tasks.Count(t => t.State == TaskState.Blocked) ?? 0;
+            var report = new List<string> { $"{summary.Completed} task(s) completed in {summary.AgentRuns} agent run(s)." + (summary.Stopped is not null ? " " + summary.Stopped : "") };
+            if (summary.Error is not null) report.Add(summary.Error);
+            if (summary.Blocked > 0) report.Add($"{summary.Blocked} task(s) are Blocked (see their notes).");
+            if (summary.Waiting > 0) report.Add($"{summary.Waiting} task(s) not finished: {string.Join("; ", summary.Waits)}.");
+            return new ExecutionOutcome(report, summary.Error ?? (blocked > 0 && summary.Stopped is null ? $"{blocked} task(s) are Blocked." : null));
+        });
     }
 
     private void LoadBoardIfFailed(string? runError)

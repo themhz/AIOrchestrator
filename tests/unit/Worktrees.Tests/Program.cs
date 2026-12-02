@@ -163,7 +163,7 @@ try
     }
 
     // ---- the runner ----------------------------------------------------------------------------------------------------------
-    var calls = new List<(string Agent, string Workspace, string Task, string? Resume)>();
+    var calls = new List<(string Agent, string Workspace, string Task, string? Resume, string Prompt, SandboxMode Sandbox)>();
     int active = 0, maxActive = 0; var lockObj = new object();
     Agent Worker(string name, Func<string, string, string> work, int ms = 150, bool reuse = false) => new Fake(name, work, ms, reuse, calls, () => { lock (lockObj) { active++; maxActive = Math.Max(maxActive, active); } }, () => { lock (lockObj) active--; });
     Agent Reviewer(Func<string, string, string>? decide = null, int ms = 50) => new Fake("Reviewer", decide ?? ((_, _) => "{\"approved\": true}"), ms, false, calls, () => { }, () => { });
@@ -363,6 +363,208 @@ try
         var oldBoard = TaskBoard.Parse(old, "flow", null);
         Check(!oldBoard.UseWorktrees && oldBoard.ParallelTasks == 3 && oldBoard.IntegrationBranch is null, "a board saved before worktrees existed loads with isolation off");
     }
+
+    // ---- the autonomous project (ProjectDirector) -------------------------------------------------------------------------------------
+    var all4 = new HashSet<string> { "agent-1", "agent-2", "agent-3", "agent-4" };
+    string PlanJson(params (string Key, string Title, string Agent, string[] Deps)[] tasks) =>
+        JsonSerializer.Serialize(new { tasks = tasks.Select(t => new { key = t.Key, title = t.Title, description = "d", priority = "Medium", acceptanceCriteria = new[] { "works" }, dependsOn = t.Deps, agent = t.Agent }) });
+    bool architectFails = false, hangDevs = false, lift = true;
+    var finalAnswers = new List<string>();     // what the final reviewer answers, one per final review (the last one repeats)
+    var pmAnswers = new List<Func<string, string>>();
+    int pmCalls = 0;
+    (ProjectDirector Dir, TaskBoard Board, string Repo) Project(string repo, Func<string, string, string>? devWork = null, int parallel = 3)
+    {
+        var board = new TaskBoard("flow", repo);
+        board.SetTeam("agent-1", ["agent-2", "agent-4"], "agent-3", all4);
+        board.SetIsolation(true, parallel);
+        var finals = 0;
+        Agent Dev(string name) => new Fake(name, devWork ?? Write, 100, false, calls, () => { }, () => { }, SandboxMode.WorkspaceWrite, () => hangDevs);
+        var agents = new Dictionary<string, Agent>
+        {
+            ["agent-1"] = new Fake("Architect", (ws, p) => architectFails ? throw new InvalidOperationException("architect broke") : "PLAN: three components", 20, false, calls, () => { }, () => { }, SandboxMode.WorkspaceWrite),
+            ["agent-2"] = Dev("DevOne"), ["agent-4"] = Dev("DevTwo"),
+            ["agent-3"] = new Fake("Reviewer", (ws, p) =>
+            {
+                if (!p.Contains("Final review of the integrated application")) return "{\"approved\": true}";
+                var answer = finalAnswers.Count == 0 ? "{\"approved\": true}" : finalAnswers[Math.Min(finals, finalAnswers.Count - 1)];
+                finals++;
+                return answer;
+            }, 20, false, calls, () => { }, () => { }, SandboxMode.WorkspaceWrite),
+        };
+        var pm = new PmFake(p => { var n = pmCalls++; return pmAnswers[Math.Min(n, pmAnswers.Count - 1)](p); }, calls);
+        return (new ProjectDirector(board, agents, "Build the application", repo, "flow", _ => { }, pm), board, repo);
+    }
+    async Task<ProjectResult> RunProject(ProjectDirector dir, TaskBoard board, ExecutionRecorder? recorder = null, PauseControl? pause = null, CancellationToken ct = default, bool resume = false)
+    {
+        if (resume) { if (board.ResumeProject() is { } e) throw new InvalidOperationException(e); }
+        else { var info = await GitCli.InspectAsync(dir.Manager.Workspace); if (board.BeginProject(info.Branch!, info.Head!) is { } e) throw new InvalidOperationException(e); }
+        return await dir.RunAsync(new StepCallbacks(), recorder ?? new ExecutionRecorder("flow", "req"), new AgentSessions(), pause, ct);
+    }
+    void ResetProjectState() { calls.Clear(); active = maxActive = 0; architectFails = hangDevs = false; lift = true; finalAnswers.Clear(); pmAnswers.Clear(); pmCalls = 0; }
+    var threeTasks = PlanJson(("a", "Build the model", "agent-2", []), ("b", "Build the views", "agent-4", []), ("c", "Wire it together", "agent-2", ["a", "b"]));
+
+    Console.WriteLine("15. the autonomous team: Architect -> Project Manager -> tasks in worktrees -> final review -> Completed");
+    {
+        ResetProjectState();
+        var repo = await NewRepo();
+        File.Delete(Path.Combine(temp, "hook-marker.txt"));
+        var before = await State(repo);
+        pmAnswers.Add(_ => threeTasks);
+        var (dir, board, _) = Project(repo);
+        var recorder = new ExecutionRecorder("flow", "Build the application");
+        var states = new List<string>();
+        var result = await RunProject(dir, board, recorder);
+        Check(result.Status == ProjectStatus.Completed && board.Project.Phase == ProjectPhase.Done && board.Project.Status == ProjectStatus.Completed && board.Project.CompletedAt is not null, "the project is Completed: all tasks done and the final review succeeded");
+        Check(board.Project.Plan == "PLAN: three components" && calls.Count(c => c.Agent == "Architect") == 1 && calls.Count(c => c.Agent == "Project Manager") == 1, "the Architect ran once and its plan was kept; the Project Manager planned once");
+        var pmPrompt = calls.First(c => c.Agent == "Project Manager").Prompt;
+        Check(pmPrompt.Contains("Plan of the architect (Architect):\nPLAN: three components") && pmPrompt.Contains("- agent-2 - DevOne") && pmPrompt.Contains("- agent-4 - DevTwo") && !pmPrompt.Contains("- agent-1 -") && !pmPrompt.Contains("- agent-3 -"), "the plan goes to the Project Manager, which may only assign to the chosen Developers (not the Architect, not the Reviewer)");
+        Check(board.Tasks.Count == 3 && board.Tasks.All(t => t.AssignedAgentId is "agent-2" or "agent-4" && t.State == TaskState.Completed && t.Integration == TaskIntegration.Merged), "three tasks were generated, validated, assigned to Developers, executed and merged");
+        Check(board.Tasks.Single(t => t.Title == "Wire it together").Dependencies.Count == 2 && calls.First(c => c.Task == "task-3").Workspace == board.Get("task-3")!.Worktree, "the dependent task ran in its own worktree, after its dependencies");
+        var arch = calls.Single(c => c.Agent == "Architect");
+        Check(arch.Sandbox == SandboxMode.ReadOnly && arch.Workspace.Equals(repo, StringComparison.OrdinalIgnoreCase), "the Architect ran READ-ONLY (its node is workspace-write; the project runs a read-only copy)");
+        var final = calls.Single(c => c.Agent == "Reviewer" && c.Prompt.Contains("Final review of the integrated application"));
+        Check(final.Sandbox == SandboxMode.ReadOnly && final.Workspace == board.IntegrationPath, "the final review ran READ-ONLY, inside the integration worktree");
+        Check(final.Prompt.Contains("Build the application") && final.Prompt.Contains("- task-3: Wire it together") && final.Prompt.Contains("git diff --stat") && final.Prompt.Contains("task-1.txt"), "it got the original requirements, the tasks and what changed");
+        Check(Enumerable.Range(1, 3).All(i => File.Exists(Path.Combine(board.IntegrationPath!, $"task-{i}.txt"))), "the integration branch holds the work of every task");
+        Check(await State(repo) == before, "the user's branch, files and status are untouched: nothing is integrated without an approval");
+        var phases = recorder.Snapshot().Select(s => s.TaskPhase ?? s.Type).ToList();
+        Check(phases[0] == "architect" && phases[1] == "plan" && phases.Contains("implement") && phases.Contains("review") && phases.Contains("integrate") && phases[^1] == "final-review", "one history record, in phase order: " + string.Join(",", phases.Distinct()));
+        Check(recorder.Snapshot().Count(s => s.Type == "agent") == 1 + 1 + 3 + 3 + 1, "every agent run is a step: Architect, Project Manager, 3 implementations, 3 reviews, final review");
+        Check(!HookRan(), "no hook ran");
+
+        Console.WriteLine("16. approval: only a person merges into the user's branch, and only when it is safe");
+        var preview = await dir.PreviewAsync(CancellationToken.None);
+        Check(preview.Error is null && preview.Summary.Contains("commit(s) from") && preview.Summary.Contains("task-1.txt"), "the approval shows what would be merged");
+        File.WriteAllText(Path.Combine(repo, "mine.txt"), "my own work");
+        var dirty = await dir.ApproveAsync(CancellationToken.None);
+        Check(!dirty.Ok && dirty.Error!.Contains("uncommitted") && File.ReadAllText(Path.Combine(repo, "mine.txt")) == "my own work" && board.Project.IntegratedCommit is null && !File.Exists(Path.Combine(repo, "task-1.txt")), "uncommitted work of the user blocks the approval: nothing is touched");
+        File.Delete(Path.Combine(repo, "mine.txt"));
+        await G(repo, "checkout", "-q", "-b", "other");
+        var wrong = await dir.ApproveAsync(CancellationToken.None);
+        Check(!wrong.Ok && wrong.Error!.Contains("switch back to main") && await G(repo, "symbolic-ref", "--short", "HEAD") == "other", "being on another branch than the project's blocks it");
+        await G(repo, "checkout", "-q", "main");
+        // a conflict in the user's branch: aborted, the workspace is as it was
+        File.WriteAllText(Path.Combine(repo, "task-1.txt"), "the user wrote this first\n"); await G(repo, "add", "-A"); await G(repo, "commit", "-m", "user work");
+        var headBefore = await G(repo, "rev-parse", "HEAD");
+        var conflict = await dir.ApproveAsync(CancellationToken.None);
+        Check(!conflict.Ok && conflict.Conflicts.Contains("task-1.txt") && await G(repo, "rev-parse", "HEAD") == headBefore && await G(repo, "status", "--porcelain") == "" && board.Project.IntegratedCommit is null, "a conflict with the user's own commits is aborted cleanly: nothing changed, the project can be approved later");
+        await G(repo, "rm", "-q", "task-1.txt"); await G(repo, "commit", "-m", "user removes it");
+        var approved = await dir.ApproveAsync(CancellationToken.None);
+        Check(approved.Ok && approved.Commit!.Length == 40 && board.Project.IntegratedCommit == approved.Commit && board.Project.IntegratedAt is not null, "after the explicit approval the integration branch is merged into the user's branch");
+        Check((await G(repo, "log", "-1", "--format=%P")).Split(' ').Length == 2 && Enumerable.Range(1, 3).All(i => File.Exists(Path.Combine(repo, $"task-{i}.txt"))) && await G(repo, "symbolic-ref", "--short", "HEAD") == "main", "as a merge commit on main, with the files in the working tree");
+        Check((await dir.ApproveAsync(CancellationToken.None)).Ok == false && (await G(repo, "remote")) == "", "it can only be approved once, and nothing was pushed (there is no remote and no push is ever made)");
+        Check(!HookRan(), "no hook ran, not even in the user's branch");
+    }
+
+    Console.WriteLine("17. the final review sends the project back for corrections, a limited number of times");
+    {
+        ResetProjectState();
+        var repo = await NewRepo(hooks: false);
+        pmAnswers.Add(_ => PlanJson(("a", "Build the model", "agent-2", [])));
+        pmAnswers.Add(p => PlanJson(("x", "Add the missing login", "agent-4", [])));
+        finalAnswers.Add("{\"approved\": false, \"feedback\": \"the login screen is missing\"}");
+        finalAnswers.Add("{\"approved\": true}");
+        var (dir, board, _) = Project(repo);
+        var result = await RunProject(dir, board);
+        Check(result.Status == ProjectStatus.Completed && board.Project.FinalRounds == 1 && board.Tasks.Count == 2 && board.Tasks.All(t => t.State == TaskState.Completed), "a rejected final review led to one correction round, and then to Completed");
+        var corrective = calls.Where(c => c.Agent == "Project Manager").ToList();
+        Check(corrective.Count == 2 && corrective[1].Prompt.Contains("the login screen is missing") && corrective[1].Prompt.Contains("Plan ONLY the new tasks") && corrective[1].Prompt.Contains("- task-1 [Completed] Build the model"), "the Project Manager was told what the review found, and what already exists");
+        Check(calls.Count(c => c.Agent == "Architect") == 1 && calls.Count(c => c.Prompt.Contains("Final review")) == 2 && calls.Count(c => c.Agent == "DevOne") == 1, "the Architect was not run again; the first task was not repeated");
+
+        ResetProjectState();
+        var repo2 = await NewRepo(hooks: false);
+        var n = 0;
+        pmAnswers.Add(_ => PlanJson(("a", "Build the model", "agent-2", [])));
+        pmAnswers.Add(p => PlanJson(($"f{++n}", $"Fix number {n}", "agent-2", [])));
+        finalAnswers.Add("{\"approved\": false, \"feedback\": \"still not right\"}");
+        var (dir2, board2, _) = Project(repo2);
+        var r2 = await RunProject(dir2, board2);
+        Check(r2.Status == ProjectStatus.NeedsAttention && board2.Project.Status != ProjectStatus.Completed && board2.Project.FinalRounds == ProjectDirector.MaxFinalRounds && r2.Message!.Contains("still not right"), $"a reviewer that never approves does not loop forever: after {ProjectDirector.MaxFinalRounds} correction rounds the project needs a person (not Completed)");
+        Check(calls.Count(c => c.Agent == "Project Manager") == 1 + ProjectDirector.MaxFinalRounds && calls.Count(c => c.Prompt.Contains("Final review of the integrated")) == 1 + ProjectDirector.MaxFinalRounds, "exactly 3 plans and 3 final reviews were made");
+
+        ResetProjectState();
+        var repo3 = await NewRepo(hooks: false);
+        pmAnswers.Add(_ => PlanJson(("a", "Build the model", "agent-2", [])));
+        pmAnswers.Add(_ => PlanJson(("a", "build THE model!", "agent-2", [])));
+        finalAnswers.Add("{\"approved\": false, \"feedback\": \"something\"}");
+        var (dir3, board3, _) = Project(repo3);
+        var r3 = await RunProject(dir3, board3);
+        Check(r3.Status == ProjectStatus.NeedsAttention && r3.Message!.Contains("no new task") && board3.Tasks.Count == 1, "feedback that only leads to duplicates of existing tasks adds nothing and stops for a person");
+    }
+
+    Console.WriteLine("18. Stop, failure and Continue: nothing that is done is done again");
+    {
+        ResetProjectState();
+        var repo = await NewRepo(hooks: false);
+        pmAnswers.Add(_ => threeTasks);
+        var (dir, board, _) = Project(repo);
+        hangDevs = true;
+        using var cts = new CancellationTokenSource(2500);
+        var stopped = await RunProject(dir, board, ct: cts.Token);
+        Check(stopped.Status == ProjectStatus.Stopped && board.Project.Phase == ProjectPhase.Execution && board.Project.Plan is not null && board.Tasks.All(t => t.State == TaskState.Pending), "Stop during the tasks: the project is Stopped in the Execution phase, with its plan, and the tasks back to Pending");
+        var (architectRuns, pmRuns) = (calls.Count(c => c.Agent == "Architect"), calls.Count(c => c.Agent == "Project Manager"));
+        hangDevs = false;
+        var recorder = new ExecutionRecorder("flow", "req");
+        var done = await RunProject(dir, board, recorder, resume: true);
+        Check(done.Status == ProjectStatus.Completed && calls.Count(c => c.Agent == "Architect") == architectRuns && calls.Count(c => c.Agent == "Project Manager") == pmRuns && architectRuns == 1 && pmRuns == 1, "Continue: the Architect and the Project Manager were not asked again; the tasks ran and the project Completed");
+        Check(recorder.Snapshot().All(s => s.TaskPhase is not ("architect" or "plan")), "the continued run did not repeat them in the history either");
+
+        ResetProjectState();
+        var repo2 = await NewRepo(hooks: false);
+        pmAnswers.Add(_ => threeTasks);
+        var (dir2, board2, _) = Project(repo2);
+        architectFails = true;
+        var failed = await RunProject(dir2, board2);
+        Check(failed.Status == ProjectStatus.Failed && failed.Message!.Contains("Architect failed") && board2.Project.Plan is null && board2.Project.Phase == ProjectPhase.Architect && !calls.Any(c => c.Agent == "Project Manager"), "an Architect that fails fails the project in its own phase; nothing after it ran");
+        architectFails = false;
+        var retried = await RunProject(dir2, board2, resume: true);
+        Check(retried.Status == ProjectStatus.Completed && calls.Count(c => c.Agent == "Architect") == 2 && calls.Count(c => c.Agent == "Project Manager") == 1, "Retry (Continue) repeats only the Architect, then goes on");
+    }
+
+    Console.WriteLine("19. no duplicate execution, a valid team, blocked tasks need a person");
+    {
+        ResetProjectState();
+        var repo = await NewRepo(hooks: false);
+        pmAnswers.Add(_ => threeTasks);
+        var (dir, board, _) = Project(repo);
+        Check(board.SetTeam("agent-1", ["agent-1"], "agent-3", all4) is not null && board.SetTeam("agent-1", [], "agent-3", all4) is not null && board.SetTeam("agent-1", ["agent-2"], "agent-1", all4) is not null && board.SetTeam("agent-1", ["agent-9"], "agent-3", all4) is not null && board.SetTeam(null, ["agent-2"], "agent-3", all4) is not null,
+              "a team needs different agents: an Architect, at least one Developer and a Reviewer of this workflow");
+        Check(board.Project.ArchitectId == "agent-1" && board.Project.DeveloperIds.SequenceEqual(["agent-2", "agent-4"]) && board.ReviewerAgentId == "agent-3", "a refused team changes nothing");
+        await Task.Run(async () => Check(Throws(() => dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("f", "r"), new AgentSessions(), null, CancellationToken.None).GetAwaiter().GetResult()) is InvalidOperationException, "a project that was not started cannot be run"));
+        var first = await RunProject(dir, board);
+        Check(first.Status == ProjectStatus.Completed && board.BeginProject("main", "0123456789abcdef") is not null && board.ResumeProject() is not null, "a finished project cannot be started or continued again (reset it first)");
+        var runs = calls.Count;
+        Check(Throws(() => dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("f", "r"), new AgentSessions(), null, CancellationToken.None).GetAwaiter().GetResult()) is InvalidOperationException && calls.Count == runs, "running a finished project again starts nothing");
+        board.ResetProject();
+        Check(board.Project.Status == ProjectStatus.Idle && board.Project.ArchitectId == "agent-1" && board.Project.DeveloperIds.Count == 2 && board.Count == 3, "Reset: no project any more, the team and the tasks stay");
+        var json = board.ToJson(); var back = TaskBoard.Parse(json, "flow", repo);
+        Check(back.Project.ArchitectId == "agent-1" && back.Project.DeveloperIds.Count == 2, "the team survives a save and load");
+        Check(Throws(() => TaskBoard.Parse(json.Replace("\"architectId\": \"agent-1\"", "\"architectId\": \"agent 1\""), "flow", repo)) is InvalidDataException && Throws(() => TaskBoard.Parse(json.Replace("\"status\": \"Idle\"", "\"status\": \"Whatever\""), "flow", repo)) is InvalidDataException, "an invalid project in a file is refused");
+
+        // a blocked task (merge conflict) stops for a person, it is not 'completed' and not 'failed'
+        ResetProjectState();
+        var repo2 = await NewRepo(hooks: false);
+        pmAnswers.Add(_ => PlanJson(("a", "Edit it one way", "agent-2", []), ("b", "Edit it another way", "agent-4", [])));
+        var (dir2, board2, _) = Project(repo2, (ws, p) => { File.WriteAllText(Path.Combine(ws, "src", "app.txt"), $"line1\nedited by {System.Text.RegularExpressions.Regex.Match(p, @"Task (task-\d+)").Groups[1].Value}\nline3\n"); return "done"; });
+        var r2 = await RunProject(dir2, board2);
+        Check(r2.Status == ProjectStatus.NeedsAttention && r2.Message!.Contains("Blocked") && board2.Project.Phase == ProjectPhase.Execution && !calls.Any(c => c.Prompt.Contains("Final review")), "a merge conflict blocks a task: the project needs attention and the final review does not run");
+    }
+
+    Console.WriteLine("20. Pause and the budget gate work between the phases");
+    {
+        ResetProjectState();
+        var repo = await NewRepo(hooks: false);
+        pmAnswers.Add(_ => threeTasks);
+        var (dir, board, _) = Project(repo);
+        lift = false;
+        var pause = new PauseControl { Gate = () => !lift && calls.Any(c => c.Agent == "Architect") ? "Budget reached" : null };
+        var run = Task.Run(() => RunProject(dir, board, pause: pause));
+        for (var i = 0; i < 300 && pause.State != PauseState.Paused; i++) await Task.Delay(50);
+        Check(pause.State == PauseState.Paused && calls.Count == 1 && calls[0].Agent == "Architect" && board.Project.Phase == ProjectPhase.Planning, "after the Architect the project paused itself: the Project Manager did not start (the plan is kept)");
+        lift = true; pause.Resume();
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(60));
+        Check(result.Status == ProjectStatus.Completed && calls.Count(c => c.Agent == "Architect") == 1, "after Resume it went on to the end without asking the Architect again");
+    }
 }
 finally
 {
@@ -374,23 +576,40 @@ return failures == 0 ? 0 : 1;
 
 static Exception? Throws(Action a) { try { a(); return null; } catch (Exception ex) { return ex; } }
 
-// A fake agent that never starts Codex: it "works" by calling <work>(the folder it runs in, its prompt) and logs where it ran.
-sealed class Fake(string name, Func<string, string, string> work, int ms, bool reuse, List<(string Agent, string Workspace, string Task, string? Resume)> calls, Action enter, Action leave)
-    : Agent(name, "fake", null, reuseSession: reuse)
+// A fake agent that never starts Codex: it "works" by calling <work>(the folder it runs in, its prompt) and logs where it ran, what it was asked and with which sandbox.
+sealed class Fake(string name, Func<string, string, string> work, int ms, bool reuse, List<(string Agent, string Workspace, string Task, string? Resume, string Prompt, SandboxMode Sandbox)> calls, Action enter, Action leave,
+                  SandboxMode sandbox = SandboxMode.ReadOnly, Func<bool>? hang = null)
+    : Agent(name, "fake", null, sandbox: sandbox, reuseSession: reuse)
 {
+    public override Agent AsReadOnly() => new Fake(Name, work, ms, false, calls, enter, leave, SandboxMode.ReadOnly, hang);
+
     public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
                                                 CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
                                                 Action<ActivityEvent>? onActivity = null, CancellationToken ct = default)
     {
         var task = System.Text.RegularExpressions.Regex.Match(prompt, @"[Tt]ask (task-\d+)").Groups[1].Value;
-        lock (calls) calls.Add((Name, workspace ?? "", task, resume?.Id));
+        lock (calls) calls.Add((Name, workspace ?? "", task, resume?.Id, prompt, Sandbox));
         enter();
         try
         {
             onSession?.Invoke(Guid.NewGuid().ToString());
+            if (hang?.Invoke() == true) await Task.Delay(Timeout.Infinite, ct);
             if (ms > 0) await Task.Delay(ms, ct);
             return work(workspace ?? "", prompt);
         }
         finally { leave(); }
+    }
+}
+
+// The Project Manager: answers with the plan that <answer> makes of the prompt.
+sealed class PmFake(Func<string, string> answer, List<(string Agent, string Workspace, string Task, string? Resume, string Prompt, SandboxMode Sandbox)> calls) : Agent("Project Manager", "pm")
+{
+    public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
+                                                CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
+                                                Action<ActivityEvent>? onActivity = null, CancellationToken ct = default)
+    {
+        lock (calls) calls.Add(("Project Manager", workspace ?? "", "", null, prompt, Sandbox));
+        await Task.Delay(20, ct);
+        return answer(prompt);
     }
 }

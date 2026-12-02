@@ -140,7 +140,7 @@ const watcher = setInterval(() => { try { seen.add(taskOf("task-1")?.state); } c
 await click(".task-run"); await sleep(1200);
 check("while the tasks run, the panel shows what is going on and Stop is available", (await ev(`!!document.querySelector('.task-running')`)) && (await disabled(".task-stop")) === false, await ev(`document.querySelector('.task-running')?.innerText ?? ''`));
 check("while they run, the board cannot be edited by hand", (await disabled(".task-new")) === true && (await disabled(".task-edit")) === true && (await disabled(".task-delete")) === true && (await disabled(".task-run")) === true && (await disabled(".task-plan")) === true && (await disabled(".task-reviewer")) === true && (await disabled(".task-move")) === true);
-check("the tasks finished", await waitIdle(240));
+check("the tasks finished", await waitIdle(240), JSON.stringify(await reports()));
 clearInterval(watcher);
 check("task-1 went through Pending, In Progress and In Review by itself, and was Completed", ["InProgress", "InReview", "Completed"].every(s => seen.has(s)), JSON.stringify([...seen]));
 check("all three tasks are Completed", board().tasks.every(t => t.state === "Completed") && (await cards()).every(c => c.col === "Completed"), JSON.stringify(board().tasks.map(t => t.state)));

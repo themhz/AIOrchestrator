@@ -18,6 +18,7 @@
         <button class="secondary wf-delete" @onclick="DeleteWorkflow" @onclick:stopPropagation disabled="@(running || wfName is null)">Delete</button>
         <button class="secondary ws-open" @onclick="OpenWorkspace" @onclick:stopPropagation>Project Workspace</button>
         <button class="secondary task-open" @onclick="OpenTasks" @onclick:stopPropagation>Task Board</button>
+        <button class="secondary proj-open" @onclick="OpenProject" @onclick:stopPropagation title="The autonomous development team: Architect, Developers and Reviewer build the project from the Requirements">Project</button>
         @if (workspace is not null)
         {
             <span class="ws-badge @(workspaceError is null ? "" : "ws-badge-error")" title="@workspace">@workspace</span>
@@ -565,6 +566,126 @@
             <button class="ws-set" @onclick="SetWorkspace" disabled="@(running || wsInput.Trim().Length == 0)">Set workspace</button>
             <button class="secondary ws-clear" @onclick="ClearWorkspace" disabled="@(running || workspace is null)">Clear</button>
             <button class="secondary ws-close" @onclick="CloseWorkspace">Close</button>
+        </div>
+    }
+
+    @if (projOpen)
+    {
+        @* The autonomous development team: ONE Start Project button over the existing components (Architect, Project Manager, tasks in Git worktrees, final review).
+           When it is Completed the work waits on the integration branch for an explicit approval before it goes into the user's branch. Nothing is pushed. *@
+        <div class="backdrop" @onclick="CloseProject" @onclick:stopPropagation></div>
+        <div class="form-panel project-panel" @onclick:stopPropagation>
+            <div class="task-head">
+                <h2>Autonomous project</h2>
+                <button class="secondary proj-close" @onclick="CloseProject">Close</button>
+            </div>
+            @if (board is null)
+            {
+                <p class="mcp-empty proj-note">@(taskError ?? "A project belongs to a saved workflow: save the workflow first.")</p>
+            }
+            else
+            {
+                var pj = board.Project;
+                var blocker = ProjectBlocker();
+                var progress = TaskProgress;
+                <p class="mcp-meta proj-intro">The Architect plans from the Requirements, the Project Manager turns the plan into tasks for the Developers, the tasks are built and reviewed in parallel Git worktrees and merged into an integration branch, and the Reviewer checks the integrated application against the Requirements. Your own branch is only changed after you approve it. Nothing is pushed.</p>
+                <div class="proj-team">
+                    <label class="task-inline">Architect
+                        <select class="proj-architect" value="@pjArchitect" @onchange="SetArchitect" disabled="@(!TeamEditable)">
+                            <option value="">(choose)</option>
+                            @foreach (var n in nodes) { <option value="@n.Id">@n.Agent.Name (@n.Id)</option> }
+                        </select>
+                    </label>
+                    <label class="task-inline">Reviewer
+                        <select class="proj-reviewer" value="@pjReviewer" @onchange="SetProjectReviewer" disabled="@(!TeamEditable)">
+                            <option value="">(choose)</option>
+                            @foreach (var n in nodes) { <option value="@n.Id">@n.Agent.Name (@n.Id)</option> }
+                        </select>
+                    </label>
+                    <div class="proj-devs">
+                        <span class="task-inline">Developers</span>
+                        @foreach (var n in nodes)
+                        {
+                            <label class="task-inline proj-dev"><input type="checkbox" class="proj-dev-check" data-agent="@n.Id" checked="@pjDevs.Contains(n.Id)" disabled="@(!TeamEditable)" @onchange="e => ToggleDeveloper(n.Id, e.Value is true)" /> @n.Agent.Name (@n.Id)</label>
+                        }
+                    </div>
+                </div>
+                @if (projNotice is not null && TeamEditable)
+                {
+                    <p class="mcp-meta proj-team-hint">@projNotice</p>
+                }
+                @if (ReadOnlyDevelopers.Any())
+                {
+                    <p class="hint proj-readonly-hint">@string.Join(", ", ReadOnlyDevelopers) @(ReadOnlyDevelopers.Count() == 1 ? "is" : "are") read-only (Agent Settings → Sandbox): they cannot change files, so their tasks will not produce any work.</p>
+                }
+                <div class="task-pm-row proj-controls">
+                    <button class="proj-start" @onclick="StartProjectAsync" disabled="@(blocker is not null || pj.Status != ProjectStatus.Idle)" title="Run the whole project: Architect, planning, tasks, final review">Start Project</button>
+                    <button class="secondary proj-continue" @onclick="ContinueProjectAsync" disabled="@(blocker is not null || pj.Status is not (ProjectStatus.Stopped or ProjectStatus.Failed or ProjectStatus.NeedsAttention))" title="Go on from where the project stopped (Retry): nothing that is done is done again">Retry / Continue</button>
+                    <button class="secondary proj-pause" @onclick="PauseRun" disabled="@(!running || stopping || pauseState != PauseState.Running)">Pause</button>
+                    <button class="secondary proj-resume" @onclick="ResumeRun" disabled="@(!running || stopping || pauseState == PauseState.Running || BudgetGate() is not null)">Resume</button>
+                    <button class="secondary proj-stop" @onclick="StopRun" disabled="@(!running || stopping)">@(stopping ? "Stopping…" : "Stop")</button>
+                    @if (projConfirmReset) { <button class="secondary proj-reset-confirm" @onclick="ResetProject">Click to confirm the reset</button> }
+                    else { <button class="secondary proj-reset" @onclick="RequestReset" disabled="@(running || pj.Status is ProjectStatus.Idle or ProjectStatus.Running)" title="Forget the project's phase and plan (the tasks, branches and worktrees stay) so that another can be started">Reset</button> }
+                </div>
+                @if (blocker is not null && !running)
+                {
+                    <p class="mcp-meta proj-hint">@blocker</p>
+                }
+                <p class="proj-status">Status: <b class="proj-status-text proj-status-@pj.Status.ToString().ToLowerInvariant()">@(pj.Status == ProjectStatus.NeedsAttention ? "Needs attention" : pj.Status.ToString())</b>@if (pj.Status != ProjectStatus.Idle) { <span class="mcp-meta"> · phase: @pj.Phase</span> }@if (pj.Message is not null) { <span class="mcp-meta proj-message"> — @pj.Message</span> }</p>
+                <ol class="proj-phases">
+                    @foreach (var (phase, label) in ProjectPhases)
+                    {
+                        <li class="proj-phase proj-phase-@phase.ToString().ToLowerInvariant()" data-state="@PhaseState(phase)">@label</li>
+                    }
+                    <li class="proj-phase proj-phase-approval" data-state="@ApprovalState">Your approval</li>
+                </ol>
+                <div class="proj-progress">
+                    <div class="budget-bar" role="progressbar" aria-valuemin="0" aria-valuemax="@progress.Total" aria-valuenow="@progress.Done"><div class="budget-fill" style="width:@(progress.Total == 0 ? 0 : progress.Done * 100 / progress.Total)%"></div></div>
+                    <span class="mcp-meta proj-progress-text">Tasks: @progress.Done of @progress.Total completed@(board.Tasks.Count(t => t.State == TaskState.InProgress) > 0 ? " · " + board.Tasks.Count(t => t.State == TaskState.InProgress) + " in progress" : "")@(board.Tasks.Count(t => t.State == TaskState.InReview) > 0 ? " · " + board.Tasks.Count(t => t.State == TaskState.InReview) + " in review" : "")@(board.Tasks.Count(t => t.State == TaskState.Blocked) > 0 ? " · " + board.Tasks.Count(t => t.State == TaskState.Blocked) + " blocked" : "")@(pj.FinalRounds > 0 ? " · final review corrections: " + pj.FinalRounds : "")</span>
+                </div>
+                @if (running)
+                {
+                    var liveLog = taskNowAgent is null ? pmLive : nodes.FirstOrDefault(n => n.Id == taskNowAgent)?.Live;
+                    var liveCurrent = liveLog?.Current;
+                    <p class="task-running proj-running"><span class="task-phase">@(pauseState == PauseState.Running ? taskPhase : (pauseState == PauseState.Pausing ? "Pausing…" : "Paused") + (pauseReason is null ? "" : " by the budget"))</span>@if (liveCurrent is not null) { <span class="task-now"> Now: @ActivityText.Describe(liveCurrent)</span> }</p>
+                }
+                @foreach (var line in taskReport) { <p class="mcp-meta task-report proj-report @(taskReportIsError ? "task-report-error" : "")">@line</p> }
+                @BudgetView
+                @if (runUsage is { } projectUsage)
+                {
+                    <div class="wf-usage proj-usage"><span class="usage-label">Project</span>@UsageView((projectUsage, runWallMs is { } wall ? FormatDuration(TimeSpan.FromMilliseconds(wall)) : "running…"))@CostView(projectUsage)<p class="cost-note">Estimates only: not your actual subscription charges.</p></div>
+                }
+                @if (pj.Status == ProjectStatus.Completed)
+                {
+                    <div class="proj-approval">
+                        @if (pj.IntegratedCommit is not null)
+                        {
+                            <p class="proj-integrated">Integrated into <b>@pj.TargetBranch</b> (merge commit @Short(pj.IntegratedCommit)). Nothing was pushed.</p>
+                        }
+                        else
+                        {
+                            <p class="proj-await"><b>The project is complete and waits for your approval.</b> The work is on the branch <b class="proj-integration-branch">@board.IntegrationBranch</b>; your branch <b>@pj.TargetBranch</b> has not been changed.</p>
+                            @if (projPreviewError is not null) { <p class="hint proj-preview-error">@projPreviewError</p> }
+                            else if (projPreview is not null) { <pre class="proj-preview">@projPreview</pre> }
+                            @if (projConfirmApprove)
+                            {
+                                <p class="hint proj-confirm-text">This merges @board.IntegrationBranch into @pj.TargetBranch of your workspace (a merge commit; hooks are not run; nothing is pushed). It is refused if your workspace has uncommitted changes or is on another branch.</p>
+                                <button class="proj-approve-confirm" @onclick="ApproveIntegrationAsync" disabled="@(running || projBusy)">Yes, integrate into @pj.TargetBranch</button>
+                                <button class="secondary proj-approve-cancel" @onclick="CancelApprove">Cancel</button>
+                            }
+                            else
+                            {
+                                <button class="proj-approve" @onclick="RequestApprove" disabled="@(running || projBusy || projPreviewError is not null)">Approve integration into @pj.TargetBranch</button>
+                            }
+                        }
+                    </div>
+                }
+                @if (projNotice is not null && !TeamEditable)
+                {
+                    <p class="@(projNoticeIsError ? "hint" : "mcp-meta") proj-notice">@projNotice</p>
+                }
+                <p class="mcp-meta">History, usage and cost: one Execution History record per project. The Task Board shows every task with its branch, worktree and integration status.</p>
+            }
         </div>
     }
 

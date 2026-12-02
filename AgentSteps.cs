@@ -1,0 +1,71 @@
+// One agent run inside a larger execution (the tasks of a Task Board, the Project Manager's planning, the Architect and the final review of a
+// project): it is waited for at the pause / budget gate, reported to the agent's node, recorded as a history step (usage, session, live activity,
+// the task and role it belongs to) and returned as (output, error, cancelled). The run itself is the ordinary Agent.RunAsync, with all its
+// security checks. TaskRunner and ProjectDirector share this, so there is one implementation of "run an agent as a step".
+
+public sealed record StepCallbacks(Func<string, NodeStatus, string?, Task>? Report = null, Func<Task>? Changed = null,
+                                   Func<string, ToolActivity, Task>? ToolActivity = null, Func<string, ActivityEvent, Task>? AgentActivity = null);
+
+// What a step is for. Evaluate (optional) looks at the output before the step is recorded: it returns what the history shows as the result
+// (Decision) and, when the output is not acceptable, an error (the step is then recorded as Failed and returned as an error).
+public sealed record StepInfo(string? TaskId, string Phase, int? Round = null, Func<string, (string? Decision, string? Error)>? Evaluate = null);
+
+public sealed class AgentStepRunner(StepCallbacks callbacks, Action<StepRecord>? record, AgentSessions? sessions, PauseControl? pause)
+{
+    // nodeId: the agent's node on the canvas, or a pseudo id such as "project-manager" (reported like any node: unknown ids are ignored by the UI).
+    // where: the folder the agent runs in. sessionKey: a session is only resumed in the folder it was started in (default: the node id).
+    public async Task<(string? Output, string? Error, bool Cancelled)> RunAsync(string nodeId, Agent agent, string prompt, StepInfo info, string? where, string? sessionKey, CancellationToken ct)
+    {
+        sessionKey ??= nodeId;
+        IDisposable? token = null;
+        try { token = pause is null ? null : await pause.BeginAsync(ct); }   // waits while paused or while the budget forbids anything new
+        catch (OperationCanceledException) { return (null, null, true); }
+        try
+        {
+            var started = DateTime.UtcNow;
+            if (callbacks.Report is not null) await callbacks.Report(nodeId, NodeStatus.Running, null);
+            var (onTool, tools) = WorkflowExecutor.CollectTools(nodeId, callbacks.ToolActivity);
+            var (onActivity, activity) = WorkflowExecutor.CollectActivity(nodeId, callbacks.AgentActivity);
+            var usage = new WorkflowExecutor.UsageCollector();
+            var resume = agent.ReuseSession ? sessions?.Get(sessionKey) : null;
+            string? sessionId = null; ModelInfo? model = null;
+            StepRecord Step(string? output, string? err, bool cancelled, ActivityStatus closeAs, string? decision = null)
+            {
+                var step = WorkflowExecutor.AgentStep(nodeId, agent.Name, null, started, prompt, output, err, tools(), usage.Total, sessionId, resume is not null, model, cancelled, null, activity(closeAs));
+                (step.TaskId, step.TaskPhase, step.TaskRound, step.Decision) = (info.TaskId, info.Phase, info.Round, decision);
+                return step;
+            }
+            try
+            {
+                var output = await agent.RunAsync(prompt, onTool, usage.Add, where, resume, id => sessionId = id, m => model = m, onActivity, ct);
+                WorkflowExecutor.RememberSession(sessionKey, agent, sessions, sessionId, where);
+                (string? Decision, string? Error) evaluated = (null, null);
+                if (info.Evaluate is not null)
+                {
+                    try { evaluated = info.Evaluate(output); }
+                    catch (Exception ex) { evaluated = (null, ex.Message); }
+                }
+                record?.Invoke(Step(output, evaluated.Error, false, ActivityStatus.Interrupted, evaluated.Decision));
+                if (callbacks.Report is not null) await callbacks.Report(nodeId, evaluated.Error is null ? NodeStatus.Completed : NodeStatus.Failed, evaluated.Error ?? output);
+                return (output, evaluated.Error, false);
+            }
+            catch (OperationCanceledException oce) when (ct.IsCancellationRequested)
+            {
+                var partial = (oce as RunCancelledException)?.Partial;
+                record?.Invoke(Step(partial, "Cancelled by user.", true, ActivityStatus.Cancelled));
+                if (callbacks.Report is not null) await callbacks.Report(nodeId, NodeStatus.Cancelled, partial ?? "Cancelled by user.");
+                return (null, null, true);
+            }
+            catch (Exception ex)
+            {
+                record?.Invoke(Step(null, ex.Message, false, ActivityStatus.Interrupted));
+                if (callbacks.Report is not null) await callbacks.Report(nodeId, NodeStatus.Failed, ex.Message);
+                return (null, ex.Message, false);
+            }
+        }
+        finally
+        {
+            token?.Dispose();
+        }
+    }
+}

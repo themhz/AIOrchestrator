@@ -384,3 +384,25 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .task-integration-conflict { color: #f85149; }
 .task-integration-approved { color: #58a6ff; }
 .task-rm-wt { margin: 4px 0 0; padding: 2px 8px; font-size: .72rem; }
+
+/* Autonomous project */
+.project-panel { width: min(900px, 96vw); max-height: 90vh; overflow-y: auto; box-sizing: border-box; }
+.proj-intro { margin: 4px 0 8px; }
+.proj-team { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: flex-start; margin-bottom: 8px; }
+.proj-devs { display: flex; flex-direction: column; gap: 3px; }
+.proj-controls { margin: 8px 0; }
+.proj-status { margin: 6px 0; }
+.proj-status-running { color: #f0c674; }
+.proj-status-completed { color: #3fb950; }
+.proj-status-failed { color: #f85149; }
+.proj-status-needsattention { color: #f0c674; }
+.proj-phases { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; padding: 0; }
+.proj-phase { padding: 4px 12px; border-radius: 999px; font-size: .78rem; background: #2a2f36; color: #9aa4b2; border: 1px solid #343a43; }
+.proj-phase[data-state="done"] { background: rgba(63, 185, 80, .18); color: #3fb950; border-color: #3fb950; }
+.proj-phase[data-state="current"] { background: rgba(255, 109, 90, .18); color: #ff6d5a; border-color: #ff6d5a; animation: pulse 1.2s ease-in-out infinite; }
+.proj-phase[data-state="stopped"], .proj-phase[data-state="attention"] { background: rgba(240, 198, 116, .2); color: #f0c674; border-color: #f0c674; }
+.proj-phase[data-state="failed"] { background: rgba(248, 81, 73, .22); color: #f85149; border-color: #f85149; }
+.proj-progress { margin: 6px 0; }
+.proj-approval { margin: 10px 0; padding: 10px; border: 1px solid #3fb950; border-radius: 8px; background: rgba(63, 185, 80, .07); }
+.proj-preview { min-height: 0; max-height: 180px; margin: 6px 0; padding: 6px; background: #15181c; border-radius: 6px; font-size: .75rem; }
+.proj-approval button { margin-right: 8px; }

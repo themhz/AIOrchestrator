@@ -1,0 +1,188 @@
+using System.Text;
+
+// The autonomous development team ("Start Project"): ONE driver over the components that already exist, in five phases:
+//   Architect       the chosen Architect writes the plan (read-only)                                       -> AgentStepRunner
+//   Planning        the Project Manager turns requirements + plan into validated tasks for the Developers  -> ProjectManager.RunPlanAsync
+//   Execution       the tasks run in parallel Git worktrees, are reviewed, corrected and merged            -> TaskRunner (worktree isolation)
+//   Final review    the Reviewer checks the INTEGRATED application against the requirements (read-only)    -> AgentStepRunner
+//   Completed       all tasks are done and the final review succeeded
+// and then WAITS for a person: the work lives on the integration branch, and only an explicit approval (ApproveAsync) merges it into the user's own
+// branch. Nothing is ever pushed.
+//
+// The state (phase, status, the Architect's plan, the correction rounds) is saved on the board after every step, so Stop, a failure or a closed
+// application can be continued without repeating anything that is done: a finished phase is skipped, completed tasks are never run again, and a
+// plan that is asked for again only adds the tasks that do not exist yet. Every agent run goes through the same pause / budget gate, the same
+// recording (one history record, usage, sessions) and the same security checks as in a manual workflow.
+// Limits that keep it from running away: each task is sent back at most board.MaxReviewRounds times, the final review may send the project back for
+// corrections at most MaxFinalRounds times, and one run of the tasks never starts more than TaskRunner.MaxAgentRuns agent runs.
+public sealed record ProjectResult(ProjectStatus Status, string? Message);
+
+public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string, Agent> agents, string requirements, string workspace, string workflow, Action<TaskBoard> save, Agent? projectManager = null)
+{
+    public const int MaxFinalRounds = 2;
+
+    public WorktreeManager Manager { get; } = new(workspace, workflow);
+
+    // Why the project cannot be run, or null.
+    public string? Validate()
+    {
+        var p = board.Project;
+        if (string.IsNullOrWhiteSpace(requirements)) return "Enter the Requirements first.";
+        if (p.ArchitectId is null || !agents.ContainsKey(p.ArchitectId)) return "Choose the Architect.";
+        if (p.DeveloperIds.Count == 0 || p.DeveloperIds.Any(d => !agents.ContainsKey(d))) return "Choose at least one Developer.";
+        if (board.ReviewerAgentId is not { } reviewer || !agents.ContainsKey(reviewer)) return "Choose the Reviewer.";
+        if (p.DeveloperIds.Contains(p.ArchitectId) || p.DeveloperIds.Contains(reviewer) || reviewer == p.ArchitectId) return "The Architect, the Developers and the Reviewer must be different agents.";
+        return null;
+    }
+
+    // The Architect and the final reviewer only READ: whatever sandbox their node has, they run read-only here (the copy keeps everything else: instructions, model, MCP permissions).
+    private static string Cut(string? text, int max) => text is null ? "" : text.Length <= max ? text : text[..max] + "\n… (cut)";
+
+    public static string ArchitectPrompt(string requirements, IEnumerable<string> developerNames) =>
+        $"Requirements:\n{requirements.Trim()}\n\nYou are the Architect of this project. A team of developers ({string.Join(", ", developerNames)}) will build it in parallel, each task in a Git worktree of its own, and a Project Manager will turn your plan into tasks. " +
+        "Write the technical plan: the components and what each is responsible for, the interfaces and data between them, the order of the work and what can be done in parallel, the technologies, and the risks. " +
+        "Do not write the code and do not change any file: your answer is the plan.";
+
+    public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, string branch, string changes) =>
+        $"Requirements:\n{requirements.Trim()}\n\nFinal review of the integrated application. You are in a READ-ONLY checkout of the branch {branch}, which contains the work of every completed task merged together. " +
+        "Check it against EVERY requirement above: is everything that was asked there, does it fit together, is anything missing or broken? You cannot change any file.\n\n" +
+        "Tasks (all Completed):\n" + string.Join("\n", tasks.Select(t => $"- {t.Id}: {t.Title}")) +
+        $"\n\nWhat changed compared with the starting point (git diff --stat):\n{changes}\n\n" +
+        "Answer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what is missing or wrong, as concrete problems that could become tasks (required when not approved)\"}";
+
+    // Runs (or continues) the project from board.Project.Phase. The caller made board.Project.Status Running (BeginProject / ResumeProject).
+    public async Task<ProjectResult> RunAsync(StepCallbacks cb, ExecutionRecorder recorder, AgentSessions sessions, PauseControl? pause, CancellationToken ct)
+    {
+        var p = board.Project;
+        if (p.Status != ProjectStatus.Running) throw new InvalidOperationException("The project is not started.");
+        if (Validate() is { } invalid) throw new InvalidOperationException(invalid);
+        var steps = new AgentStepRunner(cb, recorder.Add, sessions, pause);
+        async Task Save() { save(board); if (cb.Changed is not null) await cb.Changed(); }
+        async Task<ProjectResult> End(ProjectStatus status, string? message)
+        {
+            (p.Status, p.Message) = (status, message);
+            if (status == ProjectStatus.Completed) (p.Phase, p.CompletedAt) = (ProjectPhase.Done, DateTime.UtcNow);
+            await Save();
+            return new ProjectResult(status, message);
+        }
+        var devs = p.DeveloperIds.Select(id => (id, agents[id].Name, agents[id].Instructions)).ToList();
+        var devSet = p.DeveloperIds.ToHashSet();
+
+        while (true)
+        {
+            if (ct.IsCancellationRequested) return await End(ProjectStatus.Stopped, "Stopped by the user.");
+            try { if (pause is not null) await pause.WaitAsync(ct); }      // Pause / budget between the phases
+            catch (OperationCanceledException) { return await End(ProjectStatus.Stopped, "Stopped by the user."); }
+
+            switch (p.Phase)
+            {
+                case ProjectPhase.Architect:
+                {
+                    if (p.Plan is null)
+                    {
+                        var id = p.ArchitectId!;
+                        var (plan, error, cancelled) = await steps.RunAsync(id, agents[id].AsReadOnly(),ArchitectPrompt(requirements, devs.Select(d => d.Name)), new StepInfo(null, "architect"), workspace, id, ct);
+                        if (cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
+                        if (error is not null) return await End(ProjectStatus.Failed, $"The Architect failed: {error}");
+                        if (string.IsNullOrWhiteSpace(plan)) return await End(ProjectStatus.Failed, "The Architect returned no plan.");
+                        p.Plan = Cut(ExecutionStore.Clean(plan.Trim()), TaskBoard.MaxPlanText);
+                    }
+                    p.Phase = ProjectPhase.Planning;
+                    await Save();
+                    break;
+                }
+                case ProjectPhase.Planning:
+                {
+                    var corrective = p.FinalRounds > 0;   // after a rejected final review: only the tasks that fix what it found
+                    var (id, architectName) = (p.ArchitectId!, agents[p.ArchitectId!].Name);
+                    var run = await ProjectManager.RunPlanAsync(steps, board, requirements, architectName, p.Plan, devs, devSet, corrective ? p.FinalFeedback : null, workspace, ct, save, projectManager);
+                    if (run.Cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
+                    if (run.Error is not null) return await End(ProjectStatus.Failed, run.Error);
+                    if (corrective && run.Outcome!.Created.Count == 0)
+                        return await End(ProjectStatus.NeedsAttention, $"The final review found problems, but the Project Manager planned no new task for them (they may already be tasks). Feedback: {Cut(p.FinalFeedback, 600)}");
+                    if (board.Count == 0) return await End(ProjectStatus.Failed, "The Project Manager planned no tasks.");
+                    p.PlanningDone = true;
+                    p.Phase = ProjectPhase.Execution;
+                    await Save();
+                    break;
+                }
+                case ProjectPhase.Execution:
+                {
+                    if (board.Tasks.Any(t => t.State != TaskState.Completed))
+                    {
+                        board.SetIsolation(true, board.ParallelTasks);   // a project always works in worktrees: nothing touches the user's branch before the approval
+                        var runner = new TaskRunner(board, agents, requirements, workspace, save, Manager);
+                        if (runner.Validate() is { } cannot)
+                        {
+                            var blocked = board.Tasks.Count(t => t.State == TaskState.Blocked);
+                            return await End(ProjectStatus.NeedsAttention, blocked > 0 ? $"{blocked} task(s) are Blocked: fix them on the Task Board (or move them back to Pending) and continue. {cannot}" : cannot);
+                        }
+                        var summary = await runner.RunAsync(cb.Report ?? ((_, _, _) => Task.CompletedTask), cb.Changed ?? (() => Task.CompletedTask), recorder, sessions, pause, cb.ToolActivity, cb.AgentActivity, ct);
+                        if (summary.Error is not null) return await End(ProjectStatus.Failed, summary.Error);
+                        if (summary.Stopped is not null) return await End(ProjectStatus.Stopped, summary.Stopped);
+                        if (board.Tasks.Any(t => t.State != TaskState.Completed))
+                        {
+                            var open = board.Tasks.Where(t => t.State != TaskState.Completed).Take(8).Select(t => $"{t.Id} ({TaskBoard.StateLabel(t.State)})");
+                            return await End(ProjectStatus.NeedsAttention, $"Not every task is Completed: {string.Join(", ", open)}. {string.Join("; ", summary.Waits)}".Trim());
+                        }
+                    }
+                    p.Phase = ProjectPhase.FinalReview;
+                    await Save();
+                    break;
+                }
+                case ProjectPhase.FinalReview:
+                {
+                    if (board.IntegrationBranch is not { } branch || board.IntegrationPath is not { } path || board.BaseCommit is not { } baseCommit)
+                        return await End(ProjectStatus.Failed, "There is no integration branch: the tasks did not run in worktrees.");
+                    if (await Manager.ValidateAsync(path, branch, ct) is { } bad) return await End(ProjectStatus.Failed, $"The integration worktree is not usable: {bad}");
+                    var changes = await Manager.DiffStatAsync(path, baseCommit, branch, ct);
+                    var reviewerId = board.ReviewerAgentId!;
+                    var prompt = FinalPrompt(requirements, board.Tasks, branch, changes);
+                    var info = new StepInfo(null, "final-review", null, output => (ReviewDecision.TryParse(output, out var d, out _) ? (d!.Approved ? "final review: approved" : "final review: sent back") : "final review: no valid decision", null));
+                    var (output, error, cancelled) = await steps.RunAsync(reviewerId, agents[reviewerId].AsReadOnly(),prompt, info, path, reviewerId + "/final", ct);
+                    if (cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
+                    if (error is not null) return await End(ProjectStatus.Failed, $"The final review failed: {error}");
+                    if (!ReviewDecision.TryParse(output!, out var decision, out var problem)) return await End(ProjectStatus.Failed, $"The final review did not answer with a valid decision ({problem}).");
+                    if (decision!.Approved)
+                    {
+                        p.FinalFeedback = null;
+                        return await End(ProjectStatus.Completed, null);
+                    }
+                    p.FinalFeedback = Cut(string.IsNullOrWhiteSpace(decision.Feedback) ? "The final review gave no feedback." : decision.Feedback.Trim(), TaskBoard.MaxFeedback);
+                    if (p.FinalRounds >= MaxFinalRounds)
+                        return await End(ProjectStatus.NeedsAttention, $"The final review still found problems after {p.FinalRounds} correction round(s): {Cut(p.FinalFeedback, 600)}");
+                    p.FinalRounds++;
+                    p.Phase = ProjectPhase.Planning;
+                    await Save();
+                    break;
+                }
+                default:
+                    return await End(ProjectStatus.Failed, "The project is in no phase.");
+            }
+        }
+    }
+
+    // What an approval would bring into the user's branch (a preview for the confirmation), or why it cannot be done now.
+    public async Task<(string? Error, string Summary)> PreviewAsync(CancellationToken ct)
+    {
+        var p = board.Project;
+        if (p.Status != ProjectStatus.Completed || p.IntegratedCommit is not null || p.TargetBranch is null || board.IntegrationBranch is null) return ("The project is not waiting for an approval.", "");
+        return await Manager.PreviewIntoUserBranchAsync(board.IntegrationBranch, p.TargetBranch, ct);
+    }
+
+    // The ONE place where the user's branch is written, and only after an explicit approval: merges the integration branch into the branch the project was
+    // started on (no fast-forward, no push). It refuses unless the workspace is on that branch with nothing uncommitted; a conflict is aborted and nothing changes.
+    public async Task<IntegrationResult> ApproveAsync(CancellationToken ct)
+    {
+        var p = board.Project;
+        if (p.Status != ProjectStatus.Completed || p.IntegratedCommit is not null || p.TargetBranch is null || board.IntegrationBranch is null || board.IntegrationPath is null)
+            return new IntegrationResult(false, null, [], "The project is not waiting for an approval.");
+        var result = await Manager.MergeIntoUserBranchAsync(board.IntegrationBranch, board.IntegrationPath, p.TargetBranch, $"Integrate project '{workflow}' (AI Orchestrator)", ct);
+        if (result.Ok)
+        {
+            (p.IntegratedCommit, p.IntegratedAt) = (result.Commit, DateTime.UtcNow);
+            save(board);
+        }
+        return result;
+    }
+}

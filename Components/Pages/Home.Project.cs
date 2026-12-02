@@ -1,0 +1,207 @@
+using Microsoft.AspNetCore.Components;
+
+namespace AIOrchestrator.Components.Pages;
+
+// The autonomous development team (see ProjectDirector.cs): choose an Architect, Developers and a Reviewer, press Start Project, and follow the phases. It runs on the
+// Task Board's execution (RunExecutionAsync): the same pause / budget / stop controls, history record, sessions and usage as the manual runs. When it is Completed the
+// work waits on the integration branch for an explicit human approval before anything is merged into the user's own branch. Nothing is ever pushed.
+public partial class Home
+{
+    private bool projOpen;
+    private string pjArchitect = "", pjReviewer = "";
+    private HashSet<string> pjDevs = [];
+    private string? projNotice;
+    private bool projNoticeIsError, projConfirmApprove, projConfirmReset, projBusy;
+    private GitInfo? projGit;
+    private string? projPreview, projPreviewError;
+
+    private ProjectInfo? Proj => board?.Project;
+
+    private void OpenProject()
+    {
+        (projOpen, taskOpen, formOpen, mcpOpen, histOpen, limOpen, wsOpen, wfDialog) = (true, false, false, false, false, false, false, WfDialog.None);
+        (projNotice, projNoticeIsError, projConfirmApprove, projConfirmReset, projPreview, projPreviewError, projGit) = (null, false, false, false, null, null, null);
+        LoadBoard();
+        if (board is not null) (pjArchitect, pjReviewer, pjDevs) = (board.Project.ArchitectId ?? "", board.ReviewerAgentId ?? "", [.. board.Project.DeveloperIds]);
+        _ = RefreshProjectGitAsync();
+        _ = LoadPreviewAsync();
+    }
+
+    private void CloseProject() => (projOpen, projConfirmApprove, projConfirmReset) = (false, false, false);
+
+    private async Task RefreshProjectGitAsync()
+    {
+        if (workspace is null) { projGit = null; return; }
+        var folder = workspace;
+        try { var info = await GitCli.InspectAsync(folder); if (folder == workspace) projGit = info; }
+        catch (Exception ex) { projGit = new GitInfo(false, false, null, null, 0, ex.Message); }
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task LoadPreviewAsync()
+    {
+        if (board is not { Project: { Status: ProjectStatus.Completed, IntegratedCommit: null } } || workspace is null || wfName is null) { (projPreview, projPreviewError) = (null, null); return; }
+        try { (projPreviewError, projPreview) = await NewDirector().PreviewAsync(CancellationToken.None); }
+        catch (Exception ex) { (projPreviewError, projPreview) = (ex.Message, null); }
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private ProjectDirector NewDirector() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save);
+
+    // ---- the team -----------------------------------------------------------------------------------------------------------------------
+
+    private bool TeamEditable => !running && board is { Project.Status: ProjectStatus.Idle };
+
+    private void SetArchitect(ChangeEventArgs e) { pjArchitect = e.Value?.ToString() ?? ""; SaveTeam(); }
+    private void SetProjectReviewer(ChangeEventArgs e) { pjReviewer = e.Value?.ToString() ?? ""; SaveTeam(); }
+    private void ToggleDeveloper(string id, bool on) { if (on) pjDevs.Add(id); else pjDevs.Remove(id); SaveTeam(); }
+
+    // The team is saved with the board as soon as it is complete and valid (three different roles); until then the hint says what is missing.
+    private void SaveTeam()
+    {
+        if (!TeamEditable || board is null) return;
+        var error = board.SetTeam(pjArchitect.Length == 0 ? null : pjArchitect, pjDevs, pjReviewer.Length == 0 ? null : pjReviewer, AgentIds);
+        (projNotice, projNoticeIsError) = (error, false);
+        if (error is not null) return;
+        try { TaskStore.Save(board); projNotice = null; }
+        catch (Exception ex) { (projNotice, projNoticeIsError) = ($"Could not save the team: {ex.Message}", true); LoadBoard(); }
+    }
+
+    // Developers that cannot change files: they would "complete" tasks without writing anything.
+    private IEnumerable<string> ReadOnlyDevelopers => nodes.Where(n => pjDevs.Contains(n.Id) && n.Agent.Sandbox == SandboxMode.ReadOnly).Select(n => n.Agent.Name);
+
+    // ---- start / continue / reset -------------------------------------------------------------------------------------------------
+
+    // Why the project cannot be started or continued now, or null.
+    private string? ProjectBlocker()
+    {
+        if (running) return "Another run is in progress.";
+        if (board is null) return wfName is null ? "Save the workflow first: a project belongs to a saved workflow." : "The task board is not available.";
+        if (string.IsNullOrWhiteSpace(requirements)) return "Enter the Requirements first (they are the project).";
+        if (workspace is null) return "A project needs a Project Workspace that is a Git repository.";
+        if (WorkspaceBlocker() is { } workspaceProblem) return workspaceProblem;
+        if (projGit is { Problem: { } gitProblem }) return gitProblem;
+        if (projGit is { IsRepo: true, Branch: null }) return "The workspace is on a detached HEAD: check out a branch first.";
+        if (board.Project.Status == ProjectStatus.Completed) return board.Project.IntegratedCommit is null ? "The project is completed: approve its integration below, or reset it." : "The project is completed and integrated: reset it to start another.";
+        return NewDirector().Validate();
+    }
+
+    private async Task StartProjectAsync()
+    {
+        if (ProjectBlocker() is not null || board!.Project.Status != ProjectStatus.Idle) return;
+        var info = await GitCli.InspectAsync(workspace!);
+        if (info.Problem is not null || info.Branch is null) { (projNotice, projNoticeIsError) = (info.Problem ?? "The workspace is on a detached HEAD: check out a branch first.", true); return; }
+        if (board.BeginProject(info.Branch, info.Head!) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (!TrySaveBoard()) return;
+        await RunProjectAsync();
+    }
+
+    private async Task ContinueProjectAsync()
+    {
+        if (ProjectBlocker() is not null || board!.ResumeProject() is not null) return;
+        if (!TrySaveBoard()) return;
+        await RunProjectAsync();
+    }
+
+    private bool TrySaveBoard()
+    {
+        try { TaskStore.Save(board!); return true; }
+        catch (Exception ex) { (projNotice, projNoticeIsError) = ($"Could not save: {ex.Message}", true); LoadBoard(); return false; }
+    }
+
+    private async Task RunProjectAsync()
+    {
+        (projNotice, projConfirmApprove, projConfirmReset) = (null, false, false);
+        await RunExecutionAsync("Project…", async (ctx, cb, pause, ct) =>
+        {
+            ProjectResult result;
+            try { result = await NewDirector().RunAsync(cb, ctx.Recorder, ctx.Sessions, pause, ct); }
+            catch (Exception ex) when (board is { Project.Status: ProjectStatus.Running })
+            {
+                (board.Project.Status, board.Project.Message) = (ProjectStatus.Failed, ex.Message); // never left "Running" when nothing runs
+                TaskStore.Save(board);
+                throw;
+            }
+            var report = new List<string> { $"Project {result.Status}." + (result.Message is null ? "" : " " + result.Message) };
+            return new ExecutionOutcome(report, result.Status is ProjectStatus.Failed or ProjectStatus.NeedsAttention ? result.Message : null);
+        });
+        await LoadPreviewAsync();
+    }
+
+    private void RequestReset() => projConfirmReset = true;
+
+    private void ResetProject()
+    {
+        if (running || board is null || board.Project.Status == ProjectStatus.Running) return;
+        board.ResetProject();
+        taskCtx = null;                 // a new project is a new execution (history record, usage, budget)
+        (projPreview, projPreviewError, projConfirmReset, projConfirmApprove) = (null, null, false, false);
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = ("The project was reset: the team and the tasks stay on the board; the integration branch and worktrees are not touched.", false);
+    }
+
+    // ---- the approval ---------------------------------------------------------------------------------------------------------------
+
+    private void RequestApprove() => projConfirmApprove = true;
+    private void CancelApprove() => projConfirmApprove = false;
+
+    // The only thing in the app that writes to the user's own branch, and only from this explicit confirmation. Never pushes.
+    private async Task ApproveIntegrationAsync()
+    {
+        if (running || projBusy || board is not { Project: { Status: ProjectStatus.Completed, IntegratedCommit: null } } || !projConfirmApprove) return;
+        projBusy = true;
+        projNotice = null;
+        try
+        {
+            var target = board.Project.TargetBranch;
+            var result = await NewDirector().ApproveAsync(CancellationToken.None);
+            if (result.Ok)
+            {
+                (projNotice, projNoticeIsError) = ($"Integrated into {target} (merge commit {Short(result.Commit)}). Nothing was pushed.", false);
+                if (taskCtx is { } ctx)
+                {
+                    ctx.Recorder.BeginAnotherRun(); // the time spent waiting for the approval is not part of the execution
+                    ctx.Recorder.Add(new StepRecord { Type = "integration", NodeId = "git", Name = "Approved integration", StartedAt = DateTime.UtcNow, TaskPhase = "approve", Decision = $"merged into {target} ({Short(result.Commit)}) after the user's approval" });
+                    SaveHistory(ctx.Recorder, null);
+                }
+            }
+            else
+            {
+                projNoticeIsError = true;
+                projNotice = result.Conflicts.Count > 0 ? $"Merge conflict in {string.Join(", ", result.Conflicts.Take(6))}: it was aborted and nothing was changed. Resolve it yourself (the work is on {board.IntegrationBranch}) or change your branch, then approve again." : result.Error;
+            }
+        }
+        catch (Exception ex)
+        {
+            (projNotice, projNoticeIsError) = ($"Could not integrate: {ex.Message}", true);
+        }
+        finally
+        {
+            (projBusy, projConfirmApprove) = (false, false);
+            (projPreview, projPreviewError) = (null, null);
+        }
+    }
+
+    // ---- what the panel shows -----------------------------------------------------------------------------------------------------
+
+    private static readonly (ProjectPhase Phase, string Label)[] ProjectPhases =
+        [(ProjectPhase.Architect, "Architect"), (ProjectPhase.Planning, "Project Manager"), (ProjectPhase.Execution, "Tasks"), (ProjectPhase.FinalReview, "Final review")];
+
+    // done | current | stopped | failed | attention | pending (for the phase tracker)
+    private string PhaseState(ProjectPhase phase)
+    {
+        var p = Proj;
+        if (p is null || p.Status == ProjectStatus.Idle) return "pending";
+        if (p.Status == ProjectStatus.Completed || p.Phase == ProjectPhase.Done || p.Phase > phase) return "done";
+        if (p.Phase < phase) return "pending";
+        return p.Status switch { ProjectStatus.Running => "current", ProjectStatus.Stopped => "stopped", ProjectStatus.Failed => "failed", _ => "attention" };
+    }
+
+    private string ApprovalState => Proj switch
+    {
+        { Status: ProjectStatus.Completed, IntegratedCommit: not null } => "done",
+        { Status: ProjectStatus.Completed } => "current",
+        _ => "pending",
+    };
+
+    private (int Done, int Total) TaskProgress => board is null ? (0, 0) : (board.Tasks.Count(t => t.State == TaskState.Completed), board.Count);
+}

@@ -8,7 +8,8 @@ using System.Text.RegularExpressions;
 // merged, one task at a time, into a dedicated INTEGRATION branch (which has its own worktree); a task is Completed only after that merge
 // succeeded. What this code will never do:
 //   - merge into, check out, reset or otherwise change the branch or the working tree of the Project Workspace (it only reads it, and adds
-//     the aio/... branches and the worktrees, which live in a folder next to the workspace),
+//     the aio/... branches and the worktrees, which live in a folder next to the workspace) - EXCEPT the one merge a person approves
+//     explicitly at the end of an autonomous project (MergeIntoUserBranchAsync), which refuses unless the workspace is clean and on the right branch,
 //   - push, fetch or talk to any remote,
 //   - delete a branch, or remove / reset / clean / force anything that has uncommitted work (a worktree is only ever removed by the plain
 //     `git worktree remove`, which refuses when there is anything uncommitted, and only when the user asks),
@@ -242,6 +243,53 @@ public sealed class WorktreeManager
         var abort = await GitCli.RunAsync(integrationPath, ct, "merge", "--abort");
         var after = await GitCli.RunAsync(integrationPath, ct, "status", "--porcelain");
         if (!abort.Ok || after.Out.Trim().Length > 0) return new(false, null, conflicts, $"The merge could not be aborted cleanly in {integrationPath}: {abort.Message}");
+        return new(false, null, conflicts, conflicts.Count == 0 ? $"git merge failed: {merge.Message}" : null);
+    }
+
+    // ---- the user's own branch: only after an explicit approval (see ProjectDirector.ApproveAsync) ----------------------------------------------------
+
+    // The conditions for merging into the user's branch; null = they hold. The workspace must be on <targetBranch>, with nothing uncommitted and no merge
+    // in progress, and the integration worktree must be valid and fully committed.
+    private async Task<string?> CheckUserBranchAsync(string integrationBranch, string integrationPath, string targetBranch, CancellationToken ct)
+    {
+        var info = await GitCli.InspectAsync(Workspace, ct);
+        if (info.Problem is not null) return info.Problem;
+        if (info.Branch != targetBranch) return $"The workspace is on {info.Branch ?? "a detached HEAD"}, but the project was made for {targetBranch}: switch back to {targetBranch} first (nothing was changed).";
+        if (info.Uncommitted > 0) return $"The workspace has {info.Uncommitted} uncommitted file(s): commit or stash them first, so that nothing of yours is touched (nothing was changed).";
+        if ((await GitCli.RunAsync(Workspace, ct, "rev-parse", "-q", "--verify", "MERGE_HEAD")).Ok) return "A merge is already in progress in the workspace: finish or abort it first.";
+        if (!(await GitCli.RunAsync(Workspace, ct, "show-ref", "--verify", "--quiet", "refs/heads/" + integrationBranch)).Ok) return $"The integration branch {integrationBranch} does not exist.";
+        if (await ValidateAsync(integrationPath, integrationBranch, ct) is { } invalid) return invalid;
+        var dirty = await GitCli.RunAsync(integrationPath, ct, "status", "--porcelain");
+        if (!dirty.Ok || dirty.Out.Trim().Length > 0) return "The integration worktree has uncommitted changes: they would not be part of the merge.";
+        return null;
+    }
+
+    // What the approval would bring into the user's branch: the commits and the changed files (read-only).
+    public async Task<(string? Error, string Summary)> PreviewIntoUserBranchAsync(string integrationBranch, string targetBranch, CancellationToken ct)
+    {
+        var info = await GitCli.InspectAsync(Workspace, ct);
+        if (info.Problem is not null) return (info.Problem, "");
+        var count = await GitCli.RunAsync(Workspace, ct, "rev-list", "--count", $"{targetBranch}..{integrationBranch}");
+        var stat = await GitCli.RunAsync(Workspace, ct, "diff", "--stat", $"{targetBranch}...{integrationBranch}");
+        if (!count.Ok || !stat.Ok) return ($"Could not compare {targetBranch} with {integrationBranch}: {(count.Ok ? stat.Message : count.Message)}", "");
+        var text = stat.Out.Trim();
+        return (null, $"{count.Out.Trim()} commit(s) from {integrationBranch} would be merged into {targetBranch}:\n{(text.Length == 0 ? "(no file changed)" : text.Length <= 3000 ? text : text[..3000] + "\n… (cut)")}");
+    }
+
+    // Merges the integration branch into the user's branch (a merge commit, no fast-forward). Never pushes. A conflict is aborted and the workspace is left as it was.
+    public async Task<IntegrationResult> MergeIntoUserBranchAsync(string integrationBranch, string integrationPath, string targetBranch, string message, CancellationToken ct)
+    {
+        if (await CheckUserBranchAsync(integrationBranch, integrationPath, targetBranch, ct) is { } problem) return new(false, null, [], problem);
+        var merge = await GitCli.RunAsync(Workspace, ct, "merge", "--no-ff", "--no-edit", "-m", OneLine(message), integrationBranch);
+        if (merge.Ok)
+        {
+            var head = await GitCli.RunAsync(Workspace, ct, "rev-parse", "HEAD");
+            return new(true, head.Out.Trim(), [], null);
+        }
+        var conflicts = (await GitCli.RunAsync(Workspace, ct, "diff", "--name-only", "--diff-filter=U")).Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+        var abort = await GitCli.RunAsync(Workspace, ct, "merge", "--abort");
+        var after = await GitCli.RunAsync(Workspace, ct, "status", "--porcelain");
+        if (!abort.Ok || after.Out.Trim().Length > 0) return new(false, null, conflicts, $"The merge could not be aborted cleanly in the workspace: {abort.Message}");
         return new(false, null, conflicts, conflicts.Count == 0 ? $"git merge failed: {merge.Message}" : null);
     }
 

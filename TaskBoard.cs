@@ -17,6 +17,30 @@ public enum TaskPriority { Low, Medium, High, Critical }
 // Worktree isolation (see GitWorktrees.cs): where a task is on its way into the integration branch.
 public enum TaskIntegration { None, Approved, Merged, Conflict }
 
+// The autonomous development team mode (see ProjectDirector.cs): where the project is, and the team that was chosen for it. Saved with the board, so a stopped or
+// failed project can be continued and nothing that was done (the Architect's plan, the planning, the completed tasks) is done twice.
+public enum ProjectPhase { None, Architect, Planning, Execution, FinalReview, Done }
+public enum ProjectStatus { Idle, Running, Stopped, Failed, NeedsAttention, Completed }
+
+public sealed class ProjectInfo
+{
+    public ProjectStatus Status { get; set; }
+    public ProjectPhase Phase { get; set; }
+    public string? ArchitectId { get; set; }                       // the team: stable agent ids of the canvas
+    public List<string> DeveloperIds { get; set; } = [];
+    public string? Plan { get; set; }                              // the Architect's plan (given to the Project Manager); present = the Architect phase is done
+    public bool PlanningDone { get; set; }                         // the Project Manager has planned: it is not asked again (only for the final review's corrections)
+    public int FinalRounds { get; set; }                           // how many times the final review sent the project back for corrections
+    public string? FinalFeedback { get; set; }                     // the final review's latest feedback
+    public string? Message { get; set; }                           // why the project stopped, failed or needs attention
+    public string? TargetBranch { get; set; }                      // the user's branch when the project started: the only branch that can receive the integration, after approval
+    public string? TargetCommit { get; set; }
+    public DateTime? StartedAt { get; set; }
+    public DateTime? CompletedAt { get; set; }                     // all tasks done and the final review succeeded
+    public string? IntegratedCommit { get; set; }                  // the merge commit in the user's branch, after the explicit approval
+    public DateTime? IntegratedAt { get; set; }
+}
+
 public sealed class TaskItem
 {
     public string Id { get; set; } = "";                          // task-N: stable, never reused after a deletion
@@ -48,6 +72,7 @@ public sealed record TaskInput(string Title, string Description, TaskPriority Pr
 
 public sealed class TaskBoard
 {
+    public const int MaxDevelopers = 20, MaxPlanText = 30_000;
     public const int MaxTasks = 500, MaxTitle = 120, MaxDescription = 5_000, MaxCriteria = 20, MaxCriterion = 500, MaxDependencies = 50;
     public const int MaxResult = 20_000, MaxFeedback = 5_000, MaxNote = 1_000, DefaultReviewRounds = 3, MaxReviewRoundsLimit = 5;
 
@@ -63,6 +88,7 @@ public sealed class TaskBoard
     public const int MaxParallelTasks = 3;
     public bool UseWorktrees { get; private set; }
     public int ParallelTasks { get; private set; } = MaxParallelTasks;      // how many independent tasks may run at once (worktree mode only)
+    public ProjectInfo Project { get; private set; } = new();               // the autonomous project: team, phase and status (Idle when there is none)
     public string? IntegrationBranch { get; private set; }                  // aio/<workflow>/integration: approved tasks are merged here, never into the workspace's own branch
     public string? IntegrationPath { get; private set; }
     public string? BaseBranch { get; private set; }                         // the branch of the workspace when the integration branch was made (information only)
@@ -204,6 +230,8 @@ public sealed class TaskBoard
         var keep = existingAgents.ToHashSet();
         var changed = 0;
         if (ReviewerAgentId is not null && !keep.Contains(ReviewerAgentId)) (ReviewerAgentId, changed) = (null, changed + 1);
+        if (Project.ArchitectId is not null && !keep.Contains(Project.ArchitectId)) (Project.ArchitectId, changed) = (null, changed + 1);
+        changed += Project.DeveloperIds.RemoveAll(d => !keep.Contains(d));
         foreach (var t in tasks.Where(t => t.AssignedAgentId is not null && !keep.Contains(t.AssignedAgentId)))
             (t.AssignedAgentId, t.UpdatedAt, changed) = (null, DateTime.UtcNow, changed + 1);
         return changed;
@@ -234,6 +262,49 @@ public sealed class TaskBoard
     {
         if (!IntegrationBranchPattern.IsMatch(branch) || !GoodPath(path) || !CommitPattern.IsMatch(baseCommit)) throw new InvalidOperationException("Invalid integration data.");
         (IntegrationBranch, IntegrationPath, BaseCommit, BaseBranch) = (branch, path, baseCommit, baseBranch is not null && BaseBranchPattern.IsMatch(baseBranch) ? baseBranch : null);
+    }
+
+    // The team of the autonomous project: one Architect, one or more Developers and one Reviewer, all different agents of the workflow. Nothing changes on an error.
+    public string? SetTeam(string? architect, IEnumerable<string> developers, string? reviewer, IReadOnlySet<string> known)
+    {
+        var devs = developers.Distinct().ToList();
+        if (architect is null || !AgentIdPattern.IsMatch(architect) || !known.Contains(architect)) return "Choose the Architect.";
+        if (reviewer is null || !AgentIdPattern.IsMatch(reviewer) || !known.Contains(reviewer)) return "Choose the Reviewer.";
+        if (devs.Count == 0) return "Choose at least one Developer.";
+        if (devs.Count > MaxDevelopers || devs.Any(d => !AgentIdPattern.IsMatch(d) || !known.Contains(d))) return "A Developer is not an agent of this workflow.";
+        if (devs.Contains(architect) || devs.Contains(reviewer) || architect == reviewer) return "The Architect, the Developers and the Reviewer must be different agents.";
+        var oldReviewer = ReviewerAgentId;
+        if (tasks.Find(t => t.AssignedAgentId == reviewer) is { } assigned && oldReviewer != reviewer) return $"{assigned.Id} is assigned to {reviewer}: the reviewer cannot also be assigned tasks.";
+        ReviewerAgentId = reviewer;
+        (Project.ArchitectId, Project.DeveloperIds) = (architect, devs);
+        return null;
+    }
+
+    // A new project: it starts at the Architect. Only from Idle (a project that is running, stopped or finished is continued or reset, never started twice).
+    public string? BeginProject(string targetBranch, string targetCommit)
+    {
+        if (Project.Status != ProjectStatus.Idle) return "A project is already in progress or finished: continue it, or reset it first.";
+        if (!BaseBranchPattern.IsMatch(targetBranch) || !CommitPattern.IsMatch(targetCommit)) return "Invalid branch or commit.";
+        var team = (Project.ArchitectId, Project.DeveloperIds);
+        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit };
+        (Project.ArchitectId, Project.DeveloperIds) = team;
+        return null;
+    }
+
+    // A stopped, failed or "needs attention" project goes on from where it was (nothing that is done is done again).
+    public string? ResumeProject()
+    {
+        if (Project.Status is not (ProjectStatus.Stopped or ProjectStatus.Failed or ProjectStatus.NeedsAttention)) return "There is no project to continue.";
+        (Project.Status, Project.Message) = (ProjectStatus.Running, null);
+        return null;
+    }
+
+    // Back to "no project": the team stays selected, the tasks stay on the board.
+    public void ResetProject()
+    {
+        var team = (Project.ArchitectId, Project.DeveloperIds);
+        Project = new ProjectInfo();
+        (Project.ArchitectId, Project.DeveloperIds) = team;
     }
 
     public string? SetMaxReviewRounds(int rounds)
@@ -366,7 +437,7 @@ public sealed class TaskBoard
         var old = Parse(json, Workflow, Workspace);
         tasks.Clear();
         tasks.AddRange(old.tasks);
-        (NextNumber, ReviewerAgentId, MaxReviewRounds) = (old.NextNumber, old.ReviewerAgentId, old.MaxReviewRounds);
+        (NextNumber, ReviewerAgentId, MaxReviewRounds, Project) = (old.NextNumber, old.ReviewerAgentId, old.MaxReviewRounds, old.Project);
         (UseWorktrees, ParallelTasks, IntegrationBranch, IntegrationPath, BaseBranch, BaseCommit) = (old.UseWorktrees, old.ParallelTasks, old.IntegrationBranch, old.IntegrationPath, old.BaseBranch, old.BaseCommit);
     }
 
@@ -390,6 +461,7 @@ public sealed class TaskBoard
         public string? IntegrationPath { get; set; }
         public string? BaseBranch { get; set; }
         public string? BaseCommit { get; set; }
+        public ProjectInfo? Project { get; set; }
         public List<TaskItem>? Tasks { get; set; }
     }
 
@@ -403,7 +475,7 @@ public sealed class TaskBoard
     private static readonly JsonSerializerOptions ReadOptions = new() { PropertyNameCaseInsensitive = true, Converters = { new JsonStringEnumConverter() } };
 
     public string ToJson() => JsonSerializer.Serialize(new BoardFile { Workflow = Workflow, Workspace = Workspace, NextNumber = NextNumber, ReviewerAgentId = ReviewerAgentId, MaxReviewRounds = MaxReviewRounds,
-        UseWorktrees = UseWorktrees, ParallelTasks = ParallelTasks, IntegrationBranch = IntegrationBranch, IntegrationPath = IntegrationPath, BaseBranch = BaseBranch, BaseCommit = BaseCommit, Tasks = tasks }, WriteOptions);
+        UseWorktrees = UseWorktrees, ParallelTasks = ParallelTasks, IntegrationBranch = IntegrationBranch, IntegrationPath = IntegrationPath, BaseBranch = BaseBranch, BaseCommit = BaseCommit, Project = Project, Tasks = tasks }, WriteOptions);
 
     // Reads and VALIDATES a stored board (untrusted input): it must belong to this workflow + workspace, and every task and
     // dependency must be valid, without circles. Throws InvalidDataException with a readable reason.
@@ -452,8 +524,16 @@ public sealed class TaskBoard
         if ((file.IntegrationBranch is not null && !IntegrationBranchPattern.IsMatch(file.IntegrationBranch)) || (file.IntegrationPath is not null && !GoodPath(file.IntegrationPath))
             || (file.BaseCommit is not null && !CommitPattern.IsMatch(file.BaseCommit)) || (file.BaseBranch is not null && !BaseBranchPattern.IsMatch(file.BaseBranch)))
             throw Bad("the integration data is invalid.");
+        var project = file.Project ?? new ProjectInfo();
+        if (!Enum.IsDefined(project.Status) || !Enum.IsDefined(project.Phase) || project.FinalRounds is < 0 or > 10 || (project.Plan?.Length ?? 0) > MaxPlanText + 20 || (project.FinalFeedback?.Length ?? 0) > MaxFeedback + 20
+            || (project.Message?.Length ?? 0) > MaxNote + 20 || (project.ArchitectId is not null && !AgentIdPattern.IsMatch(project.ArchitectId)) || (project.TargetBranch is not null && !BaseBranchPattern.IsMatch(project.TargetBranch))
+            || (project.TargetCommit is not null && !CommitPattern.IsMatch(project.TargetCommit)) || (project.IntegratedCommit is not null && !CommitPattern.IsMatch(project.IntegratedCommit)))
+            throw Bad("the project data is invalid.");
+        project.DeveloperIds ??= [];
+        if (project.DeveloperIds.Count > MaxDevelopers || project.DeveloperIds.Any(d => d is null || !AgentIdPattern.IsMatch(d)) || project.DeveloperIds.Distinct().Count() != project.DeveloperIds.Count) throw Bad("the project's developers are invalid.");
         var board = new TaskBoard(workflow, workspace)
         {
+            Project = project,
             NextNumber = file.NextNumber, ReviewerAgentId = file.ReviewerAgentId, MaxReviewRounds = file.MaxReviewRounds,
             UseWorktrees = file.UseWorktrees, ParallelTasks = file.ParallelTasks, IntegrationBranch = file.IntegrationBranch, IntegrationPath = file.IntegrationPath, BaseBranch = file.BaseBranch, BaseCommit = file.BaseCommit,
         };
@@ -505,7 +585,10 @@ public static class TaskStore
             try
             {
                 if (new FileInfo(path).Length > MaxFileBytes) throw new InvalidDataException("the file is too large.");
-                return TaskBoard.Parse(File.ReadAllText(path, Encoding.UTF8), workflow, workspace);
+                var board = TaskBoard.Parse(File.ReadAllText(path, Encoding.UTF8), workflow, workspace);
+                // a project that was "Running" when the application ended is not running any more: it can be continued
+                if (board.Project.Status == ProjectStatus.Running) (board.Project.Status, board.Project.Message) = (ProjectStatus.Stopped, "The application was closed while the project was running.");
+                return board;
             }
             catch (InvalidDataException ex)
             {
