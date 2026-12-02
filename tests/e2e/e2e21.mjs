@@ -38,6 +38,8 @@ import os from "node:os";
 import path from "node:path";
 const LOG = process.env.STUBLOG, WDIR = process.env.AIORCHESTRATOR_WORKFLOWS, WLOG = process.env.STUBWRITELOG, WS = process.env.AIORCHESTRATOR_WSROOT;
 const SCRATCH = path.dirname(WS), PROJECT = process.env.AIO_APP_DIR;
+// the folder the app runs from (bin/<configuration>/net10.0). The repository folder (PROJECT) contains it AND the test data folders (tests/.work).
+const PROGRAM = process.env.AIO_APP_BIN ?? path.join(PROJECT, "bin", "Release", "net10.0");
 const seq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const calls = () => (fs.existsSync(LOG) ? fs.readFileSync(LOG, "utf8") : "").split("===CALL===").slice(1).map(s => s.replace(/^\r?\n/, ""));
 const resetLogs = () => { fs.rmSync(LOG, { force: true }); fs.rmSync(WLOG, { force: true }); };
@@ -115,7 +117,8 @@ const bad = [
   ["the user profile (it contains the Codex login)", HOME, /Codex configuration and login/],
   ["the Codex folder itself", path.join(HOME, ".codex"), /Codex configuration and login/], ["inside the Codex folder", path.join(HOME, ".codex", "x"), /Codex configuration and login/],
   ["a parent of the app's data folders", SCRATCH, /own data/], ["the app's workflow folder", WDIR, /own data/],
-  ["the app's program folder", PROJECT, /own program folder/], ["a parent of it", path.dirname(PROJECT), /own program folder/],
+  ["the app's program folder", PROGRAM, /own program folder/], ["a parent of it", path.dirname(PROGRAM), /own program folder/], ["a folder inside it", path.join(PROGRAM, "sub"), /own program folder/],
+  ["the app's source folder (it contains the program and the test data)", PROJECT, /own data|own program folder/], ["a parent of the source folder", path.dirname(PROJECT), /own data|own program folder/],
 ];
 await wsOpen();
 check("panel: Set is disabled while the field is empty, explains the scope", (await ev(`document.querySelector('.ws-set').disabled`)) && /Workspace-write/.test(await ev(`document.querySelector('.ws-panel').innerText`)));

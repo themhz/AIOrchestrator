@@ -35,22 +35,44 @@ public partial class Home
     // budget limit and running time. The runs that were in progress when the application stopped are recorded as Interrupted with UNKNOWN usage (never as zero),
     // and accounted for exactly once: they are saved as ordinary steps before the board is updated, so a second restart does not count them again.
     // Codex sessions are not restored (the next runs start new ones).
+    // The same for the board's manual execution (Run tasks, Generate tasks): the cost of the manual planning, which has history records of its own, is found
+    // again through their CountsFor link - also when the tasks have not run yet - and counts for the budget again, exactly once.
     private TaskExecution? TryRestoreExecution()
     {
-        if (board?.Project is not { ExecutionId: { } id, Status: not ProjectStatus.Idle } || wfName is null) return null;
-        ExecutionRecord record;
+        if (board is null || wfName is null) return null;
+        var project = board.Project is { Status: not ProjectStatus.Idle, ExecutionId: not null };
+        var id = project ? board.Project.ExecutionId! : board.ExecutionId;
+        if (id is null) return null;
+        var cleanRequirements = ExecutionStore.Clean(requirements) ?? "";
+        var planningRecords = ExecutionRecorder.CountingFor(id).Where(r => r.Workflow == wfName && r.Requirements == cleanRequirements).ToList();
+        var planning = planningRecords.SelectMany(r => r.Steps.Where(s => s.Type == "agent")).ToList();
+        ExecutionRecord? record = null;
         try { record = ExecutionStore.Load(id); }
-        catch (Exception) { return null; }   // the record is gone or damaged: a new execution starts
-        if (record.Workflow != wfName || record.Requirements != (ExecutionStore.Clean(requirements) ?? "")) return null;
-        var (recorder, interrupted) = ExecutionRecorder.Restore(record);
+        catch (Exception) { /* no record (only the planning ran) or a damaged one */ }
+        ExecutionRecorder recorder;
+        IReadOnlyList<StepRecord> interrupted = [];
+        if (record is not null)
+        {
+            if (record.Workflow != wfName || record.Requirements != cleanRequirements) return null;   // another execution: a new one starts
+            (recorder, interrupted) = ExecutionRecorder.Restore(record);
+        }
+        else if (planning.Count > 0)
+        {
+            recorder = ExecutionRecorder.Planned(wfName, requirements, id);
+            if (planningRecords.OrderByDescending(r => r.StartedAt).FirstOrDefault()?.Budget?.Credits is { } planned) recorder.NoteBudget(planned); // the limit in force when it planned
+        }
+        else return null;
+        foreach (var step in planning) recorder.AddBudgetOnly(step);
         recorder.AutoSave = ExecutionStore.Save;
         if (interrupted.Count > 0) recorder.Checkpoint(force: true);   // the interrupted runs are now ordinary (Interrupted) steps on disk
         foreach (var step in interrupted) board.AddStepUsage(step, anyStatus: true);
         if (interrupted.Count > 0) { try { TaskStore.Save(board); } catch (Exception) { } }
         if (recorder.BudgetCredits is { } credits && credits != budgetCredits) budgetSetting = new BudgetSetting(credits); // the limit of the execution still applies
-        (projNotice, projNoticeIsError) = ($"The execution of this project was restored after a restart of the application (history record {id})" +
-            (interrupted.Count > 0 ? $": {interrupted.Count} agent run(s) were interrupted and their usage is unknown." : "."), false);
-        return taskCtx = new TaskExecution { Recorder = recorder, Sessions = new AgentSessions(), Requirements = requirements, WfName = wfName, Workspace = workspace, WallMs = record.DurationMs ?? 0, Fresh = false };
+        var restored = $"The execution was restored after a restart of the application (history record {id})" +
+            (interrupted.Count > 0 ? $": {interrupted.Count} agent run(s) were interrupted and their usage is unknown." : ".") +
+            (planning.Count > 0 ? $" The Project Manager's planning ({planning.Count} run(s)) counts for its budget again." : "");
+        if (project) (projNotice, projNoticeIsError) = (restored, false); else taskNotice = restored;
+        return taskCtx = new TaskExecution { Recorder = recorder, Sessions = new AgentSessions(), Requirements = requirements, WfName = wfName, Workspace = workspace, WallMs = record?.DurationMs ?? 0, Fresh = record is null };
     }
 
     private TaskExecution? taskCtx;
@@ -141,8 +163,9 @@ public partial class Home
         taskPhase = "The Project Manager is planning…";
         pmLive = new ActivityLog();
         pmStartedAt = DateTime.UtcNow;
-        var recorder = new ExecutionRecorder(wfName ?? "Untitled", requirements);
+        var recorder = new ExecutionRecorder(wfName ?? "Untitled", requirements) { CountsFor = execution.Recorder.Id };   // its runs count for the board's execution, also after a restart
         recorder.NoteBudget(budgetCredits);
+        if (board!.ExecutionId != execution.Recorder.Id) { board.ExecutionId = execution.Recorder.Id; try { TaskStore.Save(board); } catch (Exception) { } }
         var source = nodes.FirstOrDefault(n => n.Id == PlanSourceId && n.Response.Length > 0);
         var agentList = nodes.Select(n => (n.Id, n.Agent.Name, n.Agent.Instructions)).ToList();
         using var cts = runCts = new CancellationTokenSource();
@@ -242,7 +265,8 @@ public partial class Home
             StartUsage();
             ctx.Fresh = false;
         }
-        else ctx.Recorder.BeginAnotherRun();
+        ctx.Recorder.BeginAnotherRun();
+        if (board is not null && board.ExecutionId != ctx.Recorder.Id) { board.ExecutionId = ctx.Recorder.Id; try { TaskStore.Save(board); } catch (Exception) { } }
         UseBudget(ctx.Recorder); // everything the execution has used so far counts, also what an earlier run and the planning used
         var recorder = ctx.Recorder;
         taskPhase = phaseText;

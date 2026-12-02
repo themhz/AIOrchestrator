@@ -1464,7 +1464,9 @@
             await JS.InvokeVoidAsync("orchestratorCanvas.setWaypoints", paths);
         }
         await JS.InvokeVoidAsync("orchestratorCanvas.draw");
-        if (baselinePending)
+        // The "no unsaved changes" baseline is taken only once the positions and paths of a new / loaded design are on the page. An earlier render pass
+        // that is still finishing (it started before New / Load) must not take it: it would read the previous positions of the nodes that canvas.js places.
+        if (baselinePending && pendingPositions is null && pendingWaypoints is null)
         {
             baselinePending = false;
             savedSnapshot = (await ToFileAsync()).ToJson();

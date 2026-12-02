@@ -95,6 +95,7 @@ public sealed class TaskBoard
     public const int MaxParallelTasks = 3;
     public bool UseWorktrees { get; private set; }
     public int ParallelTasks { get; private set; } = MaxParallelTasks;      // how many independent tasks may run at once (worktree mode only)
+    public string? ExecutionId { get; set; }                               // the task execution of this board (manual runs and planning, or a project): a restart goes on with it
     public ProjectInfo Project { get; private set; } = new();               // the autonomous project: team, phase and status (Idle when there is none)
     public string? IntegrationBranch { get; private set; }                  // aio/<workflow>/integration: approved tasks are merged here, never into the workspace's own branch
     public string? IntegrationPath { get; private set; }
@@ -446,7 +447,7 @@ public sealed class TaskBoard
         tasks.Clear();
         tasks.AddRange(old.tasks);
         (NextNumber, ReviewerAgentId, MaxReviewRounds, Project) = (old.NextNumber, old.ReviewerAgentId, old.MaxReviewRounds, old.Project);
-        (UseWorktrees, ParallelTasks, IntegrationBranch, IntegrationPath, BaseBranch, BaseCommit) = (old.UseWorktrees, old.ParallelTasks, old.IntegrationBranch, old.IntegrationPath, old.BaseBranch, old.BaseCommit);
+        (UseWorktrees, ParallelTasks, IntegrationBranch, IntegrationPath, BaseBranch, BaseCommit, ExecutionId) = (old.UseWorktrees, old.ParallelTasks, old.IntegrationBranch, old.IntegrationPath, old.BaseBranch, old.BaseCommit, old.ExecutionId);
     }
 
     private static void Apply(TaskItem t, TaskInput i) =>
@@ -508,6 +509,7 @@ public sealed class TaskBoard
         public string? BaseBranch { get; set; }
         public string? BaseCommit { get; set; }
         public ProjectInfo? Project { get; set; }
+        public string? ExecutionId { get; set; }
         public List<TaskItem>? Tasks { get; set; }
     }
 
@@ -523,7 +525,7 @@ public sealed class TaskBoard
     public string ToJson() { lock (usageGate) return ToJsonLocked(); }   // the costs may be updated by parallel tasks meanwhile
 
     private string ToJsonLocked() => JsonSerializer.Serialize(new BoardFile { Workflow = Workflow, Workspace = Workspace, NextNumber = NextNumber, ReviewerAgentId = ReviewerAgentId, MaxReviewRounds = MaxReviewRounds,
-        UseWorktrees = UseWorktrees, ParallelTasks = ParallelTasks, IntegrationBranch = IntegrationBranch, IntegrationPath = IntegrationPath, BaseBranch = BaseBranch, BaseCommit = BaseCommit, Project = Project, Tasks = tasks }, WriteOptions);
+        UseWorktrees = UseWorktrees, ParallelTasks = ParallelTasks, IntegrationBranch = IntegrationBranch, IntegrationPath = IntegrationPath, BaseBranch = BaseBranch, BaseCommit = BaseCommit, Project = Project, ExecutionId = ExecutionId, Tasks = tasks }, WriteOptions);
 
     // Reads and VALIDATES a stored board (untrusted input): it must belong to this workflow + workspace, and every task and
     // dependency must be valid, without circles. Throws InvalidDataException with a readable reason.
@@ -583,8 +585,10 @@ public sealed class TaskBoard
         if (!Enum.IsDefined(project.Profile) || project.PhaseCosts.Count > ProjectPhaseNames.Length || project.PhaseCosts.Any(kv => !ProjectPhaseNames.Contains(kv.Key) || kv.Value is null || !kv.Value.Valid))
             throw Bad("the project's profile or costs are invalid.");
         if (project.DeveloperIds.Count > MaxDevelopers || project.DeveloperIds.Any(d => d is null || !AgentIdPattern.IsMatch(d)) || project.DeveloperIds.Distinct().Count() != project.DeveloperIds.Count) throw Bad("the project's developers are invalid.");
+        if (file.ExecutionId is not null && ExecutionStore.ValidateId(file.ExecutionId) is not null) throw Bad("the execution id is invalid.");
         var board = new TaskBoard(workflow, workspace)
         {
+            ExecutionId = file.ExecutionId,
             Project = project,
             NextNumber = file.NextNumber, ReviewerAgentId = file.ReviewerAgentId, MaxReviewRounds = file.MaxReviewRounds,
             UseWorktrees = file.UseWorktrees, ParallelTasks = file.ParallelTasks, IntegrationBranch = file.IntegrationBranch, IntegrationPath = file.IntegrationPath, BaseBranch = file.BaseBranch, BaseCommit = file.BaseCommit,
@@ -656,9 +660,7 @@ public static class TaskStore
         {
             var path = PathOf(board.Workflow, board.Workspace);
             System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var temp = path + ".tmp";
-            File.WriteAllText(temp, board.ToJson(), new UTF8Encoding(false));
-            File.Move(temp, path, overwrite: true);
+            AtomicFile.WriteAllText(path, board.ToJson());
         }
     }
 

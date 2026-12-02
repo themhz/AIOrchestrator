@@ -215,9 +215,7 @@ public static class WorkflowStore
     {
         var path = PathOf(name);
         System.IO.Directory.CreateDirectory(Directory);
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, file.ToJson(), new UTF8Encoding(false));
-        File.Move(temp, path, overwrite: true); // replaced in one step: a failed save never leaves half a file
+        AtomicFile.WriteAllText(path, file.ToJson()); // replaced in one step: a failed save never leaves half a file
     }
 
     public static WorkflowFile Load(string name)

@@ -246,7 +246,7 @@ SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enf
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
 tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles)
-tests/e2e                    40 browser end-to-end suites and their runners
+tests/e2e                    39 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README
@@ -282,6 +282,12 @@ Codex exist too, but only run if you opt in explicitly. See [`tests/README.md`](
   otherwise its board is not found again when the workflow is loaded. Deleting a workflow deletes its task boards; "Save As" starts
   an empty board for the new name.
 - Adding or removing an MCP server changes the **shared** Codex configuration (all Codex sessions on this machine).
+- Only the executions of the Task Board and of projects are saved while they run. An ordinary workflow run (Run, Retry, Continue Loop) is
+  saved to the history when it ends: if the application stops in the middle, that run is lost and cannot be retried. Codex sessions are
+  not resumed after a restart (the next runs start new ones).
+- Execution profiles choose reasoning efforts only for agents that have a model set; their effort table and prompt sizes have not yet been
+  tuned against real Codex runs.
+- With worktree isolation, an agent that works on two tasks at the same time has one node on the canvas: its live display shows the latest run.
 
 ## License
 

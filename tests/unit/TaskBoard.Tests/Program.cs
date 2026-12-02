@@ -183,6 +183,24 @@ try
         var defaultFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AIOrchestrator", "tasks");
         Check(!Path.GetFullPath(defaultFolder).StartsWith(Path.GetFullPath(WsA)) && defaultFolder.Contains("AIOrchestrator"), "by default the boards are in the app's own data folder");
     }
+
+    Console.WriteLine("9. saving while another reader has the file open (antivirus, sync tools, a test polling the file)");
+    {
+        var board = TaskStore.Load("busy", WsA); Add(board, In("one")); TaskStore.Save(board);
+        var file = Directory.EnumerateFiles(Path.Combine(root, "busy")).Single(f => f.EndsWith(".json"));
+        using var stop = new CancellationTokenSource();
+        var reader = Task.Run(() => { var n = 0; while (!stop.IsCancellationRequested) { try { File.ReadAllText(file); n++; } catch (IOException) { } } return n; });
+        // the plain replace (what the stores did before) fails now and then while the file is being read: this is the intermittent failure
+        var plainFailures = 0;
+        for (var i = 0; i < 300; i++) { var temp = file + ".probe"; File.WriteAllText(temp, board.ToJson()); try { File.Move(temp, file, overwrite: true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { plainFailures++; File.Delete(temp); } }
+        var storeFailures = 0;
+        for (var i = 0; i < 300; i++) { board.SetState("task-1", i % 2 == 0 ? TaskState.InProgress : TaskState.Pending); try { TaskStore.Save(board); } catch (Exception) { storeFailures++; } }
+        stop.Cancel();
+        var reads = await reader;
+        Check(plainFailures > 0, $"(the conflict is real: {plainFailures} of 300 plain replaces failed during {reads} reads)");
+        Check(storeFailures == 0, "every save of the store succeeded meanwhile: the replace is tried again for a moment");
+        Check(TaskStore.Load("busy", WsA).Get("task-1")!.State == TaskState.Pending && !Directory.EnumerateFiles(Path.Combine(root, "busy"), "*.tmp").Any(), "the last save is on disk and no temporary file is left behind");
+    }
 }
 finally
 {

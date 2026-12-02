@@ -6,7 +6,7 @@
 .EXAMPLE
   .\tests\e2e\run-all.ps1 -Build                      # everything
   .\tests\e2e\run-all.ps1 -Only e2e29,e2e33           # just these (same as running them one by one, with a summary)
-  .\tests\e2e\run-all.ps1 -Skip e2e8,e2e12            # everything except these
+  .\tests\e2e\run-all.ps1 -Skip e2e12,e2e24           # everything except these
 
   A summary is written to tests/.work/full-regression/summary.txt and one log per suite next to it. The exit code is 0 only if
   every suite passed. The live suites (tests/live) are never part of this.

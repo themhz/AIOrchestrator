@@ -1,4 +1,6 @@
-// Drives the real page via CDP with real mouse events. Uses the stub codex on PATH: no AI requests.
+// DIAGNOSTIC SCRIPT, NOT A TEST (formerly e2e8): it opens the MCP Servers panel, prints what it shows and saves a screenshot to tests/.work/mcp-real.png.
+// It makes no checks, so it can never fail and is not part of the regression (run-all.ps1 does not run it). Run it with: run-e2e.ps1 -Test diagnostics/mcp-panel
+// Uses the stub codex on PATH: no AI requests.
 const target = await (await fetch("http://localhost:9333/json")).json();
 const ws = new WebSocket(target.find(t => t.type === "page").webSocketDebuggerUrl);
 await new Promise(r => (ws.onopen = r));
@@ -34,6 +36,7 @@ const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].s
 const waitDone = async () => { for (let i = 0; i < 80 && await isRunning(); i++) await sleep(250); };
 
 import fs from "node:fs";
+import path from "node:path";
 await send("Page.enable");
 await send("Emulation.setDeviceMetricsOverride", { width: 1300, height: 900, deviceScaleFactor: 1, mobile: false });
 await send("Page.navigate", { url: "http://localhost:5199/" });
@@ -44,3 +47,4 @@ console.log(await ev(`document.querySelector('.mcp-panel').innerText`));
 const r = await send("Page.captureScreenshot", { format: "png" });
 fs.writeFileSync(path.join(path.dirname(process.env.STUBLOG), "mcp-real.png"), Buffer.from(r.result.data, "base64"));
 ws.close();
+console.log("DIAGNOSTIC: the panel and the screenshot are above; no checks were made (this is not a test).");

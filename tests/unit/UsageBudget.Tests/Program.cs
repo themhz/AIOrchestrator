@@ -3,6 +3,10 @@
 // Fake agents only (each run reports 20 credits of usage on gpt-6.2-sol): no Codex, no network, no files. Run: dotnet run --project tests/unit/UsageBudget.Tests
 using System.Text.Json;
 
+// the history goes to a throw-away folder (set before anything touches ExecutionStore)
+var historyDir = Path.Combine(Path.GetTempPath(), "aio-budget-history-" + Guid.NewGuid().ToString("N")[..8]);
+Environment.SetEnvironmentVariable("AIORCHESTRATOR_HISTORY", historyDir);
+
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
 const double PerRun = 20;   // 400,000 input tokens on gpt-6.2-sol (50 credits per 1M) = 20 credits = $0.80
@@ -262,6 +266,7 @@ Console.WriteLine("10. persistence across a restart of the application");
     var saved = new List<ExecutionRecord>();
     StepRecord Priced(string node, string? task, string phase, double credits) => new() { Type = "agent", NodeId = node, Name = node, TaskId = task, TaskPhase = phase, Status = "Completed", StartedAt = DateTime.UtcNow, Usage = new TokenUsage(400_000, 0, 0), Cost = new RunCost("gpt-6.2-sol", "high", null, credits, credits / 25, null) };
     var rec = new ExecutionRecorder("flow", "Build it") { AutoSave = r => saved.Add(ExecutionRecord.Parse(r.ToJson())) };
+    rec.BeginAnotherRun();   // a run of the tasks begins (only a running execution is saved as Running)
     rec.NoteBudget(100);
     rec.Add(Priced("agent-1", null, "architect", 20));
     var end = rec.MarkRunning(new StepRecord { Type = "agent", NodeId = "agent-2", Name = "Dev", TaskId = "task-1", TaskPhase = "implement", StartedAt = DateTime.UtcNow, Input = "token sk-" + "abcdefghijklmnopqrstuvwxyz123456 inside" });
@@ -313,6 +318,7 @@ Console.WriteLine("10. persistence across a restart of the application");
     // ---- the step runner marks a run while it runs, and ends the mark before the step is recorded ----
     var marks = new List<string>();
     var rec2 = new ExecutionRecorder("flow", "R") { AutoSave = r => marks.Add($"save:{r.Running?.Count ?? 0}:{r.Steps.Count}") };
+    rec2.BeginAnotherRun(); marks.Clear();
     var steps = new AgentStepRunner(new StepCallbacks(), s => { marks.Add("record"); rec2.Add(s); }, null, null, rec2.MarkRunning);
     await steps.RunAsync("agent-1", A("A"), "p", new StepInfo("task-1", "implement"), null, null, CancellationToken.None);
     Check(marks.SequenceEqual(["save:1:0", "record", "save:0:1"]), "a run is saved as in progress when it starts; when it ends the step replaces it (never both): " + string.Join(" ", marks));
@@ -321,7 +327,44 @@ Console.WriteLine("10. persistence across a restart of the application");
     Check(marks.SequenceEqual(["save:1:1", "record", "save:0:2"]), "also when the agent fails");
 }
 
+Console.WriteLine("11. the manual planning still counts after a restart, exactly once");
+{
+    StepRecord Run(string phase, double credits, string name = "Project Manager") => new() { Type = "agent", NodeId = name == "Project Manager" ? "project-manager" : "agent-2", Name = name, TaskPhase = phase, Status = "Completed", StartedAt = DateTime.UtcNow, Usage = new TokenUsage(400_000, 0, 0), Cost = new RunCost("gpt-6.2-sol", "high", null, credits, credits / 25, null) };
+    var execution = new ExecutionRecorder("flow", "Build it") { AutoSave = ExecutionStore.Save };
+    execution.NoteBudget(100);
+    Check(!File.Exists(Path.Combine(historyDir, execution.Id + ".json")), "an execution that has not run yet is not saved (no empty 'Running' record)");
+    // "Generate tasks": its own record, linked to the board's execution
+    var planning = new ExecutionRecorder("flow", "Build it") { CountsFor = execution.Id };
+    planning.NoteBudget(100);
+    planning.Add(Run("plan", 20));
+    execution.AddBudgetOnly(planning.Snapshot()[0]);
+    ExecutionStore.Save(planning.Finish());
+    Check(ExecutionRecord.Parse(File.ReadAllText(Path.Combine(historyDir, planning.Id + ".json"))).CountsFor == execution.Id, "the planning record names the execution it counts for");
+    Check(Math.Abs(UsageBudget.Compute(100, execution.BudgetSteps()).Consumed - 20) < 1e-9, "before the restart the planning counts for the execution's budget");
+
+    // ---- restart before the tasks ran: there is no execution record yet, only the planning ----
+    var linked = ExecutionRecorder.CountingFor(execution.Id);
+    Check(linked.Count == 1 && linked[0].Id == planning.Id && ExecutionRecorder.CountingFor("20260101T000000Z-0000abcd").Count == 0, "the planning record is found again through its link (and only for that execution)");
+    var planned = ExecutionRecorder.Planned("flow", "Build it", execution.Id);
+    foreach (var s in linked.SelectMany(r => r.Steps)) planned.AddBudgetOnly(s);
+    planned.NoteBudget(linked[0].Budget?.Credits);
+    Check(planned.Id == execution.Id && planned.BudgetCredits == 100 && Math.Abs(UsageBudget.Compute(planned.BudgetCredits, planned.BudgetSteps()).Consumed - 20) < 1e-9, "after the restart: the same execution id, the budget limit of 100 and the 20 credits of the planning");
+
+    // ---- the tasks run, then another restart ----
+    planned.AutoSave = ExecutionStore.Save;
+    planned.BeginAnotherRun();
+    planned.Add(Run("implement", 20, "Dev"));
+    ExecutionStore.Save(planned.Finish());
+    var onDisk = ExecutionStore.Load(execution.Id);
+    Check(onDisk.Steps.Count == 1 && !File.ReadAllText(Path.Combine(historyDir, execution.Id + ".json")).Contains("Project Manager"), "the execution's record holds only its own runs: the planning is not copied into it");
+    Check(Math.Abs(onDisk.Budget!.ConsumedCredits - 40) < 1e-9, "but its budget record counts the planning (20 + 20)");
+    var (again, _) = ExecutionRecorder.Restore(onDisk);
+    foreach (var s in ExecutionRecorder.CountingFor(execution.Id).SelectMany(r => r.Steps)) again.AddBudgetOnly(s);
+    Check(Math.Abs(UsageBudget.Compute(100, again.BudgetSteps()).Consumed - 40) < 1e-9 && again.BudgetSteps().Count == 2, "a second restart counts the planning once and the task once: 40 credits, nothing twice");
+}
+
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
+try { Directory.Delete(historyDir, true); } catch { }
 return failures == 0 ? 0 : 1;
 
 void check_(bool ok, string what) => Check(ok, what);

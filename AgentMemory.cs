@@ -64,9 +64,7 @@ public static class AgentMemoryStore
         var path = PathOf(workflow, agentId);
         System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var entries = memory.Snapshot().ToDictionary(e => e.Key, e => ExecutionStore.Clean(e.Value) ?? "");
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(new MemoryFile { Entries = entries }, WriteOptions), new UTF8Encoding(false));
-        File.Move(temp, path, overwrite: true);
+        AtomicFile.WriteAllText(path, JsonSerializer.Serialize(new MemoryFile { Entries = entries }, WriteOptions));
     }
 
     public static void Clear(string workflow, string agentId) => File.Delete(PathOf(workflow, agentId));

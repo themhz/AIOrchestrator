@@ -32,6 +32,7 @@ $work = Join-Path $tests ".work"
 
 if ($List -or -not $Test) {
   Get-ChildItem $e2e -Filter "e2e*.mjs" | Sort-Object { if ($_.BaseName -eq "e2e") { 9999 } else { [int]($_.BaseName -replace '\D', '') } } | ForEach-Object { $_.BaseName }
+  Get-ChildItem (Join-Path $e2e "diagnostics") -Filter "*.mjs" -ErrorAction SilentlyContinue | ForEach-Object { "diagnostics/$($_.BaseName)   (a diagnostic script, not a test)" }
   if (-not $List) { Write-Error "Say which suite to run: -Test e2e33 (or -List)." }
   return
 }
@@ -64,6 +65,7 @@ if (-not $Real) { $env:PATH = "$fake;$env:PATH" }   # the fake codex.cmd first: 
 
 # where the suites and the fake Codex find things
 $env:AIO_E2E_DIR = $e2e;  $env:AIO_STUB_DIR = $fake;  $env:AIO_APP_DIR = $appDir
+$env:AIO_APP_BIN = Join-Path $appDir "bin\$Configuration\net10.0"   # the folder the app runs from (a Project Workspace may never be it, inside it or contain it)
 $env:STUBLOG = "$work\stub-calls.log"
 $env:STUBMCPFILE = "$work\stub-mcp.json"
 $env:STUBARGSLOG = "$work\stub-args.log"
@@ -95,7 +97,7 @@ try {
   for ($i = 0; $i -lt 60; $i++) {                       # wait (up to 30 s) until the app answers
     try { Invoke-WebRequest "http://localhost:5199/" -UseBasicParsing -TimeoutSec 2 | Out-Null; break } catch { Start-Sleep -Milliseconds 500 }
   }
-  $profileDir = "$work\profile-$Test"; Remove-Item $profileDir -Recurse -Force -ErrorAction SilentlyContinue
+  $profileDir = "$work\profile-$($Test -replace '[\\/]', '-')"; Remove-Item $profileDir -Recurse -Force -ErrorAction SilentlyContinue
   Start-Process $browser -ArgumentList '--headless=new', '--disable-gpu', '--window-size=1300,900', '--remote-debugging-port=9333', "--user-data-dir=$profileDir", 'about:blank' | Out-Null
   Start-Sleep 4
   node $suite

@@ -19,7 +19,8 @@ tests/
 ├── e2e/                   browser end-to-end suites (Node.js) + runners
 │   ├── run-e2e.ps1             run ONE suite
 │   ├── run-all.ps1             FULL REGRESSION (all suites, one after the other)
-│   ├── e2e.mjs, e2e2.mjs … e2e41.mjs
+│   ├── e2e.mjs, e2e2.mjs … e2e41.mjs   (there is no e2e8: it was a diagnostic and is now diagnostics/mcp-panel.mjs)
+│   ├── diagnostics/            scripts that only print or capture something for a person to look at: NOT tests, never part of a regression
 │   ├── mock/                   mock MCP servers (stdio and HTTP) used by the MCP suites
 │   ├── CATALOG.md              what every suite covers (generated: node tests/e2e/make-catalog.mjs)
 │   └── make-catalog.mjs
@@ -74,7 +75,7 @@ suite covers; for example:
 | `e2e` | canvas smoke test (never clicks Run) |
 | `e2e2`–`e2e4` | agent settings, connections, execution order |
 | `e2e5`, `e2e6` | the Loop node, the IF node |
-| `e2e7`–`e2e13` | MCP servers: panel, add/remove, per-agent selection, tool discovery, activity, per-tool permissions (`e2e8` only prints the panel and takes a screenshot) |
+| `e2e7`, `e2e9`–`e2e13` | MCP servers: panel, add/remove, per-agent selection, tool discovery, activity, per-tool permissions |
 | `e2e15` | parallel branches |
 | `e2e16`, `e2e17` | saving and loading workflows, the execution history |
 | `e2e18`, `e2e19` | shared memory, agent memory |
@@ -102,11 +103,16 @@ To keep a change cheap, run **the suites that touch it**, not everything (a hand
 ```powershell
 .\tests\e2e\run-all.ps1 -Build                  # every suite, one after the other
 .\tests\e2e\run-all.ps1 -Only e2e29,e2e33       # a selection, with a summary
-.\tests\e2e\run-all.ps1 -Skip e2e8              # everything except some suites
+.\tests\e2e\run-all.ps1 -Skip e2e24             # everything except some suites
 ```
-The full regression runs all 40 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
+The full regression runs all 39 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
 deliberately take a moment to run. A summary goes to `tests/.work/full-regression/summary.txt` with one log per suite; the exit
 code is 0 only if every suite passed. Live tests are never part of it.
+
+### Diagnostic scripts (not tests)
+`tests/e2e/diagnostics/` holds scripts that make **no checks**: they print or capture something for a person to look at, so they can
+never fail and are never part of a regression (`run-all.ps1` and the catalog only take the `e2e*.mjs` suites). Run one like a suite:
+`.\tests\e2e\run-e2e.ps1 -Test diagnostics/mcp-panel` (prints the MCP Servers panel and saves `tests/.work/mcp-real.png`).
 
 ### Where the state goes
 The runner writes everything to `tests/.work/` and points the app there with `AIORCHESTRATOR_WORKFLOWS`, `AIORCHESTRATOR_HISTORY`,

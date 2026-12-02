@@ -27,6 +27,8 @@ public partial class Home
         (taskNotice, taskConfirmDelete) = (null, null);
         CloseTaskForm();
         LoadBoard();
+        // after a restart: the board's execution (its budget and what it used, the manual planning included) is shown again at once
+        if (!running && taskCtx is null && TryRestoreExecution() is { } restored) UseBudget(restored.Recorder);
         taskGit = null;
         _ = RefreshGitInfoAsync();
     }

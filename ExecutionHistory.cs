@@ -26,7 +26,7 @@ public sealed class ExecutionRecord
     public TotalCost? Cost { get; set; }          // ESTIMATED cost of the runs that could be priced (never an actual charge); null: none could be priced
     public BudgetRecord? Budget { get; set; }     // the usage budget of the execution and what it used (absent: no budget was ever set)
     public List<StepRecord>? Running { get; set; }   // while it runs (Status "Running"): the agent runs that have started and not ended - after a crash they are "Interrupted"
-    public List<StepRecord>? BudgetOnly { get; set; } // runs that count for the budget of this execution but have a record of their own (the Project Manager's manual planning)
+    public string? CountsFor { get; set; }        // the execution whose budget the runs of THIS record count for (the Project Manager's manual planning counts for the task execution of its board)
 
     private static readonly JsonSerializerOptions WriteOptions = new()
     {
@@ -47,8 +47,8 @@ public sealed class ExecutionRecord
             if (ExecutionStore.ValidateId(record.Id) is not null) throw new InvalidDataException("The execution has an invalid id.");
             record.Steps = (record.Steps ?? []).Where(s => s is not null).ToList();
             record.Running = record.Running?.Where(s => s is not null).Take(100).ToList();
-            record.BudgetOnly = record.BudgetOnly?.Where(s => s is not null).Take(1000).ToList();
-            foreach (var step in (record.Running ?? []).Concat(record.BudgetOnly ?? [])) step.Tools ??= [];
+            foreach (var step in record.Running ?? []) step.Tools ??= [];
+            if (record.CountsFor is not null && ExecutionStore.ValidateId(record.CountsFor) is not null) record.CountsFor = null;
             foreach (var step in record.Steps)
             {
                 step.Tools ??= [];
@@ -131,7 +131,7 @@ public sealed class ExecutionRecorder
     private readonly string id;                // one execution = one record: a retry, a continuation or a restart updates the same one
     private DateTime attemptStart = DateTime.UtcNow;
     private long runningMs, closedMs;         // time spent running in earlier attempts / up to the last Finish
-    private bool inRun = true;                // between a start (or Begin...) and Finish: only then is the record saved as "Running"
+    private bool inRun;                       // between a Begin... and Finish: only then is the record saved as "Running" (a run of the tasks calls BeginAnotherRun first)
     public int RetryCount { get; private set; }
     public int ContinueCount { get; private set; }
     public string Id => id;
@@ -156,7 +156,12 @@ public sealed class ExecutionRecorder
 
     public double? BudgetCredits { get { lock (gate) return budgetCurrent; } }
 
-    public void AddBudgetOnly(StepRecord step) { lock (gate) budgetExtra.Add(step); Checkpoint(); }
+    // The runs of another record that count for this execution's budget (the manual planning). They are NOT saved in this record: after a restart they are
+    // found again through that record's CountsFor, so they can never be counted twice.
+    public void AddBudgetOnly(StepRecord step) { lock (gate) budgetExtra.Add(step); }
+
+    // This record's runs count for the budget of another execution (see CountsFor).
+    public string? CountsFor { get; set; }
 
     // Every step that counts for the budget (a copy).
     public List<StepRecord> BudgetSteps() { lock (gate) return [.. steps, .. budgetExtra]; }
@@ -286,7 +291,7 @@ public sealed class ExecutionRecorder
             Error = inProgress ? null : ExecutionStore.Clean(error ?? failure ?? (cancelled ? "Cancelled by user." : null)),
             Steps = [.. steps],
             Running = inProgress && running.Count > 0 ? [.. running] : null,
-            BudgetOnly = budgetExtra.Count > 0 ? [.. budgetExtra] : null,
+            CountsFor = CountsFor,
             Usage = UsageSummary.Of(steps) is { Reported: true } usage ? usage.Tokens : null,
             Cost = UsageSummary.Of(steps) is { Priced: > 0 } cost ? new TotalCost(cost.Credits, cost.Usd, cost.Priced, cost.Unpriced, CodexPricing.Note) : null,
             Budget = budgetInitial is null && budgetCurrent is null ? null : BudgetOf(),
@@ -311,7 +316,6 @@ public sealed class ExecutionRecorder
         {
             rec.steps.AddRange(r.Steps);
             rec.steps.AddRange(interrupted);
-            rec.budgetExtra.AddRange((r.BudgetOnly ?? []).Where(s => s is not null));
             (rec.RetryCount, rec.ContinueCount) = (r.RetryCount, r.ContinueCount);
             rec.closedMs = rec.runningMs = Math.Max(0, r.DurationMs ?? 0);
             (rec.attemptStart, rec.inRun) = (DateTime.UtcNow, false);
@@ -322,6 +326,12 @@ public sealed class ExecutionRecorder
         }
         return (rec, interrupted);
     }
+
+    // An execution that has an id already (a board points to it) but no record yet: only the manual planning has counted for it so far.
+    public static ExecutionRecorder Planned(string workflow, string requirements, string id) => new(workflow, requirements, DateTime.UtcNow, id);
+
+    // The records whose runs count for the budget of execution <id>, newest first (the manual planning of its board).
+    public static List<ExecutionRecord> CountingFor(string id) => ExecutionStore.RecordsCountingFor(id);
 
     private ExecutionRecorder(string workflow, string requirements, DateTime startedAt, string id) =>
         (this.workflow, this.requirements, this.startedAt, this.id) = (workflow, requirements, startedAt, id);
@@ -381,9 +391,27 @@ public static partial class ExecutionStore
     {
         var path = PathOf(record.Id);
         System.IO.Directory.CreateDirectory(Directory);
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, record.ToJson(), new UTF8Encoding(false));
-        File.Move(temp, path, overwrite: true); // replaced in one step: a failed save never leaves half a file
+        AtomicFile.WriteAllText(path, record.ToJson()); // replaced in one step: a failed save never leaves half a file
+    }
+
+    // The agent runs of the records that count for the budget of execution <id> (the manual planning of its board). Unreadable files are skipped.
+    public static List<ExecutionRecord> RecordsCountingFor(string id)
+    {
+        if (ValidateId(id) is not null || !System.IO.Directory.Exists(Directory)) return [];
+        var marker = $"\"countsFor\": \"{id}\"";
+        var records = new List<ExecutionRecord>();
+        foreach (var file in new DirectoryInfo(Directory).EnumerateFiles("*.json").Where(f => f.Length <= MaxFileBytes))
+        {
+            try
+            {
+                var text = File.ReadAllText(file.FullName, Encoding.UTF8);
+                if (!text.Contains(marker)) continue;
+                var record = ExecutionRecord.Parse(text);
+                if (record.CountsFor == id) records.Add(record);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException) { }
+        }
+        return records;
     }
 
     // The newest executions first (ids start with the start time). Unreadable files are skipped.
