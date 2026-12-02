@@ -37,7 +37,8 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     }
 
     // The Architect and the final reviewer only READ: whatever sandbox their node has, they run read-only here (the copy keeps everything else: instructions, model, MCP permissions).
-    private static string Cut(string? text, int max) => text is null ? "" : text.Length <= max ? text : text[..max] + "\n… (cut)";
+    // (what is kept on the board - the plan, the final review's feedback - goes through the same credential redaction as everything else)
+    private static string Cut(string? text, int max) { text = ExecutionStore.Clean(text); return text is null ? "" : text.Length <= max ? text : text[..max] + "\n… (cut)"; }
 
     public static string ArchitectPrompt(string requirements, IEnumerable<string> developerNames, int words) =>
         ArchitectPrompt(requirements, developerNames) + $" Keep the plan concise: at most {words} words, as short lists - the Project Manager needs the structure, not prose.";
@@ -92,7 +93,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         async Task Save() { save(board); if (cb.Changed is not null) await cb.Changed(); }
         async Task<ProjectResult> End(ProjectStatus status, string? message)
         {
-            (p.Status, p.Message) = (status, message);
+            (p.Status, p.Message) = (status, ExecutionStore.Clean(message));   // (errors can quote what an agent wrote)
             if (status == ProjectStatus.Completed) (p.Phase, p.CompletedAt) = (ProjectPhase.Done, DateTime.UtcNow);
             await Save();
             return new ProjectResult(status, message);
@@ -197,21 +198,22 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     }
 
     // What an approval would bring into the user's branch (a preview for the confirmation), or why it cannot be done now.
-    public async Task<(string? Error, string Summary)> PreviewAsync(CancellationToken ct)
+    public async Task<MergePreview> PreviewAsync(CancellationToken ct)
     {
         var p = board.Project;
-        if (p.Status != ProjectStatus.Completed || p.IntegratedCommit is not null || p.TargetBranch is null || board.IntegrationBranch is null) return ("The project is not waiting for an approval.", "");
+        if (p.Status != ProjectStatus.Completed || p.IntegratedCommit is not null || p.TargetBranch is null || board.IntegrationBranch is null) return MergePreview.Failed("The project is not waiting for an approval.");
         return await Manager.PreviewIntoUserBranchAsync(board.IntegrationBranch, p.TargetBranch, ct);
     }
 
     // The ONE place where the user's branch is written, and only after an explicit approval: merges the integration branch into the branch the project was
     // started on (no fast-forward, no push). It refuses unless the workspace is on that branch with nothing uncommitted; a conflict is aborted and nothing changes.
-    public async Task<IntegrationResult> ApproveAsync(CancellationToken ct)
+    // <reviewedCommit> = the commit of the preview the person looked at: exactly that is merged, and nothing if the integration branch moved since.
+    public async Task<IntegrationResult> ApproveAsync(string reviewedCommit, CancellationToken ct)
     {
         var p = board.Project;
         if (p.Status != ProjectStatus.Completed || p.IntegratedCommit is not null || p.TargetBranch is null || board.IntegrationBranch is null || board.IntegrationPath is null)
             return new IntegrationResult(false, null, [], "The project is not waiting for an approval.");
-        var result = await Manager.MergeIntoUserBranchAsync(board.IntegrationBranch, board.IntegrationPath, p.TargetBranch, $"Integrate project '{workflow}' (AI Orchestrator)", ct);
+        var result = await Manager.MergeIntoUserBranchAsync(board.IntegrationBranch, board.IntegrationPath, p.TargetBranch, reviewedCommit, $"Integrate project '{workflow}' (AI Orchestrator)", ct);
         if (result.Ok)
         {
             (p.IntegratedCommit, p.IntegratedAt) = (result.Commit, DateTime.UtcNow);

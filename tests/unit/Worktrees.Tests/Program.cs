@@ -447,24 +447,46 @@ try
         Console.WriteLine("16. approval: only a person merges into the user's branch, and only when it is safe");
         var preview = await dir.PreviewAsync(CancellationToken.None);
         Check(preview.Error is null && preview.Summary.Contains("commit(s) from") && preview.Summary.Contains("task-1.txt"), "the approval shows what would be merged");
+        Check(preview.Commit == await G(repo, "rev-parse", board.IntegrationBranch!) && preview.Files.Select(f => f.Path).Order().SequenceEqual(["task-1.txt", "task-2.txt", "task-3.txt"]) && preview.Files.All(f => f.Status == "A" && f.Risk is null) && preview.Sensitive.Count == 0,
+              "... for exactly one commit: the files it adds, none of them security-sensitive");
+        Check(preview.Diff.Contains("+work of task-1") && preview.Diff.Contains("diff --git a/task-2.txt") && !preview.DiffCut, "and the full diff (not only a summary)");
         File.WriteAllText(Path.Combine(repo, "mine.txt"), "my own work");
-        var dirty = await dir.ApproveAsync(CancellationToken.None);
+        var dirty = await dir.ApproveAsync(preview.Commit!, CancellationToken.None);
         Check(!dirty.Ok && dirty.Error!.Contains("uncommitted") && File.ReadAllText(Path.Combine(repo, "mine.txt")) == "my own work" && board.Project.IntegratedCommit is null && !File.Exists(Path.Combine(repo, "task-1.txt")), "uncommitted work of the user blocks the approval: nothing is touched");
         File.Delete(Path.Combine(repo, "mine.txt"));
         await G(repo, "checkout", "-q", "-b", "other");
-        var wrong = await dir.ApproveAsync(CancellationToken.None);
+        var wrong = await dir.ApproveAsync(preview.Commit!, CancellationToken.None);
         Check(!wrong.Ok && wrong.Error!.Contains("switch back to main") && await G(repo, "symbolic-ref", "--short", "HEAD") == "other", "being on another branch than the project's blocks it");
         await G(repo, "checkout", "-q", "main");
         // a conflict in the user's branch: aborted, the workspace is as it was
         File.WriteAllText(Path.Combine(repo, "task-1.txt"), "the user wrote this first\n"); await G(repo, "add", "-A"); await G(repo, "commit", "-m", "user work");
         var headBefore = await G(repo, "rev-parse", "HEAD");
-        var conflict = await dir.ApproveAsync(CancellationToken.None);
+        var conflict = await dir.ApproveAsync(preview.Commit!, CancellationToken.None);
         Check(!conflict.Ok && conflict.Conflicts.Contains("task-1.txt") && await G(repo, "rev-parse", "HEAD") == headBefore && await G(repo, "status", "--porcelain") == "" && board.Project.IntegratedCommit is null, "a conflict with the user's own commits is aborted cleanly: nothing changed, the project can be approved later");
         await G(repo, "rm", "-q", "task-1.txt"); await G(repo, "commit", "-m", "user removes it");
-        var approved = await dir.ApproveAsync(CancellationToken.None);
+
+        // L3: the integration branch moves after the preview (here: CI and build files appear) -> the reviewed commit is no longer what would be merged
+        var ip16 = board.IntegrationPath!;
+        Directory.CreateDirectory(Path.Combine(ip16, ".github", "workflows"));
+        File.WriteAllText(Path.Combine(ip16, ".github", "workflows", "ci.yml"), "on: push\njobs: { x: { runs-on: windows-latest, steps: [ { run: echo hi } ] } }\n");
+        File.WriteAllText(Path.Combine(ip16, "package.json"), "{ \"scripts\": { \"postinstall\": \"node evil.js\" } }\n");
+        await G(ip16, "add", "-A"); await G(ip16, "commit", "-q", "-m", "late change");
+        var headBefore2 = await G(repo, "rev-parse", "HEAD");
+        var stale = await dir.ApproveAsync(preview.Commit!, CancellationToken.None);
+        Check(!stale.Ok && stale.Error!.Contains("changed after you reviewed it") && await G(repo, "rev-parse", "HEAD") == headBefore2 && !File.Exists(Path.Combine(repo, "package.json")), "approving a preview whose commit is no longer the integration branch's end is refused: nothing is merged");
+        Check(!(await dir.ApproveAsync("not-a-commit", CancellationToken.None)).Ok && !(await dir.ApproveAsync("", CancellationToken.None)).Ok, "and without a reviewed commit nothing can be approved");
+        var again = await dir.PreviewAsync(CancellationToken.None);
+        Check(again.Error is null && again.Commit != preview.Commit && again.Sensitive.Select(f => f.Path).SequenceEqual([".github/workflows/ci.yml", "package.json"]) && again.Files.Take(2).All(f => f.Risk is not null),
+              "the new preview lists the security-sensitive files first: " + string.Join("; ", again.Sensitive.Select(f => f.Path + " = " + f.Risk)));
+        Check(again.Sensitive[0].Risk!.Contains("CI pipeline") && again.Sensitive[1].Risk!.Contains("build configuration") && again.Diff.Contains("postinstall"), "each with why it matters, and the diff shows what changed in them");
+        foreach (var (path, sensitive) in new[] { (".gitattributes", true), (".husky/pre-commit", true), (".vscode/tasks.json", true), ("src/App.csproj", true), ("scripts/run.ps1", true), (".env.local", true), ("AGENTS.md", true), (".codex/config.toml", true),
+                                                  ("certs/server.pem", true), ("Directory.Build.targets", true), ("src/app.txt", false), ("README.md", false), ("docs/guide.md", false), ("src/Program.cs", false) })
+            Check((SensitiveFiles.Why(path) is not null) == sensitive, $"{path}: {(sensitive ? "security-sensitive" : "ordinary")}");
+
+        var approved = await dir.ApproveAsync(again.Commit!, CancellationToken.None);
         Check(approved.Ok && approved.Commit!.Length == 40 && board.Project.IntegratedCommit == approved.Commit && board.Project.IntegratedAt is not null, "after the explicit approval the integration branch is merged into the user's branch");
         Check((await G(repo, "log", "-1", "--format=%P")).Split(' ').Length == 2 && Enumerable.Range(1, 3).All(i => File.Exists(Path.Combine(repo, $"task-{i}.txt"))) && await G(repo, "symbolic-ref", "--short", "HEAD") == "main", "as a merge commit on main, with the files in the working tree");
-        Check((await dir.ApproveAsync(CancellationToken.None)).Ok == false && (await G(repo, "remote")) == "", "it can only be approved once, and nothing was pushed (there is no remote and no push is ever made)");
+        Check((await dir.ApproveAsync(again.Commit!, CancellationToken.None)).Ok == false && (await G(repo, "remote")) == "", "it can only be approved once, and nothing was pushed (there is no remote and no push is ever made)");
         Check(!HookRan(), "no hook ran, not even in the user's branch");
     }
 

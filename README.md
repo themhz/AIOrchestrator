@@ -112,9 +112,11 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   work in every phase** (also between phases); **Retry / Continue** goes on from where it stopped or failed without repeating what is done (the Architect's plan,
   the planning, completed tasks). One Execution History record holds all phases.
 - The project is marked **Completed only after every task is done and the final review succeeded**. Then the work waits on the integration branch for your
-  **explicit approval**: the panel previews what would be merged, asks you to confirm, and only then merges the integration branch into the branch the project
-  started on (a merge commit, hooks off). It is refused if your workspace has uncommitted changes or is on another branch, a conflict is aborted and changes nothing,
-  and **nothing is ever pushed**. Manual workflows and the Task Board stay exactly as they were.
+  **explicit approval**: the panel previews what would be merged - the exact commit, the changed files and the **full diff**, with **security-sensitive files**
+  (CI pipelines, Git configuration and hooks, build and package files, scripts and programs, editor tasks, Codex/agent instructions, files that may hold
+  secrets) listed first with the reason; when there are any, you must tick that you read them. Only then does it merge **exactly the reviewed commit** into the
+  branch the project started on (a merge commit, hooks off): if the integration branch changed after the preview, nothing is merged. It is refused if your
+  workspace has uncommitted changes or is on another branch, a conflict is aborted and changes nothing, and **nothing is ever pushed**. Manual workflows and the Task Board stay exactly as they were.
 - **Restarts**: a project's execution is saved while it runs (its history record, the agent runs in progress, tokens, estimated costs, the
   budget limit and what it counted). If the application stops in the middle, the project shows as *Stopped*; opening it restores the SAME
   execution and history record, its usage, costs and budget limit, and *Retry / Continue* goes on without repeating completed work or counting
@@ -151,15 +153,29 @@ Reviewer feedback; the Architect and everything completed are not repeated.
 
 ### Security (every agent run)
 - `approval_policy=never`, hooks off, and **no** `danger-full-access` or approval-bypass flags: those are deliberately unsupported.
+- **No network for agents**: a read-only agent runs in Codex's read-only sandbox, which has no network access; a workspace-write agent gets
+  `network_access=false`. **Web search is disabled** for every run (a search, or the pages it fetches, could carry data out).
+- The commands an agent runs get **no environment variables whose names contain KEY, SECRET or TOKEN** (Codex's default exclusions, forced on).
+- **Codex's Windows sandbox must be set up** (`windows.sandbox` = `elevated` or `unelevated` in your Codex `config.toml`): without it Codex
+  cannot enforce read-only / workspace-write on Windows, so agents do not run. The browser and computer-use tools must be off, and a trusted project
+  may not set `notify`, `apps`, `browser_use` or `computer_use`.
 - ChatGPT login only: `OPENAI_API_KEY` and `CODEX_API_KEY` are removed from the environment of every Codex process.
 - MCP servers an agent may not use (user-level and project-level) are disabled for that run only; the shared Codex configuration is
-  never modified by a run.
+  never modified by a run. MCP servers run **outside** the sandbox (with your rights and network access): Agent Settings warns that an agent
+  could pass what it read to a permitted tool, so permit only the tools an agent needs.
 - The effective configuration is read back from Codex (`config/read`) and **verified before every run**, including retries and
   continued loops. If it cannot be verified, the agent does not run.
-- Live activity shows the command *lines* and messages Codex reports, redacted for credentials (tokens, passwords, keys, URLs with
-  passwords) and cut in length; at most 200 events are kept per agent run. The **output** of commands, the text of the model's reasoning
+- **One redaction everywhere**: the history, the live activity, agent memory, the Task Board and the project (plans, results, feedback,
+  notes, messages) all replace the same credentials (private keys, JWTs, GitHub / GitLab / AWS / Google / Slack / npm tokens, bearer and
+  authorization headers, `sk-` keys, URL passwords, `--token` options and `password: …`-style assignments).
+- Live activity shows the command *lines* and messages Codex reports, redacted and cut in length; at most 200 events are kept per agent run. The **output** of commands, the text of the model's reasoning
   and the arguments and results of tool calls are never read, shown or stored.
 - Workflow files, history files and memory are validated as untrusted input.
+- **A Project Workspace can never be** (or contain, or lie inside) a folder with credentials or one that runs code by itself: `.ssh`, `.aws`, `.azure`,
+  `.kube`, `.gnupg`, `.docker`, `.config`, `.codex`, your roaming application data (with the Windows Startup folder), your local application data
+  (except its Temp folder), the PowerShell profile folders, the Windows and Program Files folders, and this app's own data and program folders.
+- **Every process the app starts ends with it**: at start the app puts itself into a Windows **Job Object** (kill on close), so Codex, Git, MCP
+  servers it queries and the agents' commands end when the app ends - also when it crashes or is killed. If the job cannot be set up, the app does not start.
 
 ### Security (the orchestrator's own Git commands)
 Agents write files in their worktree (and, in sequential mode, in the Project Workspace), so nothing there may decide what Git starts:
@@ -181,10 +197,10 @@ Agents write files in their worktree (and, in sequential mode, in the Project Wo
   when the browser says where it comes from (`Origin`, `Sec-Fetch-Site`), come from the app's own page. This defeats **DNS rebinding** and
   cross-site requests, also on the Blazor / SignalR WebSocket.
 - **Sign-in**: every page, file and the Blazor connection needs a session cookie (HttpOnly, SameSite=Strict). When the app starts it opens your
-  default browser at its **sign-in link** (`http://localhost:<port>/auth#<token>`). The token is random and new at every start, kept in memory, and sits
-  in the link's *fragment*, which browsers never send to a server, so it never appears in a request or a log; the console only says where the app runs.
-  To open the app again (another browser, or after closing it), use the shortcut `Open AI Orchestrator (<port>).url` in
-  `%LOCALAPPDATA%\AIOrchestrator` (removed when the app stops). After a restart a new link is made.
+  default browser at its **sign-in link** (`http://localhost:<port>/auth#<token>`). The token is random and new at every start, kept in memory only,
+  and **works once**: the first sign-in uses it up, so the link is worthless wherever it was seen afterwards. It sits in the link's *fragment*, which
+  browsers never send to a server, so it never appears in a request or a log, and it is **never written to a file** (agents can read files on this
+  computer). That browser stays signed in while the app runs, also after it is closed; to use another browser, restart the app.
 
 ---
 
@@ -219,8 +235,8 @@ git clone <your-repository-url>
 cd AIOrchestrator
 dotnet run
 ```
-The app opens your default browser at its sign-in link and you are in (see *Security (who may use the app)*). To open it again later, use the
-shortcut `Open AI Orchestrator (5199).url` in `%LOCALAPPDATA%\AIOrchestrator`: just opening <http://localhost:5199> shows *Sign-in required*.
+The app opens your default browser at its sign-in link and you are in (see *Security (who may use the app)*). That browser stays signed in while the
+app runs (<http://localhost:5199> again works there); another browser shows *Sign-in required* - restart the app to get a new link.
 For a Release run:
 ```powershell
 dotnet run -c Release
@@ -248,7 +264,7 @@ Data is kept under `%LOCALAPPDATA%\AIOrchestrator\`. Each folder can be moved wi
 | `AIORCHESTRATOR_AGENTMEMORY` | `%LOCALAPPDATA%\AIOrchestrator\agent-memory` | persistent agent memories |
 | `AIORCHESTRATOR_TASKS` | `%LOCALAPPDATA%\AIOrchestrator\tasks` | Task Board data (one folder per workflow) |
 
-| `AIORCHESTRATOR_NO_BROWSER` | (not set) | `1`: do not open the browser at start (use the shortcut instead) |
+| `AIORCHESTRATOR_NO_BROWSER` | (not set) | `1`: do not open the browser at start (then only a launcher with its own token can sign in) |
 | `AIORCHESTRATOR_ACCESS_TOKEN` | (random) | for launchers only (the test runners): the sign-in token to use, 32-256 letters, digits, `-` or `_`; removed from the app's environment at once and never printed |
 
 The listening address is set in [`Properties/launchSettings.json`](Properties/launchSettings.json) (default `http://localhost:5199`)
@@ -261,7 +277,9 @@ or with `--urls`. Only loopback addresses are accepted, and only the browser tha
 ```
 AIOrchestrator.csproj        the web app
 Program.cs                   host setup
-LocalAccess.cs               who may use the app: loopback only, Host / Origin checks, the sign-in link and the session cookie
+LocalAccess.cs               who may use the app: loopback only, Host / Origin checks, the single-use sign-in link and the session cookie
+ProcessJob.cs                the Windows Job Object that ends every process the app started when the app ends (also on a crash)
+Redaction.cs                 the one set of credential-redaction rules for the history, activity, memory and Task Board
 Components/Pages/Home.*      the single page: canvas, run/retry/continue, history, memory, MCP, usage (partial classes)
 WorkflowExecutor.cs          runs a graph: parallel branches, IF, Loop, pause/stop, retry, continue loop
 RetryState.cs                what is kept to retry a failed agent or continue an exhausted loop
@@ -319,6 +337,18 @@ Codex exist too, but only run if you opt in explicitly. See [`tests/README.md`](
 - Execution profiles choose reasoning efforts only for agents that have a model set; their effort table and prompt sizes have not yet been
   tuned against real Codex runs.
 - With worktree isolation, an agent that works on two tasks at the same time has one node on the canvas: its live display shows the latest run.
+
+### Security: what is NOT guaranteed
+- **Agents can read files on this computer.** Codex's read-only sandbox (and workspace-write, outside the workspace) lets an agent read whatever your
+  Windows user can read, including credential files; only writing is limited. Without network or web search it cannot send them anywhere itself, but
+  it can put what it read into its answer (stored redacted, shown to you) or into a call of a permitted MCP tool - MCP servers run outside the sandbox.
+- The sandbox itself is Codex's: the app verifies that Codex reports the settings above as in effect (and that its Windows sandbox is set up), not
+  how the operating system enforces them.
+- Processes that Codex's Windows sandbox starts through its own service (not as children of this app) are ended by Codex, not by the app's Job Object.
+- Until the first sign-in, the sign-in link is in the browser's command line (readable by your other programs); it is worthless once used. The
+  browser keeps the session cookie in its own profile.
+- The list of security-sensitive files in the approval preview is a heuristic: read the whole diff (it is cut after 200 KB in the panel; use
+  `git diff` for the rest).
 
 ## License
 

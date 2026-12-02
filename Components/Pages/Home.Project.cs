@@ -13,7 +13,9 @@ public partial class Home
     private string? projNotice;
     private bool projNoticeIsError, projConfirmApprove, projConfirmReset, projBusy;
     private GitInfo? projGit;
-    private string? projPreview, projPreviewError;
+    private MergePreview? projPreview;      // what the approval would merge: the exact commit, the files (sensitive ones flagged) and the diff
+    private string? projPreviewError;
+    private bool projAckSensitive;          // the person confirmed having read the security-sensitive changes
 
     private ProjectInfo? Proj => board?.Project;
 
@@ -43,7 +45,12 @@ public partial class Home
     private async Task LoadPreviewAsync()
     {
         if (board is not { Project: { Status: ProjectStatus.Completed, IntegratedCommit: null } } || workspace is null || wfName is null) { (projPreview, projPreviewError) = (null, null); return; }
-        try { (projPreviewError, projPreview) = await NewDirector().PreviewAsync(CancellationToken.None); }
+        try
+        {
+            var preview = await NewDirector().PreviewAsync(CancellationToken.None);
+            if (preview.Commit != projPreview?.Commit) projAckSensitive = false;   // a new commit needs a new look
+            (projPreviewError, projPreview) = (preview.Error, preview.Error is null ? preview : null);
+        }
         catch (Exception ex) { (projPreviewError, projPreview) = (ex.Message, null); }
         await InvokeAsync(StateHasChanged);
     }
@@ -172,18 +179,19 @@ public partial class Home
     // ---- the approval ---------------------------------------------------------------------------------------------------------------
 
     private void RequestApprove() => projConfirmApprove = true;
+    private bool ApproveReady => projPreview is { Commit: not null } pv && (pv.Sensitive.Count == 0 || projAckSensitive);
     private void CancelApprove() => projConfirmApprove = false;
 
     // The only thing in the app that writes to the user's own branch, and only from this explicit confirmation. Never pushes.
     private async Task ApproveIntegrationAsync()
     {
-        if (running || projBusy || board is not { Project: { Status: ProjectStatus.Completed, IntegratedCommit: null } } || !projConfirmApprove) return;
+        if (running || projBusy || board is not { Project: { Status: ProjectStatus.Completed, IntegratedCommit: null } } || !projConfirmApprove || !ApproveReady) return;
         projBusy = true;
         projNotice = null;
         try
         {
             var target = board.Project.TargetBranch;
-            var result = await NewDirector().ApproveAsync(CancellationToken.None);
+            var result = await NewDirector().ApproveAsync(projPreview!.Commit!, CancellationToken.None);   // exactly the reviewed commit
             if (result.Ok)
             {
                 (projNotice, projNoticeIsError) = ($"Integrated into {target} (merge commit {Short(result.Commit)}). Nothing was pushed.", false);
@@ -207,7 +215,8 @@ public partial class Home
         finally
         {
             (projBusy, projConfirmApprove) = (false, false);
-            (projPreview, projPreviewError) = (null, null);
+            if (board?.Project.IntegratedCommit is not null) (projPreview, projPreviewError) = (null, null);
+            else _ = LoadPreviewAsync();   // not merged: the preview is read again (the branch may have moved)
         }
     }
 

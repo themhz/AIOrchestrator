@@ -264,6 +264,66 @@ Console.WriteLine("7. Local access (H2): loopback addresses only, and the access
     Check(!LocalAccess.Create().FromLauncher, "without a launcher the token is random and kept in memory only");
 }
 
+Console.WriteLine("8. M1 / M2 / L1 / L2: a sign-in link that works once, the Job Object, one redaction everywhere, protected folders");
+{
+    // M1: the random sign-in token works ONCE (the link is worthless afterwards wherever it was seen); a launcher's token more than once
+    async Task<int> SignIn(LocalAccess access, string token)
+    {
+        var ctx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        (ctx.Connection.RemoteIpAddress, ctx.Connection.LocalPort) = (System.Net.IPAddress.Loopback, 5199);
+        (ctx.Request.Method, ctx.Request.Path, ctx.Request.Scheme, ctx.Request.Host) = ("POST", "/auth", "http", new Microsoft.AspNetCore.Http.HostString("localhost", 5199));
+        var body = System.Text.Encoding.UTF8.GetBytes("token=" + Uri.EscapeDataString(token));
+        (ctx.Request.ContentType, ctx.Request.Body, ctx.Request.ContentLength) = ("application/x-www-form-urlencoded", new MemoryStream(body), body.Length);
+        ctx.Response.Body = new MemoryStream();
+        await access.HandleAsync(ctx, _ => Task.CompletedTask);
+        return ctx.Response.StatusCode;
+    }
+    var token = new string('r', 43);
+    var once = LocalAccess.ForTests(token, fromLauncher: false);
+    Check(await SignIn(once, "x" + token) == 401 && await SignIn(once, token) == 204, "a wrong guess does not use the token up; the right one signs in");
+    Check(await SignIn(once, token) == 401, "the same random token a second time: refused (it works once)");
+    var launcher = LocalAccess.ForTests(token, fromLauncher: true);
+    Check(await SignIn(launcher, token) == 204 && await SignIn(launcher, token) == 204, "a launcher's token (the test runners) can be used again");
+    var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AIOrchestrator");
+    Check(!Directory.Exists(appData) || !Directory.EnumerateFiles(appData, "*.url", SearchOption.AllDirectories).Any(), "no shortcut holding a sign-in link is written (agents can read files on this computer)");
+
+    // M2: the Job Object
+    Check(ProcessJob.Enter() is null && ProcessJob.Active && ProcessJob.Enter() is null, "the process puts itself into a kill-on-close Job Object (once)");
+    using (var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c ping -n 5 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!)
+    {
+        Check(ProcessJob.Contains(child), "a process it starts belongs to the job from its first instruction (it ends with the app, also on a crash)");
+        child.Kill(entireProcessTree: true);
+    }
+
+    // L1: one set of rules for the history, the activity, memory and the Task Board
+    var jwt = "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0" + ".abcDEF_ghijk";
+    var gh = "gh" + "p_" + new string('a', 36);
+    var key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----";
+    var text = $"jwt {jwt} gh {gh} aws AKIA{new string('B', 16)} url https://me:p4ssw0rd@example.com key {key} password: swordfish99 bearer Bearer {new string('c', 30)}";
+    var cleaned = ExecutionStore.Clean(text)!;
+    Check(new[] { jwt, gh, "AKIA" + new string('B', 16), "p4ssw0rd", "OPENSSH PRIVATE KEY", "swordfish99", new string('c', 30) }.All(s => !cleaned.Contains(s)), "the history redacts JWTs, GitHub / AWS tokens, URL passwords, private keys, password assignments and bearer tokens: " + cleaned);
+    Check(ActivityText.Clean(text) is var shown && !shown.Contains(jwt) && !shown.Contains(gh) && !shown.Contains("swordfish99"), "the live activity uses the very same rules");
+    Check(ExecutionStore.Clean("max_tokens: 100, token_count = 3, see README.md") == "max_tokens: 100, token_count = 3, see README.md", "ordinary text that only mentions tokens is left alone");
+    var board = new TaskBoard("wf", null);
+    board.Add(new TaskInput("Deploy", $"use {gh} and {jwt}", TaskPriority.Low, [$"login with password: swordfish99"], [], "agent-1", TaskState.Pending), new HashSet<string> { "agent-1" }, out _);
+    var stored = board.ToJson();
+    Check(!stored.Contains(gh) && !stored.Contains(jwt) && !stored.Contains("swordfish99") && stored.Contains("Deploy"), "the Task Board stores tasks with the same redaction");
+
+    // L2: folders an agent must never be able to write to
+    var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    var roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+    foreach (var (what, folder) in new[] { ("SSH keys", Path.Combine(profile, ".ssh")), ("inside .ssh", Path.Combine(profile, ".ssh", "keys")), ("AWS", Path.Combine(profile, ".aws")), ("Azure", Path.Combine(profile, ".azure")),
+                                            ("Kubernetes", Path.Combine(profile, ".kube")), ("GnuPG", Path.Combine(profile, ".gnupg")), ("Docker", Path.Combine(profile, ".docker")), ("Codex", Path.Combine(profile, ".codex")),
+                                            ("the Startup folder", Environment.GetFolderPath(Environment.SpecialFolder.Startup)), ("roaming app data", roaming), ("a program's roaming data", Path.Combine(roaming, "GitHub CLI")),
+                                            ("local app data", local), ("a browser profile", Path.Combine(local, "Google", "Chrome", "User Data")), ("AppData", Path.Combine(profile, "AppData")),
+                                            ("the PowerShell profile", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "WindowsPowerShell")) })
+        Check(ProjectWorkspace.Check(folder) is not null, $"refused as a workspace: {what}");
+    var temp = Path.Combine(Path.GetTempPath().TrimEnd('\\'), "aio-ws-check");
+    Check(ProjectWorkspace.Check(temp) is null && ProjectWorkspace.Check(Path.Combine(profile, "source", "repos", "MyApp")) is null && ProjectWorkspace.Check(@"C:\Projects\MyApp") is null,
+          "ordinary project folders (and the temp folder) are still accepted");
+}
+
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
 

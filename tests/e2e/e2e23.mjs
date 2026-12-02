@@ -107,6 +107,8 @@ check("the app server got EXACTLY the overrides codex exec gets (same effective 
 const timeline = [...rd.map(r => ["read", r.ts]), ...execs().map(x => [x.agent, x.ts])].sort((x, y) => x[1] - y[1]).map(x => x[0]);
 check("the verification comes BEFORE each agent's codex exec", seq(timeline, ["read", "ARCH", "read", "DEV"]), timeline.join(" > "));
 check("what Codex reported as effective: approvals never, the right sandbox, hooks off, workspace-write limits for the writer", ef.length === 2 && ef[0].effective.approval_policy === "never" && ef[0].effective.sandbox_mode === "workspace-write" && ef[0].effective.hooks === false && seq(ef[0].effective.write.writable_roots, []) && ef[0].effective.write.network_access === false && ef[1].effective.sandbox_mode === "read-only" && ef[1].effective.hooks === false, JSON.stringify(ef.map(x => x.effective)));
+check("web search is disabled and the agents' commands get no KEY / SECRET / TOKEN variables: given to every codex exec (both sandbox modes)", [a, d].every(x => x.argv.includes("web_search=disabled") && x.argv.includes("shell_environment_policy.ignore_default_excludes=false")));
+check("... and verified as effective, with Codex's Windows sandbox on", ef.every(x => x.effective.web_search === "disabled" && x.effective.env_default_excludes_ignored === false && x.effective.windows_sandbox === "elevated"), JSON.stringify(ef.map(x => [x.effective.web_search, x.effective.env_default_excludes_ignored, x.effective.windows_sandbox])));
 check("MCP permissions are still enforced (Architect files:read only, Developer nothing)", seq(arch().enabled.map(x => x.name), ["files"]) && seq(arch().enabled[0].tools, ["read"]) && seq(dev().enabled.map(x => x.name), []) && seq(ef[0].effective.mcp_enabled, ["files"]) && seq(ef[1].effective.mcp_enabled, []));
 
 console.log("-- 2: project settings cannot weaken the restrictions");
@@ -117,11 +119,14 @@ s = await scenario({ config: "approval_policy = \"on-request\"\nsandbox_mode = \
 check("the same project NOT trusted: Codex does not load it (we never trust it); the run completes, the effective values are the safe ones", (await status("agent-2")) === "Completed" && effectives()[0].projectLayer?.loaded === false && effectives()[0].effective.approval_policy === "never" && effectives()[0].effective.hooks === false);
 s = await scenario({ user: { approval_policy: "on-request", sandbox_mode: "danger-full-access" } });
 check("a dangerous USER-level setting (danger-full-access) is overridden too: the run uses workspace-write / read-only", (await status("agent-2")) === "Completed" && effectives()[0].effective.sandbox_mode === "workspace-write" && effectives()[1].effective.sandbox_mode === "read-only");
+s = await scenario({ user: { approval_policy: "on-request", sandbox_mode: "workspace-write", web_search: "live", shell_environment_policy: { ignore_default_excludes: true } } });
+check("live web search and passing every variable, set at the user level: overridden for the run (disabled, default exclusions on)", (await status("agent-2")) === "Completed" && effectives().every(x => x.effective.web_search === "disabled" && x.effective.env_default_excludes_ignored === false));
 
 console.log("-- 3: a loaded project configuration may not set what the overrides cannot pin down");
 for (const [key, config] of [
   ["profile", "profile = \"yolo\"\n"], ["permissions", "[permissions.p]\nfoo = 1\n"], ["default_permissions", "default_permissions = \"p\"\n"],
   ["shell_environment_policy", "[shell_environment_policy]\ninherit = \"all\"\n"], ["windows", "[windows]\nsandbox = \"none\"\n"], ["projects", "[projects.\"C:\\\\x\"]\ntrust_level = \"trusted\"\n"],
+  ["notify", "notify = [\"powershell\", \"-c\", \"x\"]\n"], ["browser_use", "[browser_use]\nenabled = true\n"], ["computer_use", "[computer_use]\nenabled = true\n"], ["apps", "[apps.x]\nenabled = true\n"],
 ]) {
   await scenario({ config });
   check(`blocked: a trusted project that sets '${key}'`, await blockedWith(new RegExp(`Security configuration cannot be verified: the project configuration '.*' sets '${key}'`)), (await nodeText("agent-1")).slice(0, 200));
@@ -140,6 +145,12 @@ const failures = [
   ["an MCP server not permitted for the agent is still enabled", { cfgmode: "mcp-leak" }, /Security configuration cannot be verified: MCP server 'ghost' would still be enabled/],
   ["the MCP tool permissions are not in effect", { cfgmode: "mcp-tools" }, /Security configuration cannot be verified: the tool permissions of MCP server 'files' are not in effect/],
   ["Codex does not answer (20 s timeout)", { cfgmode: "hang" }, /Security configuration cannot be verified: Codex did not answer in time/],
+  ["web search cannot be disabled", { cfgmode: "ignore-websearch" }, /Security configuration cannot be verified: web search is not disabled \(web_search is 'cached'\)/],
+  ["secret environment variables would reach the agent's commands", { cfgmode: "ignore-envpolicy" }, /Security configuration cannot be verified: the commands of the agent would get environment variables that hold keys, secrets or tokens/],
+  ["Codex's Windows sandbox is not set up", { cfgmode: "no-windows-sandbox" }, /Security configuration cannot be verified: Codex's Windows sandbox is not enabled/],
+  ["Codex's Windows sandbox is switched off in the user configuration", { user: { approval_policy: "on-request", sandbox_mode: "workspace-write", windows: { sandbox: "none" } } }, /Codex's Windows sandbox is not enabled/],
+  ["the browser tool is enabled in the user configuration", { user: { approval_policy: "on-request", sandbox_mode: "workspace-write", browser_use: { enabled: true } } }, /'browser_use' is enabled in the Codex configuration/],
+  ["the computer-use tool is enabled in the user configuration", { user: { approval_policy: "on-request", sandbox_mode: "workspace-write", computer_use: true } }, /'computer_use' is enabled in the Codex configuration/],
 ];
 for (const [label, opts, re] of failures) {
   await scenario(opts);
@@ -155,7 +166,7 @@ await scenario({ noWorkspace: true, sandbox: "read-only" });
 check("config/read is asked in this app's folder, which codex exec inherits", reads().length === 2 && reads().every(r => samePath(r.params.cwd, APP)) && spawnsCfg().every(x => samePath(x.cwd, APP)) && (await status("agent-2")) === "Completed", JSON.stringify(reads().map(r => r.params.cwd)));
 
 console.log("-- 6: summary");
-check("hooks were disabled in EVERY codex exec of every scenario above (" + anyExec + " runs)", anyExec >= 14 && hooksOffEverywhere);
+check("hooks were disabled in EVERY codex exec of every scenario above (" + anyExec + " runs)", anyExec >= 16 && hooksOffEverywhere);
 check("no project was ever trusted by this app: no trust setting on any codex command in any scenario", !trustLeak);
 check("the user's (shared) configuration was never modified: no add/remove command, the fake user config and MCP list are untouched", !sharedTouched && fs.readFileSync(MCPFILE, "utf8") === JSON.stringify(GLOBAL) && !fs.existsSync(USERCFG));
 

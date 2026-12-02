@@ -358,19 +358,14 @@ public static partial class ExecutionStore
 
     public static string? ValidateId(string? id) => id is not null && IdPattern.IsMatch(id) ? null : "Invalid execution id.";
 
-    // Credentials must never reach the history: the values of the API-key variables and anything shaped like a key or
-    // bearer token are replaced, and very long texts are cut.
+    // Credentials must never reach the history (nor the activity, memory or Task Board, which use this too): the same rules everywhere
+    // (see Redaction.cs), and very long texts are cut.
     public static string? Clean(string? text)
     {
         if (text is null) return null;
-        foreach (var name in new[] { "OPENAI_API_KEY", "CODEX_API_KEY" })
-            if (Environment.GetEnvironmentVariable(name) is { Length: >= 8 } secret) text = text.Replace(secret, "[redacted]");
-        text = Secrets().Replace(text, "[redacted]");
+        text = Redaction.Redact(text);
         return text.Length <= MaxText ? text : text[..MaxText] + "\n… (cut: too long to store)";
     }
-
-    [GeneratedRegex(@"\bsk-[A-Za-z0-9_\-]{16,}|\b[Bb]earer\s+[A-Za-z0-9._~+/=\-]{16,}")]
-    private static partial Regex Secrets();
 
     private static string PathOf(string id)
     {

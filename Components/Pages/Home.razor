@@ -705,16 +705,41 @@
                         {
                             <p class="proj-await"><b>The project is complete and waits for your approval.</b> The work is on the branch <b class="proj-integration-branch">@board.IntegrationBranch</b>; your branch <b>@pj.TargetBranch</b> has not been changed.</p>
                             @if (projPreviewError is not null) { <p class="hint proj-preview-error">@projPreviewError</p> }
-                            else if (projPreview is not null) { <pre class="proj-preview">@projPreview</pre> }
+                            else if (projPreview is { } pv)
+                            {
+                                <pre class="proj-preview">@pv.Summary</pre>
+                                @if (pv.Sensitive.Count > 0)
+                                {
+                                    @* L3: files that can run code, change how Git or tools behave, or hold secrets come first, with the reason *@
+                                    <div class="proj-sensitive">
+                                        <p class="hint"><b>⚠ Security-sensitive changes (@pv.Sensitive.Count):</b> these files can run code, change how Git or your tools behave, or hold secrets. Read them in the diff before you approve.</p>
+                                        <ul>
+                                            @foreach (var f in pv.Sensitive) { <li class="proj-sensitive-file"><code>@f.Path</code> (@FileStatus(f.Status)) - @f.Risk</li> }
+                                        </ul>
+                                    </div>
+                                }
+                                <details class="proj-diff-box">
+                                    <summary>Changed files (@pv.Files.Count) and the full diff of commit @Short(pv.Commit)</summary>
+                                    <ul class="proj-files">
+                                        @foreach (var f in pv.Files) { <li class="@(f.Risk is null ? "proj-file" : "proj-file proj-file-risk")">@FileStatus(f.Status) <code>@f.Path</code></li> }
+                                    </ul>
+                                    <pre class="proj-diff">@pv.Diff</pre>
+                                    @if (pv.DiffCut) { <p class="hint proj-diff-cut">The diff is longer than the @(MergePreview.MaxDiff / 1000) KB shown here: see all of it with <code>git diff @pj.TargetBranch...@pv.Commit</code> in your workspace.</p> }
+                                </details>
+                            }
                             @if (projConfirmApprove)
                             {
-                                <p class="hint proj-confirm-text">This merges @board.IntegrationBranch into @pj.TargetBranch of your workspace (a merge commit; hooks are not run; nothing is pushed). It is refused if your workspace has uncommitted changes or is on another branch.</p>
-                                <button class="proj-approve-confirm" @onclick="ApproveIntegrationAsync" disabled="@(running || projBusy)">Yes, integrate into @pj.TargetBranch</button>
+                                <p class="hint proj-confirm-text">This merges exactly the reviewed commit @Short(projPreview?.Commit) of @board.IntegrationBranch into @pj.TargetBranch of your workspace (a merge commit; hooks are not run; nothing is pushed). It is refused if your workspace has uncommitted changes or is on another branch, or if the integration branch changed since this preview.</p>
+                                @if (projPreview is { Sensitive.Count: > 0 })
+                                {
+                                    <label class="proj-ack"><input type="checkbox" class="proj-ack-sensitive" checked="@projAckSensitive" @onchange="e => projAckSensitive = (bool)e.Value!" /> I have read the security-sensitive changes listed above.</label>
+                                }
+                                <button class="proj-approve-confirm" @onclick="ApproveIntegrationAsync" disabled="@(running || projBusy || !ApproveReady)">Yes, integrate into @pj.TargetBranch</button>
                                 <button class="secondary proj-approve-cancel" @onclick="CancelApprove">Cancel</button>
                             }
                             else
                             {
-                                <button class="proj-approve" @onclick="RequestApprove" disabled="@(running || projBusy || projPreviewError is not null)">Approve integration into @pj.TargetBranch</button>
+                                <button class="proj-approve" @onclick="RequestApprove" disabled="@(running || projBusy || projPreviewError is not null || projPreview is null)">Approve integration into @pj.TargetBranch</button>
                             }
                         }
                     </div>
@@ -1116,6 +1141,13 @@
                     else if (FormMcpNames.Count == 0)
                     {
                         <p class="mcp-empty">No enabled MCP servers are configured in Codex.</p>
+                    }
+                    @if (formPerm.Count > 0)
+                    {
+                        @* M1: MCP servers run outside the Codex sandbox, so a permitted tool is a way out for whatever the agent read. *@
+                        <p class="mcp-meta mcp-exfil-warning">⚠ MCP servers run <b>outside</b> the Codex sandbox, with your user's rights and network access. An agent can read
+                            files on this computer (also read-only agents) and could pass what it read to a permitted tool. Permit only the tools this agent needs,
+                            from servers you trust.</p>
                     }
                     @foreach (var name in FormMcpNames)
                     {

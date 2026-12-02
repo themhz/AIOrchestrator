@@ -82,7 +82,7 @@ suite covers; for example:
 | `e2e16`, `e2e17` | saving and loading workflows, the execution history |
 | `e2e18`, `e2e19` | shared memory, agent memory |
 | `e2e20` | token usage and subscription limits |
-| `e2e21`–`e2e23` | Project Workspace and sandbox, project-level MCP configuration, the verified security configuration |
+| `e2e21`–`e2e23` | Project Workspace and sandbox, project-level MCP configuration, the verified security configuration (also: web search off, no secret environment variables for agents' commands, Codex's Windows sandbox set up, browser / computer-use tools off) |
 | `e2e24` | session reuse |
 | `e2e25`, `e2e26` | UTF-8 handling, cost estimates per model |
 | `e2e27`, `e2e28` | Stop, Pause/Resume |
@@ -93,9 +93,9 @@ suite covers; for example:
 | `e2e34` | Live agent activity: the current activity and elapsed time, the scrollable list, redaction, loops, parallel branches, Stop, Retry, history |
 | `e2e35` | Task Board: create / edit / assign / move / delete, circular dependencies, persistence, isolation per workflow and workspace, storage outside the workspace |
 | `e2e42` | Who may use the app (security, raw HTTP + the browser): nothing without the session cookie (pages, files, Blazor negotiation and WebSocket), signing in, Host checks against DNS rebinding, Origin / Sec-Fetch-Site checks, framing headers, a browser without the sign-in link, loopback-only start (refused addresses), the token never in the output |
-| `e2e41` | A REAL restart of the application (killed in the middle of a project, started again): the same history record, tokens, costs and budget limit restored, the interrupted run as unknown cost, nothing repeated or counted twice |
+| `e2e41` | A REAL restart of the application (ONLY its process killed in the middle of a project: its Job Object ends the running agent, its cmd.exe and child; then started again): the same history record, tokens, costs and budget limit restored, the interrupted run as unknown cost, nothing repeated or counted twice |
 | `e2e40` | Execution profiles (real Git, fake Codex): Economy vs Quality efforts per role and complexity, review-only tasks left out, deferred reviews, concise prompts, cost per phase and task |
-| `e2e39` | Autonomous team (Start Project, real Git, fake Codex): team selection, all phases, read-only Architect and final review, explicit approval before the user's branch, Stop / Continue, budget pause between phases |
+| `e2e39` | Autonomous team (Start Project, real Git, fake Codex): team selection, all phases, read-only Architect and final review, the detailed approval preview (files, full diff, exact commit), explicit approval before the user's branch, Stop / Continue, budget pause between phases |
 | `e2e38` | Git worktree isolation (real Git, fake Codex): parallel tasks in their own worktrees, dependencies, integration before Completed, conflicts, no changes to the workspace's branch, no hooks, removal, sequential mode |
 | `e2e37` | Usage Budget: entry and validation, the progress display, pausing when it is reached or the cost is unknown, raising it and resuming, Retry / Continue Loop / parallel / tasks, the history |
 | `e2e36` | Project Manager and task execution: validated plans, duplicates, scheduling by dependencies, task context, automatic statuses, review and corrections, limits, failures, Stop, sessions, usage, history |

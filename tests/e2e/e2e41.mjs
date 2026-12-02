@@ -46,7 +46,7 @@ const editAgent = async (n, instr) => { await click(`#node-${n} button.settings`
 const listenerPid = () => { try { return execFileSync("powershell", ["-NoProfile", "-Command", "(Get-NetTCPConnection -LocalPort 5199 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess"], { encoding: "utf8" }).trim(); } catch { return ""; } };
 const killApp = async () => {
   const pid = listenerPid();
-  if (pid) { try { execFileSync("taskkill", ["/PID", pid, "/T", "/F"], { stdio: "ignore" }); } catch { } }   // like a crash: no shutdown, the running agents die with it
+  if (pid) { try { execFileSync("taskkill", ["/PID", pid, "/F"], { stdio: "ignore" }); } catch { } }   // like a crash: ONLY the app's process, no shutdown; its Job Object takes the running agents with it
   for (let i = 0; i < 60 && listenerPid() !== ""; i++) await sleep(500);
   return pid !== "" && listenerPid() === "";
 };
@@ -67,7 +67,10 @@ const mkRepo = name => {
 };
 const U = "STUBUSAGE 400000 0 0";   // 20 credits per run on gpt-6.2-sol
 const M = { model: "gpt-6.2-sol" };
-const devB = hang => `DEVB\nSTUBFINAL done\nSTUBWRITE b.txt bravo\n${U}${hang ? "\nSTUBHANG 600" : ""}`;
+const devB = hang => `DEVB\nSTUBFINAL done\nSTUBWRITE b.txt bravo\n${U}${hang ? "\nSTUBHANG 600\nSTUBCHILD" : ""}`;   // (hanging, with a child process of its own)
+const PIDS = E.STUBPIDFILE;
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const pidsOf = agent => (fs.existsSync(PIDS) ? fs.readFileSync(PIDS, "utf8") : "").split("\n").filter(Boolean).map(l => JSON.parse(l)).filter(x => x.agent === agent).flatMap(x => [x.pid, x.ppid, x.child]).filter(Boolean);
 const nodes = [{ id: "requirements", type: "requirements", x: 40, y: 100, slot: 0 },
   { id: "agent-1", type: "agent", x: 460, y: 100, slot: 1, name: "Architect", instructions: `ARCH\nSTUBFINAL PLAN: two files\n${U}`, ...M },
   { id: "agent-2", type: "agent", x: 40, y: 760, slot: 2, name: "DevA", instructions: `DEVA\nSTUBFINAL done\nSTUBWRITE a.txt alpha\n${U}`, sandbox: "workspace-write", ...M },
@@ -107,7 +110,10 @@ const usedBefore = before[0].budget.consumedCredits;
 check("the record already holds the finished runs (Architect, Project Manager, DevA, its review) and the budget of 500 with what it used", before[0].steps.filter(s => s.type === "agent").length === 4 && before[0].budget.credits === 500 && Math.abs(usedBefore - 80) < 0.01, JSON.stringify(before[0].budget));
 check("the board knows its execution", board().project.executionId === RECORD && board().project.status === "Running");
 const callsBefore = names().length;
+const devBPids = pidsOf("DEVB");
+check("(DevB's agent is running: the fake Codex, its cmd.exe and a child process of its own are alive)", devBPids.length === 3 && devBPids.every(alive), JSON.stringify(devBPids));
 check("the application was killed (no clean shutdown)", await killApp());
+check("ONLY the app's process was killed, yet the agent it had started died with it (the app's Windows Job Object): the fake Codex, its cmd.exe and its child", await waitFor(async () => devBPids.every(p => !alive(p)), 15), JSON.stringify(devBPids.map(alive)));
 check("the record still says Running, with DevB's run in progress: nothing was finished", recordsOf()[0].status === "Running" && recordsOf()[0].running?.length === 1);
 
 console.log("-- 2: after the restart: the execution is restored");

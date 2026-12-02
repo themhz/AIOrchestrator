@@ -74,4 +74,5 @@ public partial class Home
         : $"Git repository on {taskGit.Branch ?? "a detached HEAD"} at {taskGit.Head![..8]}" + (taskGit.Uncommitted > 0 ? $" · {taskGit.Uncommitted} uncommitted file(s) in the workspace are NOT part of the worktrees (they start from the last commit)" : "");
 
     private static string Short(string? sha) => sha is null ? "" : sha[..Math.Min(8, sha.Length)];
+    private static string FileStatus(string status) => status.FirstOrDefault() switch { 'A' => "added", 'M' => "changed", 'D' => "deleted", 'T' => "type changed", 'C' => "copied", 'R' => "renamed", _ => status };
 }

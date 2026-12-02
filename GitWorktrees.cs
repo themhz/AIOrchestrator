@@ -325,6 +325,48 @@ public static class GitCli
 
 public sealed record IntegrationResult(bool Ok, string? Commit, IReadOnlyList<string> Conflicts, string? Error);
 
+// One file the approval would change in the user's branch: its status (A added, M modified, D deleted, ...), its path, and why it deserves a careful look (null: ordinary).
+public sealed record ChangedFile(string Status, string Path, string? Risk);
+
+// What an approval would merge into the user's branch (L3 of the v1.0 security audit): the exact commit, the changed files (security-sensitive ones
+// flagged) and the full diff. The approval merges exactly this commit: if the integration branch moved since, it is refused.
+public sealed record MergePreview(string? Error, string Summary, string? Commit, IReadOnlyList<ChangedFile> Files, string Diff, bool DiffCut)
+{
+    public const int MaxDiff = 200_000;
+    public static MergePreview Failed(string error) => new(error, "", null, [], "", false);
+    public IReadOnlyList<ChangedFile> Sensitive => [.. Files.Where(f => f.Risk is not null)];
+}
+
+// Files that can run code, change how Git or tools behave, or hold secrets: highlighted before they go into the user's branch.
+public static class SensitiveFiles
+{
+    private static readonly string[] ScriptExtensions = [".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".sh", ".bash", ".vbs", ".wsf", ".reg", ".lnk", ".scr", ".exe", ".dll", ".msi", ".com", ".jar"];
+    private static readonly string[] SecretExtensions = [".pem", ".key", ".pfx", ".p12", ".jks", ".keystore", ".ppk", ".kdbx"];
+    private static readonly string[] BuildFiles = ["package.json", ".npmrc", ".yarnrc", ".yarnrc.yml", "makefile", "dockerfile", "docker-compose.yml", "compose.yml", "setup.py", "setup.cfg", "pyproject.toml",
+                                                   "requirements.txt", "build.gradle", "build.gradle.kts", "pom.xml", "cargo.toml", "build.rs", "nuget.config", "global.json", "directory.build.props", "directory.build.targets", "directory.packages.props"];
+
+    public static string? Why(string path)
+    {
+        var p = path.Replace('\\', '/').ToLowerInvariant();
+        var name = p[(p.LastIndexOf('/') + 1)..];
+        var ext = Path.GetExtension(name);
+        if (p.StartsWith(".github/workflows/") || p.StartsWith(".github/actions/") || p.StartsWith(".circleci/") || name is ".gitlab-ci.yml" or "azure-pipelines.yml" or "jenkinsfile")
+            return "a CI pipeline: it runs code on your CI, with its secrets";
+        if (name is ".gitattributes" or ".gitmodules" or ".gitconfig" or ".lfsconfig" || p.StartsWith(".githooks/") || p.StartsWith(".husky/"))
+            return "changes how Git behaves or which hooks run";
+        if (p.StartsWith(".codex/") || name is "agents.md" or "agents.override.md")
+            return "configuration or instructions for Codex agents";
+        if (p.StartsWith(".vscode/") || p.StartsWith(".devcontainer/") || p.StartsWith(".idea/"))
+            return "editor or dev-container configuration: it can run tasks when the folder is opened";
+        if (BuildFiles.Contains(name) || ext is ".csproj" or ".vbproj" or ".fsproj" or ".props" or ".targets" or ".sln")
+            return "build configuration: it can run code when the project is built, restored or installed";
+        if (ScriptExtensions.Contains(ext)) return "a script or program";
+        if (name.StartsWith(".env") || SecretExtensions.Contains(ext) || name is "id_rsa" or "id_ecdsa" or "id_ed25519" or "credentials" or ".git-credentials" or ".netrc")
+            return "may hold secrets";
+        return null;
+    }
+}
+
 // The worktrees of ONE workflow in ONE Project Workspace (a Git repository). It holds no state: what exists is recorded on the Task Board, and every
 // call checks the real state of the repository again.
 public sealed class WorktreeManager
@@ -503,23 +545,44 @@ public sealed class WorktreeManager
         return null;
     }
 
-    // What the approval would bring into the user's branch: the commits and the changed files (read-only).
-    public async Task<(string? Error, string Summary)> PreviewIntoUserBranchAsync(string integrationBranch, string targetBranch, CancellationToken ct)
+    // What the approval would bring into the user's branch (read-only): the exact commit of the integration branch, how many commits, the changed
+    // files (security-sensitive ones flagged, see SensitiveFiles) and the full diff (no external diff, no textconv; cut after MergePreview.MaxDiff).
+    public async Task<MergePreview> PreviewIntoUserBranchAsync(string integrationBranch, string targetBranch, CancellationToken ct)
     {
         var info = await GitCli.InspectAsync(Workspace, ct);
-        if (info.Problem is not null) return (info.Problem, "");
-        var count = await Main(ct, "rev-list", "--count", $"{targetBranch}..{integrationBranch}");
-        var stat = await Main(ct, "diff", "--no-ext-diff", "--no-textconv", "--stat", $"{targetBranch}...{integrationBranch}");
-        if (!count.Ok || !stat.Ok) return ($"Could not compare {targetBranch} with {integrationBranch}: {(count.Ok ? stat.Message : count.Message)}", "");
+        if (info.Problem is not null) return MergePreview.Failed(info.Problem);
+        var head = await Main(ct, "rev-parse", "--verify", "-q", integrationBranch + "^{commit}");
+        if (!head.Ok || !CommitHash.IsMatch(head.Out.Trim())) return MergePreview.Failed(head.Refused ? head.Message : $"The integration branch {integrationBranch} cannot be read.");
+        var commit = head.Out.Trim();
+        var count = await Main(ct, "rev-list", "--count", $"{targetBranch}..{commit}");
+        var stat = await Main(ct, "diff", "--no-ext-diff", "--no-textconv", "--stat", $"{targetBranch}...{commit}");
+        var names = await Main(ct, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-status", "-z", $"{targetBranch}...{commit}");
+        var patch = await Main(ct, "diff", "--no-ext-diff", "--no-textconv", "--no-color", $"{targetBranch}...{commit}");
+        if (new[] { count, stat, names, patch }.FirstOrDefault(r => !r.Ok) is { } failed)
+            return MergePreview.Failed($"Could not compare {targetBranch} with {integrationBranch}: {failed.Message}");
+        var parts = names.Out.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        var files = new List<ChangedFile>();
+        for (var i = 0; i + 1 < parts.Length; i += 2) files.Add(new ChangedFile(parts[i].Trim(), parts[i + 1], SensitiveFiles.Why(parts[i + 1])));
         var text = stat.Out.Trim();
-        return (null, $"{count.Out.Trim()} commit(s) from {integrationBranch} would be merged into {targetBranch}:\n{(text.Length == 0 ? "(no file changed)" : text.Length <= 3000 ? text : text[..3000] + "\n… (cut)")}");
+        var summary = $"{count.Out.Trim()} commit(s) from {integrationBranch} would be merged into {targetBranch}:\n{(text.Length == 0 ? "(no file changed)" : text.Length <= 3000 ? text : text[..3000] + "\n… (cut)")}";
+        var diff = patch.Out;
+        var cut = diff.Length > MergePreview.MaxDiff;
+        return new MergePreview(null, summary, commit, [.. files.OrderBy(f => f.Risk is null).ThenBy(f => f.Path, StringComparer.Ordinal)], cut ? diff[..MergePreview.MaxDiff] : diff, cut);
     }
 
-    // Merges the integration branch into the user's branch (a merge commit, no fast-forward). Never pushes. A conflict is aborted and the workspace is left as it was.
-    public async Task<IntegrationResult> MergeIntoUserBranchAsync(string integrationBranch, string integrationPath, string targetBranch, string message, CancellationToken ct)
+    private static readonly Regex CommitHash = new(@"\A[0-9a-f]{40}(?:[0-9a-f]{24})?\z");
+
+    // Merges EXACTLY <expectedCommit> - the commit the person reviewed in the preview - into the user's branch (a merge commit, no fast-forward).
+    // Refused if the integration branch has moved since the preview. Never pushes. A conflict is aborted and the workspace is left as it was.
+    public async Task<IntegrationResult> MergeIntoUserBranchAsync(string integrationBranch, string integrationPath, string targetBranch, string expectedCommit, string message, CancellationToken ct)
     {
+        if (!CommitHash.IsMatch(expectedCommit)) return new(false, null, [], "There is no reviewed preview to approve: look at the preview first.");
         if (await CheckUserBranchAsync(integrationBranch, integrationPath, targetBranch, ct) is { } problem) return new(false, null, [], problem);
-        var merge = await Main(ct, "merge", "--no-ff", "--no-edit", "-m", OneLine(message), integrationBranch);
+        var now = await Main(ct, "rev-parse", "--verify", "-q", integrationBranch + "^{commit}");
+        if (now.Refused) return new(false, null, [], now.Message);
+        if (!now.Ok || now.Out.Trim() != expectedCommit)
+            return new(false, null, [], $"The integration branch {integrationBranch} changed after you reviewed it (it is no longer {expectedCommit[..8]}): nothing was merged. Look at the new preview and approve again.");
+        var merge = await Main(ct, "merge", "--no-ff", "--no-edit", "-m", OneLine(message), expectedCommit);
         if (merge.Refused) return new(false, null, [], merge.Message);   // nothing was started
         if (merge.Ok)
         {

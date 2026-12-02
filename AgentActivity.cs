@@ -98,8 +98,7 @@ public static partial class ActivityText
     public static string Clean(string? text, int max = MaxText)
     {
         if (string.IsNullOrEmpty(text)) return "";
-        text = ExecutionStore.Clean(text) ?? ""; // the API keys of this machine's environment, sk- keys and Bearer tokens
-        foreach (var (pattern, replacement) in Rules) text = pattern.Replace(text, replacement);
+        text = ExecutionStore.Clean(text) ?? ""; // credentials: the same rules as the history, memory and Task Board (Redaction.cs)
         var sb = new StringBuilder(Math.Min(text.Length, max + 8));
         var space = false;
         foreach (var c in text)
@@ -124,39 +123,4 @@ public static partial class ActivityText
         ActivityKind.Message => "Message: " + e.Text,
         _ => e.Text,
     };
-
-    // The patterns of credentials. Conservative on purpose: a harmless value that merely LOOKS secret is also replaced.
-    private static readonly (Regex Pattern, string Replacement)[] Rules =
-    [
-        (PrivateKey(), "[redacted]"),
-        (Jwt(), "[redacted]"),
-        (KnownTokens(), "[redacted]"),
-        (AuthorizationHeader(), "$1authorization: [redacted]"),
-        (UrlCredentials(), "$1[redacted]@"),
-        (SecretOption(), "$1$2[redacted]"),
-        (SecretAssignment(), "$1$2[redacted]"),
-    ];
-
-    [GeneratedRegex("""-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)""", RegexOptions.Singleline)]
-    private static partial Regex PrivateKey();
-
-    [GeneratedRegex("""\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}""")]
-    private static partial Regex Jwt();
-
-    [GeneratedRegex("""\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}""")]
-    private static partial Regex KnownTokens();
-
-    [GeneratedRegex("""(?i)\b(proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token)?\s*\S+""")]
-    private static partial Regex AuthorizationHeader();
-
-    [GeneratedRegex("""(?i)(\w+://)[^/\s:@]+:[^/\s@]+@""")]
-    private static partial Regex UrlCredentials();
-
-    // --token abc, --password=abc, -p...: an option whose name says it is a secret
-    [GeneratedRegex("""(?i)(--?(?:token|password|passwd|pwd|secret|api[-_]?key|access[-_]?key|auth[-_]?token|client[-_]?secret|bearer))([=\s]+)\S+""")]
-    private static partial Regex SecretOption();
-
-    // MY_API_KEY=abc, "password": "abc", secret: abc ...: a name that says it is a secret, followed by its value
-    [GeneratedRegex("""(?i)\b([\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential|private[_-]?key)[\w.-]*"?)(\s*[=:]\s*)(?:"[^"]*"|'[^']*'|\S+)""")]
-    private static partial Regex SecretAssignment();
 }

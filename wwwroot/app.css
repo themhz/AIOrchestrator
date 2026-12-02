@@ -405,6 +405,14 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .proj-progress { margin: 6px 0; }
 .proj-approval { margin: 10px 0; padding: 10px; border: 1px solid #3fb950; border-radius: 8px; background: rgba(63, 185, 80, .07); }
 .proj-preview { min-height: 0; max-height: 180px; margin: 6px 0; padding: 6px; background: #15181c; border-radius: 6px; font-size: .75rem; }
+.proj-sensitive { margin: 6px 0; padding: 6px 8px; border: 1px solid #b8860b; border-radius: 6px; background: rgba(184, 134, 11, .12); }
+.proj-sensitive ul, .proj-files { margin: 4px 0; padding-left: 18px; font-size: .78rem; }
+.proj-sensitive-file code, .proj-file-risk code { color: #e0b04a; }
+.proj-diff-box { margin: 6px 0; font-size: .8rem; }
+.proj-diff-box summary { cursor: pointer; }
+.proj-diff { max-height: 360px; overflow: auto; margin: 6px 0; padding: 6px; background: #15181c; border-radius: 6px; font-size: .72rem; white-space: pre; }
+.proj-ack { display: block; margin: 6px 0; font-size: .82rem; }
+.mcp-exfil-warning { margin: 4px 0 8px; color: #e0b04a; }
 .proj-approval button { margin-right: 8px; }
 
 /* Token economy */

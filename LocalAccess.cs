@@ -4,6 +4,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("AIOrchestrator.Tests")]
+
 // Who may use the application (H2 of the v1.0 security audit). The app starts agents that change files, changes the shared Codex configuration
 // and merges into the user's Git branch, so only the person who started it, on this computer, may use it:
 //   - It listens on the loopback interface only: any other address in the configuration stops it before it starts, and what was really bound is
@@ -15,10 +17,12 @@ using System.Text.RegularExpressions;
 //   - Every request - pages, scripts, styles, the Blazor connection - needs the session cookie. The browser gets it from the sign-in link
 //     http://localhost:<port>/auth#<token>: the token is in the fragment, which browsers never send to a server (so it never appears in a request
 //     line or a log); the /auth page posts it once, and the answer is an HttpOnly, SameSite=Strict cookie holding an HMAC of the token, not the token.
-//   - The token is random and new at every start, kept in memory only. A launcher (the test runners) may choose it through AIORCHESTRATOR_ACCESS_TOKEN,
-//     which is removed from this process's environment at once, so agents, Git and MCP servers never inherit it. The token is never written to the
-//     console, a log or Git; the sign-in link is opened in the default browser and kept in a shortcut in the user's own LocalAppData folder (deleted
-//     when the app stops) so that it can be opened again.
+//   - The token is random and new at every start, kept in memory only, and it works ONCE: the first sign-in consumes it, so the link is worthless
+//     afterwards wherever it was seen (the browser's command line or history). It is never written to a file, the console, a log or Git (agents can
+//     read files on this computer: there is no shortcut holding it). The browser keeps its session cookie while the app runs, also after it is
+//     closed; another browser, or the same one after a restart of the app, needs the new link that the app opens when it starts.
+//   - A launcher (the test runners) may choose the token through AIORCHESTRATOR_ACCESS_TOKEN, which is removed from this process's environment at
+//     once, so agents, Git and MCP servers never inherit it. A launcher's token can be used more than once (the launcher keeps it).
 public sealed partial class LocalAccess
 {
     public const string TokenVariable = "AIORCHESTRATOR_ACCESS_TOKEN";
@@ -29,10 +33,12 @@ public sealed partial class LocalAccess
     private readonly byte[] tokenHash;
     private readonly string session;     // the cookie's value: HMAC-SHA256(token, "aio-session-v1"), the same for every start with the same token
 
-    // true when a launcher gave the token (then no shortcut is written: the launcher has the link)
+    // true when a launcher gave the token (then it can be used more than once)
     public bool FromLauncher { get; }
-    // the shortcut holding the sign-in link (null: none was written)
-    public string? ShortcutPath { get; private set; }
+    private int consumed;   // 1 once a random token was used to sign in
+
+    // (tests: an access with a known token, without touching the environment)
+    internal static LocalAccess ForTests(string token, bool fromLauncher) => new(token, fromLauncher);
 
     private LocalAccess(string token, bool fromLauncher)
     {
@@ -146,13 +152,15 @@ public sealed partial class LocalAccess
         response.Headers.CacheControl = "no-store";
         if (request.HasFormContentType is false || request.ContentLength is null or > 1024) { await Plain(ctx, 400, "Bad sign-in request."); return; }
         var form = await request.ReadFormAsync(ctx.RequestAborted);
-        if (!IsToken(form["token"].ToString()))
+        // a random token works once (checked and consumed in one step); a launcher's token can be used again
+        if (!IsToken(form["token"].ToString()) || (!FromLauncher && Interlocked.CompareExchange(ref consumed, 1, 0) != 0))
         {
             await Task.Delay(300, ctx.RequestAborted);   // guessing is pointless (256 bits), and slow
             await Plain(ctx, 401, "This sign-in link is not valid.");
             return;
         }
-        response.Cookies.Append(CookieName(ctx), session, new CookieOptions { HttpOnly = true, SameSite = SameSiteMode.Strict, Path = "/", IsEssential = true, Secure = request.IsHttps });
+        // kept by the browser while the app runs (also after the browser is closed); worthless after a restart, which makes a new token
+        response.Cookies.Append(CookieName(ctx), session, new CookieOptions { HttpOnly = true, SameSite = SameSiteMode.Strict, Path = "/", IsEssential = true, Secure = request.IsHttps, MaxAge = TimeSpan.FromDays(30) });
         response.StatusCode = StatusCodes.Status204NoContent;
     }
 
@@ -177,7 +185,7 @@ public sealed partial class LocalAccess
               try {
                 const r = await fetch("/auth", { method: "POST", body: new URLSearchParams({ token }), credentials: "same-origin", cache: "no-store" });
                 if (r.status === 204) { location.replace("/"); return; }
-                msg.textContent = "This sign-in link is not valid: it changes every time AI Orchestrator starts. Use the link it opened when it started.";
+                msg.textContent = "This sign-in link is not valid: it works once, and a new one is made every time AI Orchestrator starts. Restart AI Orchestrator to get a new one.";
               } catch { msg.textContent = "AI Orchestrator could not be reached."; }
             })();
             </script></body></html>
@@ -189,7 +197,6 @@ public sealed partial class LocalAccess
         var request = ctx.Request;
         var navigation = request.Headers["Sec-Fetch-Mode"].ToString() == "navigate" || request.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase);
         if (!navigation || !HttpMethods.IsGet(request.Method)) { await Plain(ctx, 401, "Sign-in required."); return; }
-        var again = ShortcutPath is null ? "" : $" To open it again, use the shortcut <code>{WebUtility.HtmlEncode(ShortcutPath)}</code>.";
         ctx.Response.StatusCode = 401;
         ctx.Response.Headers.CacheControl = "no-store";
         ctx.Response.Headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'";
@@ -199,8 +206,8 @@ public sealed partial class LocalAccess
             <html lang="en"><head><meta charset="utf-8"><title>AI Orchestrator - sign-in required</title></head>
             <body style="font-family:system-ui,sans-serif;max-width:38rem;margin:4rem auto;padding:0 1rem;color:#222">
             <h1>Sign-in required</h1>
-            <p>AI Orchestrator only accepts the browser that opened its sign-in link. The link is opened in your default browser when AI Orchestrator starts,
-            and it changes every time it starts.{again}</p></body></html>
+            <p>AI Orchestrator only accepts the browser that opened its sign-in link. The link is opened in your default browser when AI Orchestrator starts;
+            it works once, and that browser stays signed in while AI Orchestrator runs. To use another browser, restart AI Orchestrator.</p></body></html>
             """);
     }
 
@@ -220,28 +227,12 @@ public sealed partial class LocalAccess
         var port = m.Groups["port"].Success ? m.Groups["port"].Value : "80";
         var home = $"{m.Groups["scheme"].Value}://localhost:{port}/";
         var link = $"{home}auth#{token}";
-        if (!FromLauncher) WriteShortcut(link, port, lifetime);
         Console.WriteLine($"AI Orchestrator is running at {home} (this computer only).");
-        var opened = false;
-        if (Environment.GetEnvironmentVariable(NoBrowserVariable) != "1")
-            try { Process.Start(new ProcessStartInfo(link) { UseShellExecute = true }); opened = true; } catch (Exception) { /* no default browser */ }
-        if (opened) Console.WriteLine("Your browser was opened with its sign-in link (a new link is made every time AI Orchestrator starts).");
-        if (ShortcutPath is not null) Console.WriteLine($"To open it again, use the shortcut: {ShortcutPath}");
-    }
-
-    private void WriteShortcut(string link, string port, IHostApplicationLifetime lifetime)
-    {
-        try
-        {
-            var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AIOrchestrator");
-            Directory.CreateDirectory(folder);
-            var path = Path.Combine(folder, $"Open AI Orchestrator ({port}).url");
-            var content = $"[InternetShortcut]\r\nURL={link}\r\n";
-            File.WriteAllText(path, content);
-            ShortcutPath = path;
-            lifetime.ApplicationStopping.Register(() => { try { if (File.Exists(path) && File.ReadAllText(path) == content) File.Delete(path); } catch (Exception) { } });
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShortcutPath = null; }
+        if (Environment.GetEnvironmentVariable(NoBrowserVariable) == "1") return;
+        // outside the app's Job Object (ProcessJob): the browser must not close when the app stops
+        Console.WriteLine(ProcessJob.OpenOutsideJob(link)
+            ? "Your browser was opened with its sign-in link. It stays signed in while AI Orchestrator runs; for another browser, restart AI Orchestrator."
+            : "No browser could be opened. Restart AI Orchestrator with a default browser set to sign in.");
     }
 
     [GeneratedRegex(@"\A[A-Za-z0-9_-]{32,256}\z")]

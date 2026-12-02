@@ -4,6 +4,8 @@
 //    project layer (.codex/config.toml of the cwd / repository, loaded only for trusted projects: STUBTRUSTFILE) and the session flags (`-c` args
 //    given to the app server). Failure modes come from the text file STUBCONFIGMODEFILE:
 //      error | hang | nolayers | ignore-hooks | ignore-approval | ignore-sandbox | ignore-write | mcp-leak | mcp-tools
+//      | ignore-websearch | ignore-envpolicy (the -c web_search / shell_environment_policy.* overrides have no effect)
+//      | no-windows-sandbox (Codex's Windows sandbox is not set up: windows.sandbox is missing; by default it is "elevated", like the real one set up)
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
@@ -44,6 +46,8 @@ function sessionFlags() {
     if (m === "ignore-sandbox" && key === "sandbox_mode") continue;
     if (m === "ignore-write" && key.startsWith("sandbox_workspace_write.")) continue;
     if (m === "ignore-model" && (key === "model" || key === "model_reasoning_effort")) continue;
+    if (m === "ignore-websearch" && key === "web_search") continue;
+    if (m === "ignore-envpolicy" && key.startsWith("shell_environment_policy.")) continue;
     setPath(out, key.split("."), parseValue(value));
   }
   return out;
@@ -91,11 +95,14 @@ function configRead(cwd) {
   if (m === "mcp-tools") for (const s of Object.values(servers)) if (s.enabled && s.enabled_tools) s.enabled_tools = ["something-else"];
   effective.mcp_servers = servers;
   effective.features = { hooks: true, ...(effective.features ?? {}) };   // the real default: hooks are on
+  effective.web_search ??= "cached";                                      // the real default: web search on (cached)
+  effective.windows = { sandbox: "elevated", ...(effective.windows ?? {}) };   // Codex's Windows sandbox, set up (the real one reports it from config.toml)
+  if (m === "no-windows-sandbox") delete effective.windows.sandbox;
 
   const layers = [{ name: { type: "sessionFlags" }, config: flags }];
   if (project) layers.push({ name: { type: "project", dotCodexFolder: project.folder }, config: project.config, ...(project.loaded ? {} : { disabledReason: "To load project-local config, hooks, and exec policies, add this folder as a trusted project in the user config.toml." }) });
   layers.push({ name: { type: "user", file: "stub-user-config.toml" }, config: user }, { name: { type: "system", file: "stub-system-config.toml" }, config: {} });
-  log({ effective: { model: effective.model ?? null, effort: effective.model_reasoning_effort ?? null, approval_policy: effective.approval_policy, sandbox_mode: effective.sandbox_mode, hooks: effective.features.hooks, write: effective.sandbox_workspace_write ?? null, mcp_enabled: Object.entries(servers).filter(([, v]) => v.enabled).map(([k]) => k) }, projectLayer: project ? { loaded: project.loaded, keys: Object.keys(project.config) } : null, cwd: path.resolve(cwd) });
+  log({ effective: { model: effective.model ?? null, effort: effective.model_reasoning_effort ?? null, approval_policy: effective.approval_policy, sandbox_mode: effective.sandbox_mode, hooks: effective.features.hooks, write: effective.sandbox_workspace_write ?? null, web_search: effective.web_search, env_default_excludes_ignored: effective.shell_environment_policy?.ignore_default_excludes ?? null, windows_sandbox: effective.windows.sandbox ?? null, mcp_enabled: Object.entries(servers).filter(([, v]) => v.enabled).map(([k]) => k) }, projectLayer: project ? { loaded: project.loaded, keys: Object.keys(project.config) } : null, cwd: path.resolve(cwd) });
   return { result: { config: effective, origins: {}, ...(m === "nolayers" ? {} : { layers }) } };
 }
 

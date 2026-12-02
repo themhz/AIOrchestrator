@@ -134,6 +134,8 @@ check("no Git hook ran", !fs.existsSync(MARK));
 
 console.log("-- 3: the explicit approval before anything goes into the user's branch");
 check("the panel says the project waits for the user's approval and shows what would be merged", /waits for your approval/.test((await txt(".proj-await")) ?? "") && /commit\(s\) from aio\/.* would be merged into main/.test((await txt(".proj-preview")) ?? "") && /a\.txt/.test(await txt(".proj-preview")), await txt(".proj-preview"));
+check("the preview also lists the changed files and the full diff of the exact commit (nothing security-sensitive here, so no warning and no extra confirmation)",
+      /a\.txt/.test(await ev(`document.querySelector('.proj-files')?.textContent ?? ''`)) && /diff --git a\/a\.txt/.test(await ev(`document.querySelector('.proj-diff')?.textContent ?? ''`)) && !(await exists(".proj-sensitive")) && /of commit [0-9a-f]{8}/.test(await ev(`document.querySelector('.proj-diff-box summary')?.textContent ?? ''`)));
 check("Start is disabled for a completed project (it cannot run twice)", (await disabled(".proj-start")) === true && /approve its integration/.test((await txt(".proj-hint")) ?? ""));
 await click(".proj-approve");
 check("one click only asks for confirmation (and says what exactly will happen); the workspace is still untouched", (await exists(".proj-confirm-text")) && /nothing is pushed/.test(await txt(".proj-confirm-text")) && mainState(REPO) === BEFORE);

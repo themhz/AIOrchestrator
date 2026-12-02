@@ -2,6 +2,9 @@ using AIOrchestrator.Components;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 
+// Before anything is started: every process this app starts ends with it, also when it crashes or is killed (see ProcessJob.cs).
+if (ProcessJob.Enter() is { } jobProblem) { Console.Error.WriteLine(jobProblem); return 1; }
+
 var builder = WebApplication.CreateBuilder(args);
 
 // This computer only, and only the browser that opened the sign-in link (see LocalAccess.cs): checked before anything starts.

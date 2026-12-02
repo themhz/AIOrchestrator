@@ -55,8 +55,27 @@ public static class ProjectWorkspace
         Add("this app's own data", AgentMemoryStore.Directory);
         Add("this app's own data", TaskStore.Directory); // the task boards stay outside every workspace an agent can write to
         Add("this app's own program folder", AppContext.BaseDirectory);
+        // credentials and places that run code by themselves (L2 of the v1.0 security audit): an agent that may write there could steal or plant them
+        foreach (var (folder, what) in new[] { (".ssh", "your SSH keys"), (".aws", "your AWS credentials"), (".azure", "your Azure credentials"), (".kube", "your Kubernetes credentials"),
+                                               (".gnupg", "your GnuPG keys"), (".docker", "your Docker credentials"), (".config", "the configuration and credentials of command-line tools") })
+            Add(what, Path.Combine(profile, folder));
+        Add("your roaming application data (the Windows Startup folder, credentials of many programs)", Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+        Add("the Windows Startup folder", Environment.GetFolderPath(Environment.SpecialFolder.Startup));
+        Add("the Windows Startup folder", Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup));
+        var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        if (!string.IsNullOrWhiteSpace(documents))
+        {
+            Add("your PowerShell profile (it runs whenever PowerShell starts)", Path.Combine(documents, "WindowsPowerShell"));
+            Add("your PowerShell profile (it runs whenever PowerShell starts)", Path.Combine(documents, "PowerShell"));
+        }
         return [.. list];
     });
+
+    // The local application data (browser profiles and cookies, the credentials of many programs, Codex's sandbox data, this app's data) is
+    // protected as a whole, except the temporary folder inside it.
+    private static readonly Lazy<(string Local, string Temp)> LocalData = new(() => (
+        Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)).TrimEnd('\\', '/'),
+        Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\', '/')));
 
     private static bool Under(string path, string parent) =>
         path.Equals(parent, StringComparison.OrdinalIgnoreCase) || path.StartsWith(parent + "\\", StringComparison.OrdinalIgnoreCase);
@@ -84,6 +103,9 @@ public static class ProjectWorkspace
         foreach (var (name, protectedPath) in Protected.Value)
             if (Under(full, protectedPath) || Under(protectedPath, full))
                 return $"This folder cannot be a workspace: it is, contains or lies inside {name}.";
+        var (local, temp) = LocalData.Value;
+        if (local.Length > 0 && (Under(local, full) || Under(full, local) && !Under(full, temp)))
+            return "This folder cannot be a workspace: it is, contains or lies inside your local application data (browser profiles, credentials of many programs). Only its Temp folder can be used.";
         return null;
     }
 
