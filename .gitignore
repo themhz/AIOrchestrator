@@ -37,9 +37,22 @@ node_modules/
 .env
 .env.*
 *.pfx
+*.pem
+*.key
+auth.json
 appsettings.Local.json
 secrets.json
 .claude/settings.local.json
+# Project-level Codex configuration (.codex/config.toml): it can define MCP servers with tokens, and the app reads it
+.codex/
+
+# Backups, patches and editor leftovers
+*.bak
+*.orig
+*.rej
+*.tmp
+*.swp
+*~
 
 # OS files
 Thumbs.db
