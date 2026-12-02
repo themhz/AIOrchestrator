@@ -73,7 +73,20 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   shown), and a deleted task is removed from the dependencies of the others.
 - Tasks are saved at once and survive restarts. Each **saved workflow + Project Workspace** has its own board; the files are in the
   application's own data folder (`%LOCALAPPDATA%\AIOrchestrator\tasks`), **never inside the workspace** the agents can write to.
-- Nothing is assigned or run automatically yet and no agent reads the tasks: the board is a manual planning tool for now.
+- **Project Manager agent** (*Generate tasks*): a built-in agent (read-only, no MCP servers, no memory) turns the Requirements and the
+  plan of the Architect into tasks with priorities, dependencies, acceptance criteria and an assigned agent (by its stable id). What it
+  answers is untrusted: the whole plan is validated first (known agents, no task for the reviewer, valid priorities, dependencies that
+  exist, no circles, limits) and applied **all or nothing**; a task that already exists (same title) is skipped, never duplicated. It can
+  only add tasks.
+- **Run tasks**: pick a **reviewer** agent and press *Run tasks*. A task is started only when everything it depends on is Completed
+  (ready tasks: started work first, then priority, then id; one at a time). Its agent gets the task as context: the Requirements, the
+  acceptance criteria, the results of the tasks it depends on and, after a rejection, the reviewer's feedback. The status moves by itself:
+  *In Progress* while the agent works, *In Review* when it finishes, *Completed* when the reviewer approves. If the reviewer rejects, the
+  task goes back to its agent with the feedback; after a limit of rejections (1–5, default 3) it is **Blocked** instead. A failing agent
+  blocks its task and stops the run. Stop puts the running task back where it was. At most 100 agent runs per click, and nothing starts
+  by itself: every run is a click.
+- Every agent run is an ordinary one (same sandbox, MCP isolation, workspace and security verification); the sessions of agents with
+  *Reuse session*, the token usage and the Execution History steps (with the task and its role) go on across the runs of one execution.
 
 ### Workflows, history and usage
 - **Save / Load / Delete** workflows as validated, versioned JSON files.
@@ -173,11 +186,12 @@ RetryState.cs                what is kept to retry a failed agent or continue an
 Agent.cs                     one `codex exec` run, with every security check
 ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, MCP calls and the live agent activity (redaction, limits)
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
+ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
 SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
-tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board)
-tests/e2e                    34 browser end-to-end suites and their runners
+tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager)
+tests/e2e                    35 browser end-to-end suites and their runners
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README

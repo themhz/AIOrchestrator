@@ -11,11 +11,12 @@ tests/
 │   ├── AIOrchestrator.Tests/   executor + history: retry, Continue Loop, limits, live activity per run (fake agents)
 │   ├── AgentActivity.Tests/    live agent activity: the event parser, redaction, limits, history
 │   ├── SharedMemory.Tests/     shared memory: validation, limits, thread safety
-│   └── TaskBoard.Tests/        Task Board: validation, circular dependencies, persistence, isolation, untrusted files
+│   ├── TaskBoard.Tests/        Task Board: validation, circular dependencies, persistence, isolation, untrusted files
+│   └── TaskRunner.Tests/       Project Manager plan validation and the task runner: scheduling, review, limits, Stop (fake agents)
 ├── e2e/                   browser end-to-end suites (Node.js) + runners
 │   ├── run-e2e.ps1             run ONE suite
 │   ├── run-all.ps1             FULL REGRESSION (all suites, one after the other)
-│   ├── e2e.mjs, e2e2.mjs … e2e35.mjs
+│   ├── e2e.mjs, e2e2.mjs … e2e36.mjs
 │   ├── mock/                   mock MCP servers (stdio and HTTP) used by the MCP suites
 │   ├── CATALOG.md              what every suite covers (generated: node tests/e2e/make-catalog.mjs)
 │   └── make-catalog.mjs
@@ -42,6 +43,7 @@ dotnet run --project tests/unit/AIOrchestrator.Tests     # executor, retry, Cont
 dotnet run --project tests/unit/AgentActivity.Tests       # live agent activity: parser, redaction, limits
 dotnet run --project tests/unit/SharedMemory.Tests       # shared memory
 dotnet run --project tests/unit/TaskBoard.Tests           # Task Board (a throw-away folder in %TEMP%)
+dotnet run --project tests/unit/TaskRunner.Tests          # Project Manager plans and the task runner (fake agents)
 ```
 Each prints `PASS`/`ok` and `FAIL` lines and exits with a non-zero code if a check fails. They start no Codex and write no files.
 
@@ -81,6 +83,7 @@ suite covers; for example:
 | `e2e33` | Continue Loop |
 | `e2e34` | Live agent activity: the current activity and elapsed time, the scrollable list, redaction, loops, parallel branches, Stop, Retry, history |
 | `e2e35` | Task Board: create / edit / assign / move / delete, circular dependencies, persistence, isolation per workflow and workspace, storage outside the workspace |
+| `e2e36` | Project Manager and task execution: validated plans, duplicates, scheduling by dependencies, task context, automatic statuses, review and corrections, limits, failures, Stop, sessions, usage, history |
 
 To keep a change cheap, run **the suites that touch it**, not everything (a handful of suites takes minutes).
 
@@ -90,7 +93,7 @@ To keep a change cheap, run **the suites that touch it**, not everything (a hand
 .\tests\e2e\run-all.ps1 -Only e2e29,e2e33       # a selection, with a summary
 .\tests\e2e\run-all.ps1 -Skip e2e8              # everything except some suites
 ```
-The full regression runs all 34 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
+The full regression runs all 35 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
 deliberately take a moment to run. A summary goes to `tests/.work/full-regression/summary.txt` with one log per suite; the exit
 code is 0 only if every suite passed. Live tests are never part of it.
 
@@ -121,6 +124,7 @@ instructions, and **directives** in the instructions steer what it does:
 | `STUBMSG <text>` | an agent message that is not the final response (live activity) |
 | `STUBCMD <s> <exit> <command line>` | a command that runs for <s> seconds and ends with that exit code; its *output* is a secret marker that must never be shown |
 | `STUBFILE <add\|update\|delete> <path>` / `STUBPLAN <done> <total>` / `STUBSEARCH <query>` | a file change / a plan update / a web search |
+| `STUBPMFILE` (environment variable, set by the runner) | the answer of the Project Manager agent: the content of that file (the word `FAIL` makes it fail); the tests write the plan there |
 | `STUBMANY <n>` / `STUBSECRETCMD` | n short messages (the limit on kept events) / a command line that contains credentials (they must be redacted) |
 
 Older, simpler markers (`FAILME`, `REVIEW_ALWAYS`, `REVIEW_NEVER`, `REVIEW_SECOND`, `REVIEW_BAD`) are still understood. The full

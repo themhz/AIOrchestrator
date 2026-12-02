@@ -27,6 +27,12 @@ public sealed class TaskItem
     public TaskState State { get; set; } = TaskState.Pending;
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
+    // Written by the task runner (see TaskRunner.cs); a person never has to type these.
+    public bool ByProjectManager { get; set; }                     // the task was proposed by the Project Manager agent (and validated before it was added)
+    public int Rounds { get; set; }                                // how many times the reviewer sent it back (reset when the user moves it to Pending)
+    public string? ReviewFeedback { get; set; }                    // the reviewer's latest feedback, given to the agent with the correction
+    public string? Result { get; set; }                            // the agent's latest result, waiting for or kept after the review
+    public string? Note { get; set; }                              // why the runner blocked the task
 }
 
 // What the user types in the task form.
@@ -36,12 +42,15 @@ public sealed record TaskInput(string Title, string Description, TaskPriority Pr
 public sealed class TaskBoard
 {
     public const int MaxTasks = 500, MaxTitle = 120, MaxDescription = 5_000, MaxCriteria = 20, MaxCriterion = 500, MaxDependencies = 50;
+    public const int MaxResult = 20_000, MaxFeedback = 5_000, MaxNote = 1_000, DefaultReviewRounds = 3, MaxReviewRoundsLimit = 5;
 
     private static readonly Regex TaskIdPattern = new(@"\Atask-[1-9][0-9]{0,5}\z"), AgentIdPattern = new(@"\Aagent-[0-9]{1,6}\z");
 
     public string Workflow { get; }
     public string? Workspace { get; }       // the canonical workspace path this board belongs to (null = the workflow has none)
     public int NextNumber { get; private set; } = 1;
+    public string? ReviewerAgentId { get; private set; }               // the agent that reviews every finished task (required to run tasks)
+    public int MaxReviewRounds { get; private set; } = DefaultReviewRounds; // how often a task may be sent back before it is blocked
     private readonly List<TaskItem> tasks = [];
 
     public TaskBoard(string workflow, string? workspace) => (Workflow, Workspace) = (workflow, workspace);
@@ -115,6 +124,7 @@ public sealed class TaskBoard
             if (Get(dep) is null) return $"{dep} does not exist on this board.";
         if (selfId is not null && FindCycle(selfId, i.Dependencies) is { } cycle) return cycle;
         if (i.AgentId is not null && knownAgents is not null && !knownAgents.Contains(i.AgentId)) return $"{i.AgentId} is not an agent of this workflow.";
+        if (i.AgentId is not null && i.AgentId == ReviewerAgentId) return $"{i.AgentId} is the reviewer: it cannot also be assigned tasks.";
         return null;
     }
 
@@ -138,7 +148,9 @@ public sealed class TaskBoard
         if (Get(id) is not { } task) return $"{id} does not exist.";
         input = Sanitize(input);
         if (CheckAgainstBoard(id, input, knownAgents) is { } error) return error;
+        var restarted = task.State != input.State && input.State == TaskState.Pending;
         Apply(task, input);
+        if (restarted) (task.Rounds, task.Note) = (0, null);
         task.UpdatedAt = DateTime.UtcNow;
         return null;
     }
@@ -147,7 +159,11 @@ public sealed class TaskBoard
     {
         if (Get(id) is not { } task) return $"{id} does not exist.";
         if (!Enum.IsDefined(state)) return "Unknown status.";
-        if (task.State != state) (task.State, task.UpdatedAt) = (state, DateTime.UtcNow);
+        if (task.State != state)
+        {
+            (task.State, task.UpdatedAt) = (state, DateTime.UtcNow);
+            if (state == TaskState.Pending) (task.Rounds, task.Note) = (0, null); // started over by the user
+        }
         return null;
     }
 
@@ -167,9 +183,118 @@ public sealed class TaskBoard
     {
         var keep = existingAgents.ToHashSet();
         var changed = 0;
+        if (ReviewerAgentId is not null && !keep.Contains(ReviewerAgentId)) (ReviewerAgentId, changed) = (null, changed + 1);
         foreach (var t in tasks.Where(t => t.AssignedAgentId is not null && !keep.Contains(t.AssignedAgentId)))
             (t.AssignedAgentId, t.UpdatedAt, changed) = (null, DateTime.UtcNow, changed + 1);
         return changed;
+    }
+
+    // ---- reviewer and limits -----------------------------------------------------------------------------------------
+
+    public string? SetReviewer(string? agentId, IReadOnlySet<string>? knownAgents)
+    {
+        if (string.IsNullOrWhiteSpace(agentId)) { ReviewerAgentId = null; return null; }
+        agentId = agentId.Trim();
+        if (!AgentIdPattern.IsMatch(agentId)) return "Invalid agent id.";
+        if (knownAgents is not null && !knownAgents.Contains(agentId)) return $"{agentId} is not an agent of this workflow.";
+        if (tasks.Find(t => t.AssignedAgentId == agentId) is { } assigned) return $"{assigned.Id} is assigned to {agentId}: the reviewer cannot also be assigned tasks.";
+        ReviewerAgentId = agentId;
+        return null;
+    }
+
+    public string? SetMaxReviewRounds(int rounds)
+    {
+        if (rounds < 1 || rounds > MaxReviewRoundsLimit) return $"The number of review rounds must be between 1 and {MaxReviewRoundsLimit}.";
+        MaxReviewRounds = rounds;
+        return null;
+    }
+
+    // ---- what the task runner does to a task (every step checks the state it starts from) -----------------------------
+
+    private TaskItem InState(string id, params TaskState[] allowed) =>
+        Get(id) is { } t && allowed.Contains(t.State) ? t : throw new InvalidOperationException($"{id} is not in a state where that can happen.");
+
+    private static string? Cut(string? text, int max)
+    {
+        text = ExecutionStore.Clean(text);
+        return text is null || text.Length <= max ? text : text[..max] + "\n… (cut)";
+    }
+
+    // The agent starts working on the task (also a correction after a review).
+    public void Start(string id)
+    {
+        var t = InState(id, TaskState.Pending, TaskState.InProgress);
+        (t.State, t.Note, t.UpdatedAt) = (TaskState.InProgress, null, DateTime.UtcNow);
+    }
+
+    // The agent finished: its result goes to the review.
+    public void Submit(string id, string result)
+    {
+        var t = InState(id, TaskState.InProgress);
+        (t.State, t.Result, t.Note, t.UpdatedAt) = (TaskState.InReview, Cut(result, MaxResult) ?? "", null, DateTime.UtcNow);
+    }
+
+    public void Approve(string id)
+    {
+        var t = InState(id, TaskState.InReview);
+        (t.State, t.Note, t.UpdatedAt) = (TaskState.Completed, null, DateTime.UtcNow);
+    }
+
+    // The reviewer sent the task back. It returns to the agent with the feedback, until the round limit: then it is blocked.
+    // Returns true when it was blocked.
+    public bool Reject(string id, string feedback)
+    {
+        var t = InState(id, TaskState.InReview);
+        t.Rounds++;
+        t.ReviewFeedback = Cut(string.IsNullOrWhiteSpace(feedback) ? "The reviewer gave no feedback." : feedback.Trim(), MaxFeedback);
+        t.UpdatedAt = DateTime.UtcNow;
+        if (t.Rounds >= MaxReviewRounds)
+        {
+            (t.State, t.Note) = (TaskState.Blocked, $"Sent back {t.Rounds} time(s) by the reviewer: the limit of {MaxReviewRounds} was reached. The last feedback is kept; move the task to Pending to start over.");
+            return true;
+        }
+        t.State = TaskState.InProgress;
+        return false;
+    }
+
+    public void Block(string id, string note)
+    {
+        var t = InState(id, TaskState.Pending, TaskState.InProgress, TaskState.InReview, TaskState.Blocked);
+        (t.State, t.Note, t.UpdatedAt) = (TaskState.Blocked, Cut(note, MaxNote), DateTime.UtcNow);
+    }
+
+    // The run was stopped before the agent finished: the task is exactly as it was.
+    public void Release(string id, TaskState previous)
+    {
+        var t = InState(id, TaskState.InProgress, TaskState.InReview);
+        (t.State, t.UpdatedAt) = (previous, DateTime.UtcNow);
+    }
+
+    // ---- all or nothing ------------------------------------------------------------------------------------------------
+
+    // Runs <change>; when it returns an error (or throws) the board is put back exactly as it was.
+    public string? Atomically(Func<string?> change)
+    {
+        var before = ToJson();
+        try
+        {
+            var error = change();
+            if (error is not null) Restore(before);
+            return error;
+        }
+        catch
+        {
+            Restore(before);
+            throw;
+        }
+    }
+
+    private void Restore(string json)
+    {
+        var old = Parse(json, Workflow, Workspace);
+        tasks.Clear();
+        tasks.AddRange(old.tasks);
+        (NextNumber, ReviewerAgentId, MaxReviewRounds) = (old.NextNumber, old.ReviewerAgentId, old.MaxReviewRounds);
     }
 
     private static void Apply(TaskItem t, TaskInput i) =>
@@ -184,6 +309,8 @@ public sealed class TaskBoard
         public string? Workflow { get; set; }
         public string? Workspace { get; set; }
         public int NextNumber { get; set; } = 1;
+        public string? ReviewerAgentId { get; set; }
+        public int MaxReviewRounds { get; set; } = DefaultReviewRounds;
         public List<TaskItem>? Tasks { get; set; }
     }
 
@@ -196,7 +323,7 @@ public sealed class TaskBoard
     };
     private static readonly JsonSerializerOptions ReadOptions = new() { PropertyNameCaseInsensitive = true, Converters = { new JsonStringEnumConverter() } };
 
-    public string ToJson() => JsonSerializer.Serialize(new BoardFile { Workflow = Workflow, Workspace = Workspace, NextNumber = NextNumber, Tasks = tasks }, WriteOptions);
+    public string ToJson() => JsonSerializer.Serialize(new BoardFile { Workflow = Workflow, Workspace = Workspace, NextNumber = NextNumber, ReviewerAgentId = ReviewerAgentId, MaxReviewRounds = MaxReviewRounds, Tasks = tasks }, WriteOptions);
 
     // Reads and VALIDATES a stored board (untrusted input): it must belong to this workflow + workspace, and every task and
     // dependency must be valid, without circles. Throws InvalidDataException with a readable reason.
@@ -231,10 +358,15 @@ public sealed class TaskBoard
             var shape = ValidateShape(new TaskInput(t.Title, t.Description, t.Priority, t.AcceptanceCriteria, t.Dependencies, t.AssignedAgentId, t.State));
             if (shape is not null) throw Bad($"{t.Id}: {shape}");
             if (t.Dependencies.Distinct().Count() != t.Dependencies.Count) throw Bad($"{t.Id} lists a dependency twice.");
+            if (t.Rounds is < 0 or > 1000 || (t.ReviewFeedback?.Length ?? 0) > MaxFeedback + 20 || (t.Result?.Length ?? 0) > MaxResult + 20 || (t.Note?.Length ?? 0) > MaxNote + 20)
+                throw Bad($"{t.Id} has invalid work data.");
         }
         if (file.NextNumber < 1 || file.NextNumber > 999_999 || file.NextNumber <= highest) throw Bad("the next task number is invalid.");
 
-        var board = new TaskBoard(workflow, workspace) { NextNumber = file.NextNumber };
+        if (file.ReviewerAgentId is not null && !AgentIdPattern.IsMatch(file.ReviewerAgentId)) throw Bad("the reviewer is not a valid agent id.");
+        if (file.MaxReviewRounds is < 1 or > MaxReviewRoundsLimit) throw Bad("the number of review rounds is invalid.");
+        if (file.ReviewerAgentId is not null && list.Any(t => t.AssignedAgentId == file.ReviewerAgentId)) throw Bad("the reviewer is also assigned a task.");
+        var board = new TaskBoard(workflow, workspace) { NextNumber = file.NextNumber, ReviewerAgentId = file.ReviewerAgentId, MaxReviewRounds = file.MaxReviewRounds };
         board.tasks.AddRange(list);
         foreach (var t in list)
         {

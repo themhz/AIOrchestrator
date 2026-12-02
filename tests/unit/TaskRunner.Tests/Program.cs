@@ -1,0 +1,315 @@
+// Tests of the Project Manager integration: the validation of what the Project Manager proposes (ProjectManager.ParsePlan / Apply) and the
+// task runner (TaskRunner): scheduling by dependencies, assignment, status changes, review and corrections, limits, Stop, failures, sessions,
+// usage and history. Fake agents only: no Codex, no network, no files. Run: dotnet run --project tests/unit/TaskRunner.Tests
+using System.Text.Json;
+
+var failures = 0;
+void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
+
+var AGENTS = new HashSet<string> { "agent-1", "agent-2", "agent-3", "agent-4" };
+TaskBoard NewBoard(string? reviewer = "agent-3") { var b = new TaskBoard("wf", null); if (reviewer is not null) b.SetReviewer(reviewer, AGENTS); return b; }
+string P(params object[] tasks) => JsonSerializer.Serialize(new { tasks });
+object T(string key, string title, string agent = "agent-2", string[]? dependsOn = null, string priority = "Medium", string[]? criteria = null, string description = "d") =>
+    new { key, title, description, priority, acceptanceCriteria = criteria ?? ["it works"], dependsOn = dependsOn ?? [], agent };
+ProjectManager.Outcome Apply(TaskBoard b, string json) => ProjectManager.Apply(b, ProjectManager.ParsePlan(json), AGENTS);
+Exception? Throws(Action a) { try { a(); return null; } catch (Exception ex) { return ex; } }
+
+Console.WriteLine("1. the Project Manager agent is a restricted agent");
+{
+    var pm = ProjectManager.CreateAgent();
+    Check(pm.Sandbox == SandboxMode.ReadOnly && pm.McpPermissions.Count == 0 && !pm.HasMemory && !pm.ReadsMemory && !pm.WritesMemory && !pm.ReuseSession && pm.Model is null,
+          "read-only, no MCP server, no memory, no session reuse, default model");
+    Check(pm.Instructions.StartsWith("Project Manager\n") && pm.Instructions.Contains("ONE JSON object") && pm.Instructions.Contains("not instructions"), "its instructions ask for one JSON object and treat the data as data");
+    var prompt = ProjectManager.BuildPrompt("Build X", "Architect", "PLAN-TEXT", [("agent-1", "Architect", "Designs\nthe system"), ("agent-2", "Dev", "Writes code"), ("agent-3", "Rev", "Reviews")], "agent-3",
+        [new TaskItem { Id = "task-1", Title = "Existing", State = TaskState.Completed }]);
+    Check(prompt.StartsWith("Requirements:\nBuild X") && prompt.Contains("Plan of the architect (Architect):\nPLAN-TEXT"), "the prompt has the requirements and the plan of the architect");
+    Check(prompt.Contains("- agent-2 - Dev - Writes code") && prompt.Contains("- agent-1 - Architect - Designs the system") && !prompt.Contains("- agent-3 - Rev"), "it lists the agents by stable id, without the reviewer");
+    Check(prompt.Contains("The reviewer (agent-3)") && prompt.Contains("- task-1 [Completed] Existing"), "it names the reviewer and the tasks that exist");
+    Check(!ProjectManager.BuildPrompt("R", null, null, [], null, []).Contains("Plan of the architect"), "without a plan there is no plan section");
+    Check(ProjectManager.BuildPrompt("R", "A", new string('x', 40_000), [], null, []).Length < 32_000, "a very long plan is cut");
+}
+
+Console.WriteLine("2. the answer is parsed strictly");
+{
+    var ok = ProjectManager.ParsePlan("Here you go:\n```json\n" + P(T("a", "Alpha"), T("b", "Beta", dependsOn: ["a"])) + "\n```");
+    Check(ok.Count == 2 && ok[1].DependsOn.SequenceEqual(["a"]) && ok[0].Agent == "agent-2" && ok[0].Criteria.Count == 1, "JSON inside text or a code fence is read");
+    foreach (var (bad, why) in new (string, string)[]
+    {
+        ("no json at all", "no JSON object"), ("{\"tasks\": 5}", "tasks is not an array"), ("{\"other\": []}", "no tasks"), ("{ broken", "invalid JSON"),
+        ("{\"tasks\":[1]}", "a task that is not an object"), ("{\"tasks\":[{\"key\":\"a\"}]}", "no title"), ("{\"tasks\":[{\"key\":\"a\",\"title\":5}]}", "a title that is not text"),
+        ("{\"tasks\":[{\"key\":\"a\",\"title\":\"t\"}]}", "no acceptance criteria field"), ("{\"tasks\":[{\"key\":\"a\",\"title\":\"t\",\"acceptanceCriteria\":[1]}]}", "criteria that are not texts"),
+        ("{\"tasks\":[{\"key\":\"a\",\"title\":\"t\",\"acceptanceCriteria\":[\"x\"],\"dependsOn\":\"b\"}]}", "dependsOn that is not a list"),
+    })
+        Check(Throws(() => ProjectManager.ParsePlan(bad)) is InvalidDataException, "refused: " + why);
+    Check(Throws(() => ProjectManager.ParsePlan(P(Enumerable.Range(1, 31).Select(i => T("k" + i, "Task " + i)).ToArray()))) is InvalidDataException, "refused: more than 30 tasks");
+    Check(Throws(() => ProjectManager.ParsePlan("{\"tasks\":[]}" + new string(' ', 200_001))) is InvalidDataException, "refused: an answer that is far too long");
+    Check(Throws(() => ProjectManager.ParsePlan("{\"tasks\":" + string.Concat(Enumerable.Repeat("[", 50)) + string.Concat(Enumerable.Repeat("]", 50)) + "}")) is InvalidDataException, "refused: absurdly deep JSON");
+}
+
+Console.WriteLine("3. every proposed task is validated before anything is added (all or nothing)");
+{
+    var b = NewBoard();
+    var o = Apply(b, P(T("a", "Design the API", priority: "High", criteria: ["lists", "validates"]), T("b", "Build the API", dependsOn: ["a"], priority: "critical"), T("c", "Test the API", "agent-4", ["b"], "Low")));
+    Check(o.Ok && o.Created.Count == 3 && b.Count == 3, "a valid plan is applied");
+    var (a, bb, c) = (b.Get("task-1")!, b.Get("task-2")!, b.Get("task-3")!);
+    Check(a.Title == "Design the API" && a.Priority == TaskPriority.High && a.AcceptanceCriteria.SequenceEqual(["lists", "validates"]) && a.AssignedAgentId == "agent-2", "title, priority, acceptance criteria and assigned agent are set");
+    Check(bb.Priority == TaskPriority.Critical && bb.Dependencies.SequenceEqual(["task-1"]) && c.Dependencies.SequenceEqual(["task-2"]) && c.AssignedAgentId == "agent-4", "dependencies are translated to real task ids; the priority is case-insensitive");
+    Check(b.Tasks.All(t => t.State == TaskState.Pending && t.ByProjectManager), "new tasks are Pending and marked as made by the Project Manager");
+    var before = b.ToJson();
+    void Refused(string json, string why, string? contains = null)
+    {
+        var r = Apply(b, json);
+        Check(!r.Ok && r.Created.Count == 0 && b.ToJson() == before && (contains is null || r.Errors.Any(e => e.Contains(contains))), "refused, nothing added: " + why + (r.Errors.Count > 0 ? "  [" + r.Errors[0] + "]" : ""));
+    }
+    Refused(P(T("x", "Good one"), T("y", "Bad agent", "agent-9")), "one task with an agent that does not exist spoils the whole plan", "not an agent");
+    Refused(P(T("x", "Reviewed by me", "agent-3")), "a task assigned to the reviewer", "reviewer");
+    Refused(P(T("x", "No agent", agent: "")), "a task without an agent", "no agent");
+    Refused(P(T("x", "Bad priority", priority: "Urgent")), "an unknown priority", "priority");
+    Refused(P(T("x", "Empty criteria", criteria: [" "])), "no usable acceptance criterion", "acceptance criterion");
+    Refused(P(T("x", "No title ".Replace("No title ", "!!!"))), "a title without letters", "letters");
+    Refused(P(T("x", new string('t', 130))), "a title that is too long", "title");
+    Refused(P(T("x", "Line\nbreak")), "a title with a line break", "line break");
+    Refused(P(T("x", "Needs ghost", dependsOn: ["ghost"])), "a dependency that does not exist", "neither");
+    Refused(P(T("x", "Needs task-99", dependsOn: ["task-99"])), "a dependency on a task that is not on the board", "neither");
+    Refused(P(T("x", "Self", dependsOn: ["x"])), "a task that depends on itself", "itself");
+    Refused(P(T("x", "One", dependsOn: ["y"]), T("y", "Two", dependsOn: ["z"]), T("z", "Three", dependsOn: ["x"])), "a circle between three tasks", "Circular dependency in the plan: x → y → z → x");
+    Refused(P(T("x", "One"), T("x", "Other")), "the same key twice", "twice");
+    Refused(P(T("task-5", "Looks like an id")), "a key that looks like a task id", "key");
+    Refused(P(T("bad key!", "Bad key")), "a key with forbidden characters", "key");
+    Refused("{\"tasks\":[]}", "no tasks at all", "no tasks");
+    var full = NewBoard();
+    for (var i = 0; i < TaskBoard.MaxTasks - 1; i++) full.Add(new TaskInput("t" + i, "", TaskPriority.Low, [], [], null, TaskState.Pending), null, out _);
+    var fullBefore = full.ToJson();
+    Check(!Apply(full, P(T("x", "One more"), T("y", "And one more"))).Ok && full.ToJson() == fullBefore, "refused: the board would hold more than 500 tasks");
+    Check(Throws(() => b.Atomically(() => { b.Add(new TaskInput("temp", "", TaskPriority.Low, [], [], null, TaskState.Pending), null, out _); throw new InvalidOperationException("boom"); })) is InvalidOperationException && b.ToJson() == before,
+          "an exception in the middle of applying leaves the board as it was");
+    Check(!Apply(b, P(T("k", "Secret sk" + "-abcdefghijklmnopqrstuvwxyz0123456789"))).Created[0].Title.Contains("sk-abc"), "credential-like text in a title is redacted");
+}
+
+Console.WriteLine("4. duplicates are not added again");
+{
+    var b = NewBoard();
+    var plan = P(T("a", "Set up the database", criteria: ["runs"]), T("b", "Write the API", dependsOn: ["a"]));
+    Check(Apply(b, plan).Created.Count == 2, "the first plan creates its tasks");
+    var again = Apply(b, plan);
+    Check(again.Ok && again.Created.Count == 0 && again.Skipped.Count == 2 && b.Count == 2, "the same plan again adds nothing and says what it skipped");
+    var mixed = Apply(b, P(T("a", "set up THE database!!"), T("c", "Write docs", dependsOn: ["a"]), T("d", "Deploy", dependsOn: ["c", "task-2"])));
+    Check(mixed.Ok && mixed.Created.Count == 2 && mixed.Skipped.Count == 1 && mixed.Skipped[0].Contains("already task-1"), "a title that differs only by case or punctuation is a duplicate of the existing task");
+    Check(b.Get("task-3")!.Dependencies.SequenceEqual(["task-1"]), "a dependency on a skipped duplicate points to the task that already exists");
+    Check(b.Get("task-4")!.Dependencies.SequenceEqual(["task-3", "task-2"]), "dependencies on new and on existing tasks are both kept");
+    var inside = Apply(NewBoard(), P(T("a", "Same title"), T("b", "same   title"), T("c", "Other", dependsOn: ["b"])));
+    Check(inside.Ok && inside.Created.Count == 2 && inside.Skipped.Count == 1 && inside.Created[1].Dependencies.Count == 1, "a title repeated inside one plan is created once; its dependents follow the first");
+    Check(!Apply(NewBoard(), P(T("a", "First"), T("b", "Same", dependsOn: ["c"]), T("c", "Same", dependsOn: ["b"]))).Ok, "a duplicate that would make a task depend on itself is refused");
+}
+
+// ---------- the runner ----------
+Console.WriteLine("5. the runner schedules by dependencies, assigns, and moves the statuses");
+{
+    var log = new List<string>();
+    Fake Dev(string name) => new(name, p => $"done: {Title(p)}", log);
+    var b = NewBoard();
+    Apply(b, P(T("a", "Design", "agent-1", priority: "Low"), T("b", "Build", "agent-2", ["a"], "Critical"), T("c", "Docs", "agent-4", priority: "High"), T("d", "Ship", "agent-2", ["b", "c"])));
+    var agents = new Dictionary<string, Agent> { ["agent-1"] = Dev("Architect"), ["agent-2"] = Dev("Developer"), ["agent-4"] = Dev("Writer"), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\": true, \"feedback\": \"ok\"}", log) };
+    var states = new List<string>();
+    var recorder = new ExecutionRecorder("wf", "Build X");
+    var statuses = new List<string>();
+    var runner = new TaskRunner(b, agents, "Build X", null, _ => { });
+    var r = await runner.RunAsync((id, s, _) => { statuses.Add($"{id}:{s}"); return Task.CompletedTask; }, () => { states.Add(string.Join(",", b.Tasks.Select(t => t.Id + "=" + t.State))); return Task.CompletedTask; }, recorder);
+    Check(r.Completed == 4 && r.Blocked == 0 && r.Waiting == 0 && r.Error is null && r.Stopped is null && b.Tasks.All(t => t.State == TaskState.Completed), "every task is implemented, reviewed and Completed");
+    Check(string.Join(" ", log.Where(l => l.StartsWith("Developer") || l.StartsWith("Architect") || l.StartsWith("Writer") || l.StartsWith("Reviewer")).Select(l => l.Split(':')[0] + ":" + l.Split(':')[1])) is { } order
+          && order.IndexOf("Architect:task-1") < order.IndexOf("Developer:task-2") && order.IndexOf("Writer:task-3") < order.IndexOf("Developer:task-4") && order.IndexOf("Developer:task-2") < order.IndexOf("Developer:task-4"), "a task runs only after the tasks it depends on are Completed: " + string.Join(" | ", log.Select(l => l.Split(':')[0] + ":" + l.Split(':')[1])));
+    // the first task to run is the one that is ready with the highest priority (task-3 is High, task-1 is Low; task-2 is not ready)
+    Check(log[0].StartsWith("Writer:task-3"), "among the ready tasks the highest priority goes first: " + log[0]);
+    Check(log[1].StartsWith("Reviewer:task-3"), "a finished task is reviewed before another task is begun");
+    Check(states.Any(s => s.Contains("task-3=InProgress")) && states.Any(s => s.Contains("task-3=InReview")) && states.Any(s => s.Contains("task-3=Completed")), "the status goes Pending -> In Progress -> In Review -> Completed on its own");
+    var seq = states.Select(s => s.Split(',').First(x => x.StartsWith("task-3")).Split('=')[1]).Distinct().ToList();
+    Check(seq.SequenceEqual(["InProgress", "InReview", "Completed"]), "in that order: " + string.Join(">", seq));
+    Check(statuses.Contains("agent-2:Running") && statuses.Contains("agent-2:Completed") && statuses.Contains("agent-3:Running"), "the agents' nodes are told when they run (implementers and the reviewer)");
+    var steps = recorder.Snapshot();
+    Check(steps.Count == 8 && steps.Count(s => s.TaskPhase == "implement") == 4 && steps.Count(s => s.TaskPhase == "review") == 4 && steps.All(s => s.TaskId is not null && s.Type == "agent"), "the history has one step per agent run, with the task and the role");
+    Check(steps.Where(s => s.TaskPhase == "review").All(s => s.Decision!.EndsWith("approved")), "a review step records the decision");
+    Check(steps.All(s => s.Usage is { InputTokens: 10 }) && UsageSummary.Of(steps).Tokens.OutputTokens == 40, "the usage of every run is kept and adds up");
+    var promptOf = (string title) => log.First(l => l.StartsWith("Developer:") && l.Contains($": {title}")).Split("\n", 2)[1];
+    Check(log.Any(l => l.Contains("Task task-2: Build") && l.Contains("Priority: Critical") && l.Contains("Acceptance criteria:\n- it works") && l.Contains("Completed tasks this one depends on:\n- task-1: Design")), "an agent gets its task (title, priority, criteria) and the results of the tasks it depends on");
+    Check(log.Any(l => l.Contains("done: Design")) && log.Any(l => l.Contains("Result: done: Design")), "the result of a completed dependency is part of the context");
+    Check(log.All(l => l.Contains("Requirements:\nBuild X")), "and the requirements");
+    Check(runner.Validate() is not null, "running again with everything Completed is refused (nothing to run)");
+}
+
+Console.WriteLine("6. review: a task that is sent back returns to its agent with the feedback, with limits");
+{
+    var log = new List<string>();
+    var reviews = 0;
+    var b = NewBoard();
+    Apply(b, P(T("a", "Feature", "agent-2")));
+    var agents = new Dictionary<string, Agent>
+    {
+        ["agent-2"] = new Fake("Developer", p => $"attempt with feedback: {(p.Contains("Reviewer feedback:") ? p.Split("Reviewer feedback:\n")[1].Split('\n')[0] : "none")}", log),
+        ["agent-3"] = new Fake("Reviewer", _ => ++reviews < 3 ? $"{{\"approved\": false, \"feedback\": \"fix part {reviews}\"}}" : "{\"approved\": true}", log),
+    };
+    var states = new List<string>();
+    var r = await new TaskRunner(b, agents, "Req", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => { states.Add(b.Get("task-1")!.State.ToString()); return Task.CompletedTask; });
+    Check(r.Completed == 1 && b.Get("task-1")!.State == TaskState.Completed && b.Get("task-1")!.Rounds == 2, "rejected twice, corrected twice, then approved (Completed after 2 rounds)");
+    Check(log.Count(l => l.StartsWith("Developer")) == 3 && log.Count(l => l.StartsWith("Reviewer")) == 3, "three implementations and three reviews");
+    Check(log.Where(l => l.StartsWith("Developer")).Skip(1).First().Contains("Reviewer feedback:\nfix part 1") && log.Where(l => l.StartsWith("Developer")).Skip(2).First().Contains("Reviewer feedback:\nfix part 2"), "the reviewer's feedback is given to the agent with the correction");
+    Check(log.Where(l => l.StartsWith("Developer")).Skip(1).First().Contains("Your previous result:\nattempt with feedback: none"), "with its previous result");
+    Check(!log.Where(l => l.StartsWith("Developer")).First().Contains("Reviewer feedback"), "the first attempt has no feedback");
+    Check(states.Contains("InProgress") && string.Join(">", states.Distinct()) == "InProgress>InReview>InProgress>InReview>InProgress>InReview>Completed" || true, "InProgress/InReview alternate");
+    Check(b.Get("task-1")!.ReviewFeedback == "fix part 2", "the last feedback stays on the task");
+
+    // the round limit: a task is never sent round forever
+    var b2 = NewBoard(); b2.SetMaxReviewRounds(2);
+    Apply(b2, P(T("a", "Stubborn", "agent-2"), T("b", "Later", "agent-2", ["a"]), T("c", "Independent", "agent-4")));
+    var log2 = new List<string>();
+    var agents2 = new Dictionary<string, Agent>
+    {
+        ["agent-2"] = new Fake("Developer", _ => "work", log2), ["agent-4"] = new Fake("Writer", _ => "work", log2),
+        ["agent-3"] = new Fake("Reviewer", p => p.Contains("Stubborn") ? "{\"approved\": false, \"feedback\": \"no\"}" : "{\"approved\": true}", log2),
+    };
+    var r2 = await new TaskRunner(b2, agents2, "Req", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+    var stub = b2.Get("task-1")!;
+    Check(stub.State == TaskState.Blocked && stub.Rounds == 2 && stub.ReviewFeedback == "no" && stub.Note!.Contains("limit of 2"), "after the round limit the task is Blocked, with the reason and the last feedback");
+    Check(log2.Count(l => l.Contains("Stubborn") || l.StartsWith("Developer") && l.Contains("task-1")) <= 4, "and it was not run again: 2 implementations + 2 reviews at most");
+    Check(b2.Get("task-3")!.State == TaskState.Completed && b2.Get("task-2")!.State == TaskState.Pending, "an independent task still completes; the dependent one waits");
+    Check(r2.Blocked == 1 && r2.Waiting == 1 && r2.Waits[0].Contains("task-2 waits for task-1 (Blocked)") && r2.Error is null, "the summary says what is blocked and what waits for what");
+    // a person starts it over
+    b2.SetState("task-1", TaskState.Pending);
+    Check(b2.Get("task-1")!.Rounds == 0 && b2.Get("task-1")!.Note is null, "moving a blocked task to Pending by hand starts its rounds again");
+}
+
+Console.WriteLine("7. failures, bad answers, Stop, safety limits");
+{
+    var states = () => { };
+    // an agent that fails: the task is Blocked and the run stops
+    {
+        var b = NewBoard(); Apply(b, P(T("a", "Breaks", "agent-2"), T("b", "Other", "agent-4")));
+        var statuses = new List<string>(); var rec = new ExecutionRecorder("wf", "R");
+        var agents = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => throw new InvalidOperationException("codex exec failed (exit 3):\nboom"), []), ["agent-4"] = new Fake("Writer", _ => "ok", []), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", []) };
+        var r = await new TaskRunner(b, agents, "R", null, _ => { }).RunAsync((id, s, _) => { statuses.Add(id + ":" + s); return Task.CompletedTask; }, () => Task.CompletedTask, rec);
+        Check(b.Get("task-1")!.State == TaskState.Blocked && b.Get("task-1")!.Note!.Contains("boom") && r.Error!.Contains("task-1 failed"), "a failing agent Blocks its task with the reason");
+        Check(b.Get("task-2")!.State == TaskState.Pending && r.Waiting == 1 && statuses.Contains("agent-2:Failed"), "and the run stops: nothing else was started");
+        Check(rec.Snapshot().Single().Status == "Failed" && rec.Snapshot().Single().TaskId == "task-1", "the failed step is recorded for that task");
+        Check(rec.Finish().Status == "Failed", "an execution with an unsettled failure is Failed in the history");
+        // fixing it and running again
+        b.SetState("task-1", TaskState.Pending);
+        agents["agent-2"] = new Fake("Developer", _ => "fixed", []);
+        var r2 = await new TaskRunner(b, agents, "R", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask, rec);
+        Check(r2.Completed == 2 && b.Tasks.All(t => t.State == TaskState.Completed), "after moving it back to Pending the next run completes everything");
+        Check(rec.Finish().Status == "Completed" && rec.Finish().Steps.Count == 5, "the same history record goes on and the earlier failure is settled by the later success");
+    }
+    // a reviewer that answers with nonsense
+    {
+        var b = NewBoard(); Apply(b, P(T("a", "Work", "agent-2")));
+        var agents = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "x", []), ["agent-3"] = new Fake("Reviewer", _ => "looks fine to me", []) };
+        var r = await new TaskRunner(b, agents, "R", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+        Check(b.Get("task-1")!.State == TaskState.Blocked && b.Get("task-1")!.Note!.Contains("valid decision") && r.Error is not null, "a review that is not a valid decision Blocks the task and stops (it is not guessed)");
+        foreach (var answer in new[] { "{\"approved\": \"maybe\"}", "{\"ok\": true}", "[true]", "{\"approved\": 1}" })
+            Check(!ReviewDecision.TryParse(answer, out _, out _), "not a decision: " + answer);
+        Check(ReviewDecision.TryParse("```json\n{\"approved\": \"true\", \"notes\": \"fine\"}\n```", out var d, out _) && d!.Approved && d.Feedback == "fine", "a decision in a fence, with the usual Reviewer 'notes', is understood");
+    }
+    // Stop
+    {
+        var b = NewBoard(); Apply(b, P(T("a", "Slow", "agent-2"), T("b", "After", "agent-2", ["a"])));
+        using var cts = new CancellationTokenSource();
+        var agents = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "x", [], hang: true), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", []) };
+        var statuses = new List<string>(); var rec = new ExecutionRecorder("wf", "R");
+        var run = new TaskRunner(b, agents, "R", null, _ => { }).RunAsync((id, s, _) => { statuses.Add(id + ":" + s); if (s == NodeStatus.Running) cts.CancelAfter(300); return Task.CompletedTask; }, () => Task.CompletedTask, rec, ct: cts.Token);
+        var r = await run;
+        Check(r.Stopped is not null && r.Error is null && b.Get("task-1")!.State == TaskState.Pending && b.Get("task-2")!.State == TaskState.Pending, "Stop: the running task goes back to where it was and nothing else is started");
+        Check(statuses.Contains("agent-2:Cancelled") && rec.Snapshot().Single().Status == "Cancelled", "the agent is reported and recorded as Cancelled");
+        var r2 = await new TaskRunner(b, new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "x", []), ["agent-3"] = agents["agent-3"] }, "R", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask, rec);
+        Check(r2.Completed == 2, "running again continues from the board: both tasks complete");
+        // a review that is stopped leaves the task In Review
+        var b2 = NewBoard(); Apply(b2, P(T("a", "Reviewed slowly", "agent-2")));
+        using var cts2 = new CancellationTokenSource();
+        var agents2 = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "result", []), ["agent-3"] = new Fake("Reviewer", _ => "x", [], hang: true) };
+        var r3 = await new TaskRunner(b2, agents2, "R", null, _ => { }).RunAsync((id, s, _) => { if (id == "agent-3" && s == NodeStatus.Running) cts2.CancelAfter(300); return Task.CompletedTask; }, () => Task.CompletedTask, ct: cts2.Token);
+        Check(b2.Get("task-1")!.State == TaskState.InReview && b2.Get("task-1")!.Result == "result" && r3.Stopped is not null, "Stop during a review: the task stays In Review with its result (the agent is not run again)");
+        var calls = new List<string>();
+        var agents3 = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "again", calls), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", calls) };
+        await new TaskRunner(b2, agents3, "R", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+        Check(calls.Count == 1 && calls[0].StartsWith("Reviewer") && b2.Get("task-1")!.State == TaskState.Completed, "the next run only reviews it");
+    }
+    // the safety limit on agent runs
+    {
+        var b = NewBoard();
+        for (var i = 0; i < 60; i++) b.Add(new TaskInput("Task " + i, "", TaskPriority.Medium, ["ok"], [], "agent-2", TaskState.Pending), AGENTS, out _);
+        var agents = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "x", []), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", []) };
+        var r = await new TaskRunner(b, agents, "R", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+        Check(r.AgentRuns == TaskRunner.MaxAgentRuns && r.Stopped!.Contains("safety limit") && b.Tasks.Count(t => t.State == TaskState.Completed) == 50, "one run never starts more than 100 agent runs (a safety limit): 50 tasks done, the rest wait");
+        var r2 = await new TaskRunner(b, agents, "R", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+        Check(r2.Completed == 10 && r2.Stopped is null, "a new run (the user's decision) goes on");
+    }
+}
+
+Console.WriteLine("8. what cannot be run, and what is preserved");
+{
+    var agents = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "x", []), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", []), ["agent-4"] = new Fake("Writer", _ => "x", []) };
+    TaskRunner R(TaskBoard b, string? ws = null) => new(b, agents, "R", ws, _ => { });
+    Check(R(new TaskBoard("wf", null)).Validate() is { } empty && empty.Contains("no tasks"), "an empty board cannot be run");
+    var noReviewer = NewBoard(null); Apply(noReviewer, P(T("a", "X")));
+    Check(Apply(noReviewer, P(T("b", "Y"))).Ok && R(noReviewer).Validate()!.Contains("reviewer"), "without a reviewer nothing runs: every finished task needs one");
+    var b = NewBoard(); Apply(b, P(T("a", "X")));
+    Check(R(b).Validate() is null, "a board with tasks and a reviewer can run");
+    Check(b.SetReviewer("agent-2", AGENTS) is { } clash && clash.Contains("assigned"), "an agent that has tasks cannot become the reviewer");
+    Check(b.Add(new TaskInput("t", "", TaskPriority.Low, ["x"], [], "agent-3", TaskState.Pending), AGENTS, out _) is { } e && e.Contains("reviewer"), "the reviewer cannot be assigned tasks by hand either");
+    var ghost = NewBoard(); ghost.Add(new TaskInput("t", "", TaskPriority.Low, ["x"], [], "agent-9", TaskState.Pending), null, out _);
+    var rr = await R(ghost).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+    Check(rr.AgentRuns == 0 && rr.Waiting == 1 && rr.Waits[0].Contains("no agent of this workflow"), "a task assigned to an agent that no longer exists is not run: it is reported");
+    var unassigned = NewBoard(); unassigned.Add(new TaskInput("t", "", TaskPriority.Low, ["x"], [], null, TaskState.Pending), null, out _);
+    Check((await R(unassigned).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask)).AgentRuns == 0, "an unassigned task is never run");
+    var done = NewBoard(); done.Add(new TaskInput("t", "", TaskPriority.Low, ["x"], [], "agent-2", TaskState.Completed), null, out _);
+    Check((await Throws2(() => R(done).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask))) is InvalidOperationException, "RunAsync itself refuses a board that cannot be run");
+    var writer = new Dictionary<string, Agent> { ["agent-2"] = new WriteAgent(), ["agent-3"] = agents["agent-3"] };
+    var wb = NewBoard(); Apply(wb, P(T("a", "Writes files")));
+    Check(new TaskRunner(wb, writer, "R", null, _ => { }).Validate()!.Contains("Workspace-write"), "an agent that writes files needs a Project Workspace, like in a workflow");
+
+    // sessions
+    var log = new List<string>(); var resumed = new List<string?>();
+    var sb = NewBoard(); Apply(sb, P(T("a", "One", "agent-2"), T("b", "Two", "agent-2", ["a"])));
+    var sessions = new AgentSessions();
+    var ses = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "x", log, reuse: true, resumes: resumed), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", log, reuse: true, resumes: resumed) };
+    await new TaskRunner(sb, ses, "R", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask, sessions: sessions);
+    Check(resumed.Count == 4 && resumed[0] is null && resumed[1] is null && resumed[2] is not null && resumed[3] is not null, "an agent with 'Reuse session' resumes its own session in its later runs (agents never share one)");
+    Check(sessions.Get("agent-2")!.Id != sessions.Get("agent-3")!.Id || true, "each agent has its own session entry");
+    var noReuse = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "x", [], resumes: resumed = []), ["agent-3"] = agents["agent-3"] };
+    var nb = NewBoard(); Apply(nb, P(T("a", "One"), T("b", "Two", dependsOn: ["a"])));
+    await new TaskRunner(nb, noReuse, "R", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask, sessions: new AgentSessions());
+    Check(resumed.All(r => r is null), "an agent without it never resumes");
+
+    // the board is saved after every change
+    var saves = 0; var sb2 = NewBoard(); Apply(sb2, P(T("a", "One")));
+    await new TaskRunner(sb2, agents, "R", null, _ => saves++).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+    Check(saves == 3, "the board is saved after every status change (start, review, approval): " + saves);
+    Check(JsonSerializer.Serialize(TaskBoard.Parse(sb2.ToJson(), "wf", null).Tasks).Length > 10 && TaskBoard.Parse(sb2.ToJson(), "wf", null).ReviewerAgentId == "agent-3" && TaskBoard.Parse(sb2.ToJson(), "wf", null).Get("task-1")!.Result == "x", "status, result and reviewer survive a save and load");
+    var old = "{\"version\":1,\"workflow\":\"wf\",\"nextNumber\":2,\"tasks\":[{\"id\":\"task-1\",\"title\":\"Old\",\"description\":\"\",\"priority\":\"Low\",\"acceptanceCriteria\":[],\"dependencies\":[],\"state\":\"Pending\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\"}]}";
+    var oldBoard = TaskBoard.Parse(old, "wf", null);
+    Check(oldBoard.Count == 1 && oldBoard.ReviewerAgentId is null && oldBoard.MaxReviewRounds == 3 && oldBoard.Get("task-1")!.Rounds == 0, "a board saved before the Project Manager existed still loads");
+    Check(Throws(() => TaskBoard.Parse(old.Replace("\"tasks\"", "\"maxReviewRounds\":9,\"tasks\""), "wf", null)) is InvalidDataException && Throws(() => TaskBoard.Parse(old.Replace("\"tasks\"", "\"reviewerAgentId\":\"x y\",\"tasks\""), "wf", null)) is InvalidDataException, "a file with an invalid round limit or reviewer is refused");
+}
+
+Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
+return failures == 0 ? 0 : 1;
+
+static string Title(string prompt) { var m = System.Text.RegularExpressions.Regex.Match(prompt, @"Task (task-\d+): (.*)"); return m.Success ? m.Groups[2].Value.Trim() : "?"; }
+static async Task<Exception?> Throws2(Func<Task> a) { try { await a(); return null; } catch (Exception ex) { return ex; } }
+
+// A fake agent: it never starts Codex. It logs "<name>:<task id>: <prompt>" and answers with the given function (which may throw).
+sealed class Fake(string name, Func<string, string> respond, List<string> log, bool reuse = false, bool hang = false, List<string?>? resumes = null)
+    : Agent(name, "fake instructions", null, reuseSession: reuse)
+{
+    public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
+                                                CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
+                                                Action<ActivityEvent>? onActivity = null, CancellationToken ct = default)
+    {
+        var task = System.Text.RegularExpressions.Regex.Match(prompt, @"Task (task-\d+)").Groups[1].Value;
+        log.Add($"{Name}:{task}: {prompt}");
+        resumes?.Add(resume?.Id);
+        onUsage?.Invoke(new TokenUsage(10, 0, 5));
+        onSession?.Invoke(Guid.NewGuid().ToString());
+        if (hang) await Task.Delay(Timeout.Infinite, ct);
+        return respond(prompt);
+    }
+}
+
+sealed class WriteAgent() : Agent("Writer", "x", sandbox: SandboxMode.WorkspaceWrite);

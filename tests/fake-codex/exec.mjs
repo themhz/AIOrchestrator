@@ -35,7 +35,12 @@ if (extraSleep) await sleep(Number(extraSleep[1]) * 1000);
 let final;
 const fixed = /^STUBFINAL (.*)$/m.exec(stdin.split("\n\nRequirements:")[0].split("\n\nShared workflow memory")[0]); // STUBFINAL <text>: the final response (from the agent's own instructions)
 const approveAt = /^STUBAPPROVEAT (\d+)/m.exec(stdin.split("\n\nRequirements:")[0]); // STUBAPPROVEAT <n>: a reviewer that approves from its n-th run on (counted per agent in STUBFAILFILE, which the tests reset); earlier runs reject with "review #<run>"
-if (fixed) final = fixed[1];
+// The Project Manager (its instructions start with "Project Manager") answers with the content of the file in STUBPMFILE (the tests write the plan there);
+// the word FAIL in that file makes it fail like a broken Codex run.
+const pmFile = stdin.split("\n")[0].trim() === "Project Manager" && process.env.STUBPMFILE && fs.existsSync(process.env.STUBPMFILE) ? fs.readFileSync(process.env.STUBPMFILE, "utf8") : null;
+if (pmFile !== null && pmFile.trim() === "FAIL") { console.error("[stub] project manager failed"); process.exit(3); }
+if (pmFile !== null) final = pmFile;
+else if (fixed) final = fixed[1];
 else if (approveAt && process.env.STUBFAILFILE) {
   const file = process.env.STUBFAILFILE, key = stdin.split("\n")[0].trim() + "#approve";
   const counts = (() => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return {}; } })();

@@ -148,6 +148,8 @@ public partial class Home
         (initialMemory, runMemory, memError) = (new SharedMemory(), null, null);
         CloseAgentMemory();
         CloseTasks();
+        taskCtx = null; // another workflow: its tasks have their own execution
+        (taskReport, taskReportIsError) = ([], false);
         InvalidateRetry(); // another workflow: nothing to retry
         (runUsage, runWallMs) = (null, null);
         (workspace, workspaceError, wsOpen, wsPanelError) = (null, null, false, null);

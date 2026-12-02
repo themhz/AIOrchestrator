@@ -61,7 +61,7 @@ public partial class Home
     // Runs one change on the board and saves the board; when saving fails the board is read again from disk.
     private bool ApplyBoardChange(Func<string?> change, Func<string> notice, bool toForm = false)
     {
-        if (board is null) return false;
+        if (board is null || running) return false; // the board is not edited by hand while the Project Manager or the tasks run
         var error = change();
         if (error is null)
         {
@@ -85,7 +85,7 @@ public partial class Home
 
     private void NewTask()
     {
-        if (board is null) return;
+        if (board is null || running) return;
         (tfId, tfTitle, tfDescription, tfCriteria, tfAgent, tfPriority, tfState, tfDeps, tfError, taskNotice, taskConfirmDelete) =
             (null, "", "", "", "", TaskPriority.Medium, TaskState.Pending, [], null, null, null);
         taskFormOpen = true;
@@ -93,6 +93,7 @@ public partial class Home
 
     private void EditTask(TaskItem t)
     {
+        if (running) return;
         (tfId, tfTitle, tfDescription, tfCriteria, tfAgent, tfPriority, tfState, tfDeps, tfError, taskNotice, taskConfirmDelete) =
             (t.Id, t.Title, t.Description, string.Join("\n", t.AcceptanceCriteria), t.AssignedAgentId ?? "", t.Priority, t.State, [.. t.Dependencies], null, null, null);
         taskFormOpen = true;
@@ -126,6 +127,7 @@ public partial class Home
 
     private void DeleteTask(string id)
     {
+        if (running) return;
         if (taskConfirmDelete != id)
         {
             taskConfirmDelete = id;

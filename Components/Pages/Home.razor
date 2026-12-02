@@ -468,10 +468,11 @@
                             <span class="hist-step-name">@step.Name</span>
                             @if (step.Iteration is { } iteration) { <span class="mcp-meta">iteration @iteration</span> }
                             @if (step.Attempt is { } attempt) { <span class="mcp-meta hist-attempt">attempt @attempt</span> }
+                            @if (step.TaskId is not null) { <span class="mcp-meta hist-task">@step.TaskId · @step.TaskPhase@(step.TaskRound is > 0 ? " · correction " + step.TaskRound : "")</span> }
                             <span class="act-status act-@step.Status.ToLowerInvariant()">@step.Status</span>
                             <span class="act-duration">@FormatDuration(TimeSpan.FromMilliseconds(step.DurationMs))</span>
                         </summary>
-                        @if (step.Decision is not null) { <p class="hist-decision">Decision: @step.Decision</p> }
+                        @if (step.Decision is not null) { <p class="hist-decision">@(step.TaskPhase is null ? "Decision" : "Result"): @step.Decision</p> }
                         @if (step.Type == "loop" && step.Output is not null) { <p class="hist-decision">@step.Output</p> }
                         @if (step.Error is not null) { <p class="hint">@step.Error</p> }
                         @foreach (var call in step.Tools)
@@ -636,8 +637,49 @@
                     <p class="hint task-unsaved">This board belongs to the workflow together with its Project Workspace, and the workspace shown here is not saved with the workflow yet. Save the workflow, or this board will not be found again when it is loaded.</p>
                 }
                 <div class="task-toolbar">
-                    <button class="task-new" @onclick="NewTask" disabled="@(board.Count >= TaskBoard.MaxTasks)">+ New task</button>
+                    <button class="task-new" @onclick="NewTask" disabled="@(running || board.Count >= TaskBoard.MaxTasks)">+ New task</button>
                     @if (taskNotice is not null) { <span class="task-notice">@taskNotice</span> }
+                </div>
+                @* Project Manager and execution: both only start from a click, and both use the agents of this workflow *@
+                <div class="task-pm">
+                    <div class="task-pm-row">
+                        <label class="task-inline">Reviewer
+                            <select class="task-reviewer" value="@(board.ReviewerAgentId ?? "")" @onchange="SetReviewer" disabled="@running" title="Every finished task is reviewed by this agent. It cannot be assigned tasks.">
+                                <option value="">(none)</option>
+                                @foreach (var n in nodes) { <option value="@n.Id">@n.Agent.Name (@n.Id)</option> }
+                            </select>
+                        </label>
+                        <label class="task-inline">Block a task after
+                            <select class="task-rounds" value="@board.MaxReviewRounds" @onchange="SetReviewRounds" disabled="@running" title="How many times the reviewer may send a task back before it is blocked">
+                                @for (var r = 1; r <= TaskBoard.MaxReviewRoundsLimit; r++) { <option value="@r">@r</option> }
+                            </select> rejection(s)
+                        </label>
+                    </div>
+                    <div class="task-pm-row">
+                        <label class="task-inline">Plan of
+                            <select class="task-plan-source" value="@PlanSourceId" @onchange="SetPlanSource" disabled="@running" title="The output of this agent (the Architect's plan) is given to the Project Manager with the Requirements">
+                                <option value="">(Requirements only)</option>
+                                @foreach (var n in nodes) { <option value="@n.Id" disabled="@(n.Response.Length == 0)">@n.Agent.Name@(n.Response.Length == 0 ? " (no output yet)" : "")</option> }
+                            </select>
+                        </label>
+                        <button class="task-plan" @onclick="PlanTasksAsync" disabled="@(PlanBlockedBy(out _))" title="Ask the Project Manager agent to propose tasks (a Codex run). What it proposes is validated before anything is added.">Generate tasks</button>
+                        <button class="task-run" @onclick="RunTasksAsync" disabled="@(RunTasksBlocker() is not null)" title="Run the tasks with their agents, in order of their dependencies, and review each one">Run tasks</button>
+                        <button class="secondary task-stop" @onclick="StopRun" disabled="@(!running || stopping)">@(stopping ? "Stopping…" : "Stop")</button>
+                    </div>
+                    @if (!running && RunTasksBlocker() is { } blocker)
+                    {
+                        <p class="mcp-meta task-run-hint">Run tasks: @blocker</p>
+                    }
+                    @if (running)
+                    {
+                        var liveLog = taskNowAgent is null ? pmLive : nodes.FirstOrDefault(n => n.Id == taskNowAgent)?.Live;
+                        var liveCurrent = liveLog?.Current;
+                        <p class="task-running"><span class="task-phase">@taskPhase</span>@if (liveCurrent is not null) { <span class="task-now"> Now: @ActivityText.Describe(liveCurrent)</span> }</p>
+                    }
+                    @foreach (var line in taskReport)
+                    {
+                        <p class="mcp-meta task-report @(taskReportIsError ? "task-report-error" : "")">@line</p>
+                    }
                 </div>
                 @if (board.Count == 0)
                 {
@@ -653,18 +695,21 @@
                             {
                                 var waiting = Waiting(board, t);
                                 <div class="task-card task-prio-@t.Priority.ToString().ToLowerInvariant()" data-task="@t.Id" @key="t.Id">
-                                    <div class="task-card-top"><span class="task-id">@t.Id</span><span class="task-prio">@t.Priority</span></div>
+                                    <div class="task-card-top"><span class="task-id">@t.Id@(t.ByProjectManager ? " · PM" : "")</span><span class="task-prio">@t.Priority</span></div>
                                     <div class="task-card-title" title="@t.Description">@t.Title</div>
                                     @if (t.AssignedAgentId is { } agentId) { <div class="task-meta task-assigned">Agent: @AgentName(agentId)</div> }
                                     @if (t.Dependencies.Count > 0) { <div class="task-meta task-depends">Depends on: @string.Join(", ", t.Dependencies)</div> }
                                     @if (waiting.Count > 0) { <div class="task-meta task-waiting">Waiting for: @string.Join(", ", waiting)</div> }
                                     @if (t.AcceptanceCriteria.Count > 0) { <div class="task-meta task-criteria-count">@t.AcceptanceCriteria.Count acceptance criteria</div> }
+                                    @if (t.Rounds > 0) { <div class="task-meta task-rounds-info">Sent back @t.Rounds time(s)</div> }
+                                    @if (t.ReviewFeedback is { Length: > 0 } feedback && t.State is TaskState.InProgress or TaskState.Blocked) { <div class="task-meta task-feedback" title="@feedback">Feedback: @Snippet(feedback)</div> }
+                                    @if (t.Note is { Length: > 0 } note) { <div class="task-meta task-note-text" title="@note">@Snippet(note)</div> }
                                     <div class="task-card-actions">
-                                        <select class="task-move" value="@t.State" @onchange="e => MoveTask(t.Id, e.Value?.ToString())" title="Change status">
+                                        <select class="task-move" value="@t.State" @onchange="e => MoveTask(t.Id, e.Value?.ToString())" disabled="@running" title="Change status">
                                             @foreach (var s in Enum.GetValues<TaskState>()) { <option value="@s">@TaskBoard.StateLabel(s)</option> }
                                         </select>
-                                        <button class="secondary task-edit" @onclick="() => EditTask(t)">Edit</button>
-                                        <button class="secondary task-delete" @onclick="() => DeleteTask(t.Id)">@(taskConfirmDelete == t.Id ? "Confirm?" : "Delete")</button>
+                                        <button class="secondary task-edit" @onclick="() => EditTask(t)" disabled="@running">Edit</button>
+                                        <button class="secondary task-delete" @onclick="() => DeleteTask(t.Id)" disabled="@running">@(taskConfirmDelete == t.Id ? "Confirm?" : "Delete")</button>
                                     </div>
                                 </div>
                             }

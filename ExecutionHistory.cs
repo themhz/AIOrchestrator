@@ -80,6 +80,10 @@ public sealed class StepRecord
     public int? Attempt { get; set; }            // agent: 2, 3... for a retry of this node (absent: the first attempt)
     public string? SessionId { get; set; }       // agent: the Codex session id reported for this run
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Resumed { get; set; } // agent: this run resumed that session (an earlier iteration's)
+    // Task Board runs (see TaskRunner.cs): which task this step worked on and in which role. Absent for the steps of an ordinary workflow run.
+    public string? TaskId { get; set; }          // task-N
+    public string? TaskPhase { get; set; }       // plan (the Project Manager) | implement | review
+    public int? TaskRound { get; set; }          // implement: how many times the reviewer had sent the task back before this run (0 = the first attempt)
 }
 
 // Tokens and time of agent steps added together: one agent over all its loop iterations, or the whole workflow.
@@ -132,6 +136,12 @@ public sealed class ExecutionRecorder(string workflow, string requirements)
         }
     }
 
+    // The user runs the tasks of the Task Board again in the same execution (after a stop, a failure or a fix): more steps are added to the same record.
+    public void BeginAnotherRun()
+    {
+        lock (gate) (runningMs, attemptStart) = (closedMs, DateTime.UtcNow);
+    }
+
     // The user continues the loop of this execution after it ran out of iterations: more steps are added to the same record.
     public void BeginContinue()
     {
@@ -167,6 +177,7 @@ public sealed class ExecutionRecorder(string workflow, string requirements)
             static int Att(StepRecord s) => s.Attempt ?? 1;
             var open = steps.Where((s, i) => s.Status == "Failed" &&
                 !steps.Any(t => t.NodeId == s.NodeId && t.Iteration == s.Iteration && Att(t) > Att(s) && t.Status == "Completed") &&
+                !(s.TaskId is not null && steps.Skip(i + 1).Any(t => t.TaskId == s.TaskId && t.TaskPhase == s.TaskPhase && t.Status == "Completed")) && // a task step is settled by a later completed step of the same task and role
                 !(s.Type == "loop" && steps.Skip(i + 1).Any(t => t.Type == "loop"))).ToList();
             var failure = open.LastOrDefault()?.Error;
             var now = DateTime.UtcNow;

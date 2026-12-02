@@ -82,6 +82,7 @@ Remove-Item $env:STUBCONFIGMODEFILE, $env:STUBCONFIGFILE -ErrorAction SilentlyCo
 $env:STUBSESSIONFILE = "$work\stub-sessions.json"; Remove-Item $env:STUBSESSIONFILE -ErrorAction SilentlyContinue   # the fake Codex's saved sessions (for resume)
 $env:STUBSTDINLOG = "$work\stub-stdin.log"; Remove-Item $env:STUBSTDINLOG -ErrorAction SilentlyContinue            # the raw stdin BYTES every fake agent received
 $env:STUBPIDFILE = "$work\stub-pids.log"; Remove-Item $env:STUBPIDFILE -ErrorAction SilentlyContinue               # the pids of every fake agent run (for the Stop tests)
+$env:STUBPMFILE = "$work\stub-pm.json"; Remove-Item $env:STUBPMFILE -ErrorAction SilentlyContinue   # what the fake Project Manager answers (the tests write the plan here)
 $env:STUBFAILFILE = "$work\stub-fail.json"; Remove-Item $env:STUBFAILFILE -ErrorAction SilentlyContinue           # how often each fake agent has failed already (STUBFAILN) / been run (STUBAPPROVEAT)
 $env:STUBMODELSMODE = "$work\stub-modelsmode.txt"; $env:STUBMODELSFILE = "$work\stub-models.json"; Remove-Item $env:STUBMODELSMODE, $env:STUBMODELSFILE -ErrorAction SilentlyContinue   # fake `codex app-server` model/list
 Remove-Item $env:STUBLIMITSFILE, $env:STUBAPPLOG -ErrorAction SilentlyContinue

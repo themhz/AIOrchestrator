@@ -497,7 +497,7 @@ public class WorkflowExecutor(
     }
 
     // The MCP tool calls of one agent run: passed on to the live display and kept (last state of each call) for the history.
-    private static (Action<ToolActivity> OnTool, Func<List<ToolRecord>> Tools) CollectTools(string id, Func<string, ToolActivity, Task>? toolActivity)
+    internal static (Action<ToolActivity> OnTool, Func<List<ToolRecord>> Tools) CollectTools(string id, Func<string, ToolActivity, Task>? toolActivity)
     {
         var calls = new List<ToolActivity>();
         return (a =>
@@ -521,7 +521,7 @@ public class WorkflowExecutor(
 
     // The events Codex reported during one agent run: passed on to the live display as they arrive and kept (at most ActivityLog.MaxEvents) for the
     // history. When the run ends, whatever was still Running did not finish and is recorded as 'closeRunning' says (Cancelled by Stop, else Interrupted).
-    private static (Action<ActivityEvent> OnActivity, Func<ActivityStatus, (List<ActivityRecord> Events, int Dropped)> Result) CollectActivity(string id, Func<string, ActivityEvent, Task>? agentActivity)
+    internal static (Action<ActivityEvent> OnActivity, Func<ActivityStatus, (List<ActivityRecord> Events, int Dropped)> Result) CollectActivity(string id, Func<string, ActivityEvent, Task>? agentActivity)
     {
         var log = new ActivityLog();
         return (e =>
@@ -536,7 +536,7 @@ public class WorkflowExecutor(
         });
     }
 
-    private static StepRecord AgentStep(string id, string name, int? iteration, DateTime started, string input, string? output, string? error, List<ToolRecord> tools, TokenUsage? usage, string? sessionId, bool resumed, ModelInfo? model, bool cancelled = false, int? attempt = null,
+    internal static StepRecord AgentStep(string id, string name, int? iteration, DateTime started, string input, string? output, string? error, List<ToolRecord> tools, TokenUsage? usage, string? sessionId, bool resumed, ModelInfo? model, bool cancelled = false, int? attempt = null,
                                         (List<ActivityRecord> Events, int Dropped)? activity = null) => new()
     {
         Type = "agent", NodeId = id, Name = name, Iteration = iteration, Attempt = attempt is > 1 ? attempt : null, StartedAt = started, DurationMs = (long)(DateTime.UtcNow - started).TotalMilliseconds,
@@ -549,7 +549,7 @@ public class WorkflowExecutor(
 
     // An agent with "Reuse session": its session of this execution is remembered for its next run. Codex must have reported one:
     // without an id there is nothing to resume, and silently starting a new session would defeat the setting, so the run fails.
-    private static void RememberSession(string agentId, Agent agent, AgentSessions? sessions, string? sessionId, string? workspace)
+    internal static void RememberSession(string agentId, Agent agent, AgentSessions? sessions, string? sessionId, string? workspace)
     {
         if (!agent.ReuseSession || sessions is null) return;
         if (sessionId is null) throw new InvalidOperationException($"'{agent.Name}' reuses its session, but Codex reported no valid session id.");
@@ -557,7 +557,7 @@ public class WorkflowExecutor(
     }
 
     // The token usage Codex reports for ONE agent run (it may report several turns): added up as it arrives.
-    private sealed class UsageCollector
+    internal sealed class UsageCollector
     {
         private readonly object gate = new();
         public TokenUsage? Total { get { lock (gate) return total; } }
