@@ -1,0 +1,167 @@
+# AI Orchestrator
+
+A local, visual orchestrator for [OpenAI Codex CLI](https://github.com/openai/codex) agents. You describe what to build, draw a
+workflow of agents on a canvas (Architect → Developer → Reviewer, with conditions and loops), and run it. Every agent is a real
+`codex exec` run on your machine, under your ChatGPT login, with a strict, verified security configuration.
+
+Nothing leaves your machine except what Codex itself sends: the app has no database, no cloud service and no telemetry of its own.
+
+> **Platform:** Windows only for now (Codex is started through `cmd.exe`). Tested on Windows 11.
+
+---
+
+## Features
+
+### Visual workflow canvas
+- **Requirements** node (the task, up to 50,000 characters), **Agent** nodes, **IF / ELSE** nodes and one **Loop** node.
+- Drag nodes by their header, draw connections from an output port to an input port, add waypoints to a connection with a double-click.
+  Connections that run backward are routed around the nodes automatically.
+- **Flip** and **Rotate** buttons on every agent: the input/output ports can be on the left, top, right or bottom of the box
+  (saved with the workflow).
+
+### Agents
+- A name and instructions, and per agent:
+  - **MCP permissions**: which MCP servers and which tools it may use (everything is disabled by default).
+  - **Shared workflow memory**: read and/or write a key/value memory shared by the agents of one run.
+  - **Agent Memory**: an individual persistent memory, kept per workflow and per agent across runs.
+  - **Sandbox**: `read-only` (default) or `workspace-write` (only inside the Project Workspace).
+  - **Model and reasoning effort**: discovered from Codex itself (`model/list`), or *Default*.
+  - **Reuse session**: later runs of the agent (loop iterations) resume its own Codex session.
+
+### Execution
+- Sequential or **parallel** branches (at most 3 agents at once); an agent with several inputs waits for all of them.
+- **IF / ELSE** on a field of the previous agent's JSON output (`equals` / `not equals`); only the chosen branch is followed.
+- **Loop**: repeat the nodes after it (1–10 iterations), typically Developer → Reviewer → IF approved.
+- **Pause / Resume** (running agents finish, nothing new starts) and **Stop** (only the Codex processes this app started are killed).
+- **Retry**: after a failure, re-run only the failed agents and continue; completed agents never run again.
+- **Continue Loop**: when a loop reaches its maximum iterations without approval, add more iterations (1–10 at a time, at most 50 per
+  execution) and carry on from the last Reviewer feedback. The nodes before the Loop are not re-run, and sessions, memory, outputs,
+  iteration counters, usage and the history record are all preserved.
+- **Project Workspace**: one local folder in which every agent runs; only `workspace-write` agents may change files, and only there.
+
+### Workflows, history and usage
+- **Save / Load / Delete** workflows as validated, versioned JSON files.
+- **Execution History**: every run is saved locally (what each agent was given and answered, timing, loop iterations, IF decisions,
+  MCP call *metadata*). Credentials are redacted; tool arguments and results are never stored.
+- **Usage**: tokens and time per agent and per workflow, and an **estimated** cost from the official Codex price list
+  (an estimate only, never an actual charge).
+- **Usage Limits**: your subscription limits and reset times, read from the official `codex app-server` interface.
+- **MCP Servers**: list, add (by URL) and remove the MCP servers of the Codex configuration, and inspect their tools
+  (`tools/list` only: no tool is ever called by this app).
+
+### Security (every agent run)
+- `approval_policy=never`, hooks off, and **no** `danger-full-access` or approval-bypass flags: those are deliberately unsupported.
+- ChatGPT login only: `OPENAI_API_KEY` and `CODEX_API_KEY` are removed from the environment of every Codex process.
+- MCP servers an agent may not use (user-level and project-level) are disabled for that run only; the shared Codex configuration is
+  never modified by a run.
+- The effective configuration is read back from Codex (`config/read`) and **verified before every run**, including retries and
+  continued loops. If it cannot be verified, the agent does not run.
+- Workflow files, history files and memory are validated as untrusted input.
+
+---
+
+## Built with
+
+| | |
+|---|---|
+| Language / framework | **C# on .NET 10**, ASP.NET Core **Blazor Server** (interactive server components) |
+| Front end | Razor components, plain CSS and one small vanilla-JS file for the canvas (`wwwroot/canvas.js`: dragging, connectors, waypoints) |
+| AI runtime | The **Codex CLI** (`codex exec`, `codex mcp`, `codex app-server`) |
+| Storage | Plain local JSON files (no database) |
+| Tests | A plain .NET console test project (fake agents) and browser end-to-end tests (Node.js + Chrome DevTools Protocol, fake Codex) |
+
+---
+
+## Install
+
+### Requirements
+1. **Windows** 10/11.
+2. **[.NET 10 SDK](https://dotnet.microsoft.com/download)** (`dotnet --version` should print `10.x`).
+3. **[Node.js](https://nodejs.org/)** (needed to install the Codex CLI).
+4. The **Codex CLI**, logged in with your **ChatGPT account** (an API key is not used and not accepted):
+   ```powershell
+   npm i -g @openai/codex
+   codex login
+   codex login status      # must say: Logged in using ChatGPT
+   ```
+
+### Run
+```powershell
+git clone <your-repository-url>
+cd AIOrchestrator
+dotnet run
+```
+Open <http://localhost:5199>. (A Debug run opens the browser for you.) For a Release run:
+```powershell
+dotnet run -c Release
+```
+To use another address: `dotnet run --urls http://localhost:6000`.
+
+### Quick start
+1. Type what to build in the **Requirements** box.
+2. Click **+ Add Agent** and give it a name and instructions (e.g. *Architect*, *Developer*, *Reviewer*).
+3. Connect **Requirements → agent → agent …** by dragging from an output port (●) to an input port.
+4. Optional: **+ Add Loop** and **+ Add IF** for a review loop. Have the Reviewer answer with JSON such as
+   `{"approved": true}` and set the IF to `approved equals true`; connect its *False* output back to the Loop.
+5. Press **Run**. Use **Save As** to keep the workflow.
+
+---
+
+## Configuration
+
+Data is kept under `%LOCALAPPDATA%\AIOrchestrator\`. Each folder can be moved with an environment variable:
+
+| Variable | Default | What it holds |
+|---|---|---|
+| `AIORCHESTRATOR_WORKFLOWS` | `%LOCALAPPDATA%\AIOrchestrator\workflows` | saved workflows |
+| `AIORCHESTRATOR_HISTORY` | `%LOCALAPPDATA%\AIOrchestrator\history` | execution history |
+| `AIORCHESTRATOR_AGENTMEMORY` | `%LOCALAPPDATA%\AIOrchestrator\agent-memory` | persistent agent memories |
+
+The listening address is set in [`Properties/launchSettings.json`](Properties/launchSettings.json) (default `http://localhost:5199`)
+or with `--urls`. The app has no authentication: run it only on `localhost` and do not expose the port.
+
+---
+
+## Project layout
+
+```
+AIOrchestrator.csproj        the web app
+Program.cs                   host setup
+Components/Pages/Home.*      the single page: canvas, run/retry/continue, history, memory, MCP, usage (partial classes)
+WorkflowExecutor.cs          runs a graph: parallel branches, IF, Loop, pause/stop, retry, continue loop
+RetryState.cs                what is kept to retry a failed agent or continue an exhausted loop
+Agent.cs                     one `codex exec` run, with every security check
+SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
+ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
+wwwroot/                     app.css and canvas.js
+tests/AIOrchestrator.Tests   unit/integration tests of the executor with fake agents
+tests/e2e                    browser end-to-end test of Continue Loop and the fake-Codex change it needs
+```
+
+---
+
+## Tests
+
+```powershell
+dotnet run --project tests/AIOrchestrator.Tests
+```
+runs the executor and history tests with **fake agents**: no Codex, no network, no AI requests, no files written. It exits with a
+non-zero code if a check fails.
+
+The browser end-to-end suites drive the real page (Microsoft Edge/Chrome over the DevTools Protocol) against a **fake Codex**
+on the `PATH`, so they never make AI requests. [`tests/e2e`](tests/e2e) contains the Continue Loop suite
+(`e2e33-continue-loop.mjs`) and the `STUBAPPROVEAT` directive it adds to the fake Codex (`stub-exec.mjs`). The runner script
+and the rest of the fake Codex are not part of this repository yet.
+
+---
+
+## Notes and limitations
+- Costs are estimates from public prices and the tokens Codex reports. They are not your subscription charges.
+- A workflow with a Loop is sequential: parallel branches are not supported inside a loop.
+- Only one Loop node per workflow, and an execution never exceeds 50 loop iterations, however often it is continued.
+- Retry and Continue Loop only exist for the execution that just ran; stopping a run discards that state, and so does editing the
+  workflow or the requirements.
+- Adding or removing an MCP server changes the **shared** Codex configuration (all Codex sessions on this machine).
+
+## License
+No license has been chosen yet. Until one is added, all rights are reserved by the author.

@@ -1,0 +1,44 @@
+# Build output
+bin/
+obj/
+publish/
+*.dll
+*.pdb
+
+# IDE / editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.rsuo
+
+# .NET / NuGet
+*.nupkg
+project.lock.json
+.nuget/
+
+# Test output and node tooling
+TestResults/
+node_modules/
+*.log
+*.out
+
+# Local data written by the app at runtime (workflows, history and agent memory live in %LOCALAPPDATA%\AIOrchestrator,
+# but a custom AIORCHESTRATOR_* folder inside the repo must never be committed)
+/data/
+/workflows/
+/history/
+/agent-memory/
+
+# Secrets and local settings: never commit
+.env
+.env.*
+*.pfx
+appsettings.Local.json
+secrets.json
+.claude/settings.local.json
+
+# OS files
+Thumbs.db
+.DS_Store

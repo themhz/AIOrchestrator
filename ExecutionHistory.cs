@@ -1,0 +1,267 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+
+// One workflow execution as saved in the history: a local JSON file per run, separate from the workflow definitions.
+// It holds the requirements, what each agent was given and answered, timing, loop iterations, IF decisions and the
+// METADATA of MCP tool calls (server, tool, status, duration). Never credentials, tool arguments or tool results.
+public sealed class ExecutionRecord
+{
+    public int Version { get; set; } = 1;
+    public string Id { get; set; } = "";
+    public string Workflow { get; set; } = "";
+    public string Requirements { get; set; } = "";
+    public DateTime StartedAt { get; set; }
+    public DateTime EndedAt { get; set; }
+    public string Status { get; set; } = "Completed"; // Completed | Failed | Cancelled (stopped by the user)
+    public string? Error { get; set; }
+    public List<StepRecord> Steps { get; set; } = [];
+    public TokenUsage? Usage { get; set; }        // tokens of all agents as reported by Codex (null: none reported). Duration = EndedAt - StartedAt.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public int RetryCount { get; set; } // how many times the user retried failed agents of this execution
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public int ContinueCount { get; set; } // how many times the user continued the loop of this execution after it ran out of iterations
+    public TokenUsage? RetryUsage { get; set; }   // tokens spent by the retry attempts (they are part of Usage too)
+    public long? DurationMs { get; set; }         // time the execution was really running (the waiting between a failure and a retry is not counted)
+    public TotalCost? Cost { get; set; }          // ESTIMATED cost of the runs that could be priced (never an actual charge); null: none could be priced
+
+    private static readonly JsonSerializerOptions WriteOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+    private static readonly JsonSerializerOptions ReadOptions = new() { PropertyNameCaseInsensitive = true };
+
+    public string ToJson() => JsonSerializer.Serialize(this, WriteOptions);
+
+    public static ExecutionRecord Parse(string json)
+    {
+        try
+        {
+            var record = JsonSerializer.Deserialize<ExecutionRecord>(json, ReadOptions) ?? throw new InvalidDataException("The file is empty.");
+            if (record.Version != 1) throw new InvalidDataException($"Unsupported history version {record.Version}.");
+            if (ExecutionStore.ValidateId(record.Id) is not null) throw new InvalidDataException("The execution has an invalid id.");
+            record.Steps = (record.Steps ?? []).Where(s => s is not null).ToList();
+            foreach (var step in record.Steps) step.Tools ??= [];
+            return record;
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException($"The file is not valid JSON: {ex.Message}");
+        }
+    }
+}
+
+// One step of an execution, in the order it finished: an agent run, an IF decision or a Loop iteration.
+public sealed class StepRecord
+{
+    public string Type { get; set; } = "agent"; // agent | if | loop
+    public string NodeId { get; set; } = "";
+    public string Name { get; set; } = "";
+    public int? Iteration { get; set; }          // loop iteration this step ran in (null outside loops)
+    public DateTime StartedAt { get; set; }
+    public long DurationMs { get; set; }
+    public string Status { get; set; } = "Completed"; // Completed | Failed | Cancelled
+    public string? Input { get; set; }           // agent: the prompt it was given (requirements + earlier outputs)
+    public string? Output { get; set; }          // agent: its final response; loop: "Iteration n/max"
+    public string? Decision { get; set; }        // if: "field operator value → True/False"
+    public string? Error { get; set; }
+    public List<ToolRecord> Tools { get; set; } = [];
+    public TokenUsage? Usage { get; set; }       // agent: tokens reported by Codex for this run (null: none reported)
+    public RunCost? Cost { get; set; }           // agent: model / effort / speed of the run and its ESTIMATED cost (see CodexPricing)
+    public int? Attempt { get; set; }            // agent: 2, 3... for a retry of this node (absent: the first attempt)
+    public string? SessionId { get; set; }       // agent: the Codex session id reported for this run
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Resumed { get; set; } // agent: this run resumed that session (an earlier iteration's)
+}
+
+// Tokens and time of agent steps added together: one agent over all its loop iterations, or the whole workflow.
+// Reported = at least one step carried usage from Codex. Nothing is estimated.
+// Cost: the sum of the runs that could be priced (Priced) and how many could not (Unpriced, with the first reason); Models = the distinct
+// "model, effort, speed" of the runs.
+public sealed record UsageSummary(TokenUsage Tokens, long DurationMs, bool Reported, double Credits = 0, double Usd = 0, int Priced = 0, int Unpriced = 0,
+                                  string? Reason = null, IReadOnlyList<string>? Models = null)
+{
+    public static UsageSummary Of(IEnumerable<StepRecord> steps)
+    {
+        var agents = steps.Where(s => s.Type == "agent").ToList();
+        var priced = agents.Where(s => s.Cost?.Credits is not null).ToList();
+        return new(agents.Aggregate(TokenUsage.Zero, (sum, s) => sum + (s.Usage ?? TokenUsage.Zero)), agents.Sum(s => s.DurationMs), agents.Any(s => s.Usage is not null),
+            priced.Sum(s => s.Cost!.Credits!.Value), priced.Sum(s => s.Cost!.Usd ?? 0), priced.Count, agents.Count - priced.Count,
+            agents.Where(s => s.Cost?.Credits is null).Select(s => s.Cost?.Unavailable ?? "no price information").FirstOrDefault(),
+            agents.Select(s => s.Cost?.Describe() ?? "Not available").Distinct().ToList());
+    }
+}
+
+// MCP tool call metadata only (see ToolActivity).
+public sealed class ToolRecord
+{
+    public string Server { get; set; } = "";
+    public string Tool { get; set; } = "";
+    public string Status { get; set; } = "";
+    public DateTime StartedAt { get; set; }
+    public long? DurationMs { get; set; }
+}
+
+// Collects the steps while a workflow runs (branches run concurrently, so every call is thread-safe).
+public sealed class ExecutionRecorder(string workflow, string requirements)
+{
+    private readonly object gate = new();
+    private readonly List<StepRecord> steps = [];
+    private readonly DateTime startedAt = DateTime.UtcNow;
+    private string? id;                       // one execution = one record: a retry updates the same one
+    private DateTime attemptStart = DateTime.UtcNow;
+    private long runningMs, closedMs;         // time spent running in earlier attempts / up to the last Finish
+    public int RetryCount { get; private set; }
+    public int ContinueCount { get; private set; }
+
+    // The user retries failed agents of this execution: more steps (attempt 2, 3...) are added to the same record.
+    public void BeginRetry()
+    {
+        lock (gate)
+        {
+            RetryCount++;
+            (runningMs, attemptStart) = (closedMs, DateTime.UtcNow);
+        }
+    }
+
+    // The user continues the loop of this execution after it ran out of iterations: more steps are added to the same record.
+    public void BeginContinue()
+    {
+        lock (gate)
+        {
+            ContinueCount++;
+            (runningMs, attemptStart) = (closedMs, DateTime.UtcNow);
+        }
+    }
+
+    // The steps so far (a copy).
+    public List<StepRecord> Snapshot() { lock (gate) return [.. steps]; }
+
+    public void Add(StepRecord step)
+    {
+        step.Input = ExecutionStore.Clean(step.Input);
+        step.Output = ExecutionStore.Clean(step.Output);
+        step.Decision = ExecutionStore.Clean(step.Decision);
+        step.Error = ExecutionStore.Clean(step.Error);
+        lock (gate) steps.Add(step);
+    }
+
+    // The finished record. It is Failed when a step failed or the run itself threw (error).
+    public ExecutionRecord Finish(string? error = null, bool cancelled = false)
+    {
+        lock (gate)
+        {
+            // A failed step is settled when a LATER attempt of the same node (and iteration) completed. Only unsettled failures count.
+            // The "maximum iterations reached" failure of the Loop is settled when the user continued the loop (a later Loop step exists).
+            static int Att(StepRecord s) => s.Attempt ?? 1;
+            var open = steps.Where((s, i) => s.Status == "Failed" &&
+                !steps.Any(t => t.NodeId == s.NodeId && t.Iteration == s.Iteration && Att(t) > Att(s) && t.Status == "Completed") &&
+                !(s.Type == "loop" && steps.Skip(i + 1).Any(t => t.Type == "loop"))).ToList();
+            var failure = open.LastOrDefault()?.Error;
+            var now = DateTime.UtcNow;
+            closedMs = runningMs + (long)(now - attemptStart).TotalMilliseconds;
+            return new ExecutionRecord
+            {
+                Id = id ??= ExecutionStore.NewId(startedAt),
+                Workflow = workflow,
+                Requirements = ExecutionStore.Clean(requirements) ?? "",
+                StartedAt = startedAt,
+                EndedAt = now,
+                DurationMs = closedMs,
+                RetryCount = RetryCount,
+                ContinueCount = ContinueCount,
+                RetryUsage = RetryCount > 0 && UsageSummary.Of(steps.Where(s => s.Attempt > 1)) is { Reported: true } retryUsage ? retryUsage.Tokens : null,
+                Status = error is not null || open.Count > 0 ? "Failed" : cancelled ? "Cancelled" : "Completed",
+                Error = ExecutionStore.Clean(error ?? failure ?? (cancelled ? "Cancelled by user." : null)),
+                Steps = [.. steps],
+                Usage = UsageSummary.Of(steps) is { Reported: true } usage ? usage.Tokens : null,
+                Cost = UsageSummary.Of(steps) is { Priced: > 0 } cost ? new TotalCost(cost.Credits, cost.Usd, cost.Priced, cost.Unpriced, CodexPricing.Note) : null,
+            };
+        }
+    }
+}
+
+public record ExecutionInfo(string Id, string Workflow, string Requirements, DateTime StartedAt, DateTime EndedAt, string Status, long? DurationMs = null);
+
+// The execution history: *.json files in one local folder (no database).
+public static partial class ExecutionStore
+{
+    // Folder of the history. AIORCHESTRATOR_HISTORY overrides it (used by the tests).
+    public static string Directory { get; } = Path.GetFullPath(
+        Environment.GetEnvironmentVariable("AIORCHESTRATOR_HISTORY")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AIOrchestrator", "history"));
+
+    private const long MaxFileBytes = 20_000_000;
+    private const int MaxText = 200_000;   // longer texts are cut (a response is normally far smaller)
+    public const int ListLimit = 100;      // newest executions shown
+
+    private static readonly Regex IdPattern = new(@"\A[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\z");
+
+    public static string NewId(DateTime utc) =>
+        $"{utc:yyyyMMdd'T'HHmmss'Z'}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant()}";
+
+    public static string? ValidateId(string? id) => id is not null && IdPattern.IsMatch(id) ? null : "Invalid execution id.";
+
+    // Credentials must never reach the history: the values of the API-key variables and anything shaped like a key or
+    // bearer token are replaced, and very long texts are cut.
+    public static string? Clean(string? text)
+    {
+        if (text is null) return null;
+        foreach (var name in new[] { "OPENAI_API_KEY", "CODEX_API_KEY" })
+            if (Environment.GetEnvironmentVariable(name) is { Length: >= 8 } secret) text = text.Replace(secret, "[redacted]");
+        text = Secrets().Replace(text, "[redacted]");
+        return text.Length <= MaxText ? text : text[..MaxText] + "\n… (cut: too long to store)";
+    }
+
+    [GeneratedRegex(@"\bsk-[A-Za-z0-9_\-]{16,}|\b[Bb]earer\s+[A-Za-z0-9._~+/=\-]{16,}")]
+    private static partial Regex Secrets();
+
+    private static string PathOf(string id)
+    {
+        if (ValidateId(id) is { } error) throw new ArgumentException(error);
+        var path = Path.GetFullPath(Path.Combine(Directory, id + ".json"));
+        if (Path.GetDirectoryName(path) != Directory) throw new ArgumentException("Invalid execution id."); // never leave the folder
+        return path;
+    }
+
+    public static void Save(ExecutionRecord record)
+    {
+        var path = PathOf(record.Id);
+        System.IO.Directory.CreateDirectory(Directory);
+        var temp = path + ".tmp";
+        File.WriteAllText(temp, record.ToJson(), new UTF8Encoding(false));
+        File.Move(temp, path, overwrite: true); // replaced in one step: a failed save never leaves half a file
+    }
+
+    // The newest executions first (ids start with the start time). Unreadable files are skipped.
+    public static IReadOnlyList<ExecutionInfo> List()
+    {
+        if (!System.IO.Directory.Exists(Directory)) return [];
+        var list = new List<ExecutionInfo>();
+        foreach (var file in new DirectoryInfo(Directory).EnumerateFiles("*.json")
+                     .Where(f => ValidateId(Path.GetFileNameWithoutExtension(f.Name)) is null)
+                     .OrderByDescending(f => f.Name, StringComparer.Ordinal).Take(ListLimit))
+        {
+            try
+            {
+                var r = Load(Path.GetFileNameWithoutExtension(file.Name));
+                list.Add(new ExecutionInfo(r.Id, r.Workflow, r.Requirements, r.StartedAt, r.EndedAt, r.Status, r.DurationMs));
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException)
+            {
+            }
+        }
+        return list;
+    }
+
+    public static ExecutionRecord Load(string id)
+    {
+        var path = PathOf(id);
+        if (!File.Exists(path)) throw new FileNotFoundException($"Execution '{id}' does not exist.");
+        if (new FileInfo(path).Length > MaxFileBytes) throw new InvalidDataException("The history file is too large.");
+        var record = ExecutionRecord.Parse(File.ReadAllText(path, Encoding.UTF8));
+        if (record.Id != id) throw new InvalidDataException("The file does not match its execution id.");
+        return record;
+    }
+}

@@ -1,0 +1,287 @@
+:root { color-scheme: dark; }
+body { margin: 0; background: #121417; color: #e4e6ea; font-family: system-ui, sans-serif; overflow: hidden; }
+
+/* Canvas with dotted grid */
+.canvas { position: relative; height: 100vh; overflow: hidden;
+          background-color: #15181c; background-image: radial-gradient(#363c45 1px, transparent 1px);
+          background-size: 24px 24px; }
+h1 { position: absolute; top: 16px; left: 24px; margin: 0; font-size: 1rem; color: #9aa4b2; pointer-events: none; }
+
+/* Connections */
+.edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.edge { fill: none; stroke: #ff6d5a; stroke-width: 2; }
+.edge.followed { stroke: #3fb950; stroke-width: 3; }
+.edge.selected { stroke: #ffd166; stroke-width: 3; }
+.edge-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; }
+.running .edge-hit { pointer-events: none; cursor: default; }
+.wp-layer .wp { fill: #ffd166; stroke: #1f2329; stroke-width: 2; pointer-events: all; cursor: move; }
+.running .wp-layer .wp { pointer-events: none; cursor: default; }
+.preview { fill: none; stroke: #ff6d5a; stroke-width: 2; stroke-dasharray: 6 4; }
+
+/* Nodes */
+.node { position: absolute; top: 100px; width: 340px; background: #1f2329; border: 1px solid #343a43;
+        border-radius: 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, .4); }
+.node.dragging { border-color: #ff6d5a; }
+#node-requirements { left: 40px; }
+.node-header { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; font-weight: 600; border-bottom: 1px solid #343a43; border-radius: 10px 10px 0 0;
+               background: #272c33; cursor: grab; user-select: none; touch-action: none; }
+.node.dragging .node-header { cursor: grabbing; }
+.node-body { padding: 12px; }
+.port { position: absolute; top: 20px; width: 12px; height: 12px; margin-top: -6px; border-radius: 50%;
+        background: #ff6d5a; border: 2px solid #1f2329; }
+.port { touch-action: none; }
+.port::before { content: ""; position: absolute; inset: -6px; } /* larger hit area */
+.port.out { cursor: crosshair; }
+.running .port.out { cursor: default; }
+.connecting .port.in { box-shadow: 0 0 0 4px rgba(255, 109, 90, .35); }
+.connecting .port.in:hover { transform: scale(1.3); }
+.port.in { left: -7px; }
+.port.out { right: -7px; }
+/* Agent orientation (data-orient = side of the input port; the output port is on the opposite side). 0 = default: input left, output right. */
+.node[data-orient="1"] .port.in  { left: 50%; right: auto; top: -7px; bottom: auto; margin: 0 0 0 -6px; }      /* input top, output bottom */
+.node[data-orient="1"] .port.out { left: 50%; right: auto; top: auto; bottom: -7px; margin: 0 0 0 -6px; }
+.node[data-orient="2"] .port.in  { left: auto; right: -7px; }                                                  /* input right, output left */
+.node[data-orient="2"] .port.out { left: -7px; right: auto; }
+.node[data-orient="3"] .port.in  { left: 50%; right: auto; top: auto; bottom: -7px; margin: 0 0 0 -6px; }     /* input bottom, output top */
+.node[data-orient="3"] .port.out { left: 50%; right: auto; top: -7px; bottom: auto; margin: 0 0 0 -6px; }
+
+/* Node content */
+textarea { width: 100%; box-sizing: border-box; padding: 8px; background: #15181c; color: inherit;
+           border: 1px solid #343a43; border-radius: 6px; font: inherit; resize: vertical; }
+button { margin-top: 10px; padding: 7px 18px; background: #ff6d5a; color: #fff; border: 0;
+         border-radius: 6px; font: inherit; cursor: pointer; }
+button:disabled { background: #343a43; color: #768390; cursor: not-allowed; }
+pre { margin: 0; min-height: 120px; max-height: 60vh; overflow: auto; white-space: pre-wrap; word-break: break-word;
+      font: 0.85rem/1.5 ui-monospace, Consolas, monospace; }
+
+/* Toolbar and add-agent panel */
+.toolbar { position: absolute; top: 12px; right: 16px; z-index: 10; display: flex; gap: 8px; }
+.toolbar > button { margin-top: 0; }
+.backdrop { position: fixed; inset: 0; z-index: 15; background: rgba(0, 0, 0, .55); }
+.form-panel { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 20;
+             width: 340px; padding: 16px; background: #1f2329; border: 1px solid #343a43;
+             border-radius: 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, .4); }
+.form-panel label { display: block; margin: 0 0 4px; font-size: .8rem; color: #9aa4b2; }
+.form-panel input, .form-panel textarea { margin-bottom: 10px; }
+input { width: 100%; box-sizing: border-box; padding: 8px; background: #15181c; color: inherit;
+        border: 1px solid #343a43; border-radius: 6px; font: inherit; }
+button.secondary { background: #343a43; }
+button.secondary:disabled { color: #768390; }
+.form-panel button.secondary { margin-left: 8px; }
+button.icon { margin: 0; padding: 0 6px; background: transparent; color: #9aa4b2; font-size: 1.1rem; line-height: 1.4; }
+button.icon:hover:not(:disabled) { color: #ff6d5a; }
+.actions { display: flex; gap: 2px; }
+.form-panel h2 { margin: 0 0 10px; font-size: .95rem; }
+/* Agent Settings / Add Agent: never taller than the window. The fields scroll; Save / Cancel stay visible below them. */
+.form-panel.agent-form { display: flex; flex-direction: column; box-sizing: border-box; width: min(374px, calc(100vw - 16px));
+                         max-height: calc(100vh - 16px); max-height: calc(100dvh - 16px); }
+.agent-form h2 { flex: 0 0 auto; }
+.agent-form .form-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding-right: 6px; }
+.agent-form .form-actions { flex: 0 0 auto; display: flex; gap: 8px; padding-top: 6px; margin-top: 10px; border-top: 1px solid #343a43; }
+.agent-form .form-actions button { margin-top: 0; }
+.form-panel.agent-form .form-actions button.secondary { margin-left: 0; }
+.hint { margin: 10px 0 0; font-size: .8rem; color: #ff6d5a; }
+
+/* Node status */
+.status { display: inline-block; margin-bottom: 8px; padding: 2px 10px; border-radius: 999px; font-size: .75rem; font-weight: 600;
+          background: #2d333b; color: #9aa4b2; }
+.node label.inline { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: .85rem; }
+.node label.inline input { width: 70px; margin: 0; }
+/* MCP Servers panel */
+.mcp-panel { width: 640px; max-width: 90vw; }
+.mcp-table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+.mcp-table th, .mcp-table td { padding: 6px 8px; text-align: left; border-bottom: 1px solid #343a43; }
+.mcp-table th { color: #9aa4b2; font-weight: 600; }
+.mcp-empty { margin: 0 0 6px; color: #9aa4b2; font-size: .85rem; }
+.mcp-error { white-space: pre-wrap; margin: 0 0 6px; }
+
+/* IF node: one input, True and False outputs (labels sit left of the ports) */
+.if-node { min-height: 180px; }
+.if-node .port.out[data-port="true"] { top: 62px; }
+.if-node .port.out[data-port="false"] { top: 150px; }
+.port em { position: absolute; right: 18px; top: -2px; font-size: .7rem; font-style: normal; color: #9aa4b2; pointer-events: none; }
+.cond { display: flex; gap: 6px; }
+.cond input, .cond select { min-width: 0; margin: 0; padding: 6px; background: #15181c; color: inherit;
+                            border: 1px solid #343a43; border-radius: 6px; font: inherit; font-size: .85rem; }
+.cond .cond-field, .cond .cond-value { flex: 1; width: 0; }
+.iteration { margin: 8px 0 0; font-size: .85rem; color: #ff6d5a; min-height: 1.2em; }
+.status-running { background: rgba(255, 109, 90, .18); color: #ff6d5a; animation: pulse 1.2s ease-in-out infinite; }
+.status-completed { background: rgba(63, 185, 80, .18); color: #3fb950; }
+.status-failed { background: rgba(248, 81, 73, .22); color: #f85149; }
+@keyframes pulse { 50% { opacity: .5; } }
+
+/* MCP Servers: add / remove */
+.mcp-warning { margin: 0 0 10px; padding: 8px 10px; font-size: .8rem; color: #ffd166; background: rgba(255, 209, 102, .08);
+               border: 1px solid rgba(255, 209, 102, .35); border-radius: 6px; }
+.mcp-notice { margin: 0 0 6px; font-size: .85rem; color: #3fb950; }
+.mcp-table td.mcp-actions { text-align: right; white-space: nowrap; font-size: .8rem; }
+.mcp-table button, .mcp-table button.secondary { margin: 0 0 0 6px; padding: 3px 10px; font-size: .8rem; }
+.mcp-form { margin-top: 12px; padding-top: 10px; border-top: 1px solid #343a43; }
+.mcp-form .hint { margin: -6px 0 8px; }
+.mcp-buttons { margin-top: 12px; }
+.mcp-buttons button.secondary { margin-left: 0; margin-right: 8px; }
+
+/* Agent Settings: MCP server checkboxes */
+.mcp-select { margin-bottom: 6px; max-height: 220px; overflow: auto; }
+.form-panel label.mcp-check, .form-panel label.mem-check { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: .85rem; color: #e4e6ea; cursor: pointer; }
+.form-panel .mcp-check input, .form-panel .mem-check input { width: auto; margin: 0; }
+.mcp-meta { color: #9aa4b2; font-size: .75rem; }
+
+/* MCP Servers: tools of one server */
+.mcp-tools-panel { margin-top: 12px; padding-top: 10px; border-top: 1px solid #343a43; }
+.mcp-tools-panel h3 { margin: 0 0 8px; font-size: .85rem; color: #9aa4b2; }
+.mcp-tools-panel > .mcp-tool, .mcp-tools-panel .mcp-empty, .mcp-tools-panel .hint { margin-bottom: 8px; }
+.mcp-tools-panel { max-height: 300px; overflow: auto; }
+.mcp-tool { padding: 6px 0; border-bottom: 1px solid #2a2f36; font-size: .85rem; }
+.mcp-tool-desc { margin: 4px 0; color: #c3c9d1; white-space: pre-wrap; }
+.mcp-tool details summary { cursor: pointer; color: #9aa4b2; font-size: .8rem; }
+.mcp-tool pre { min-height: 0; max-height: none; overflow: visible; margin-top: 4px; padding: 6px; background: #15181c; border-radius: 6px; font-size: .75rem; }
+.mcp-tools-close { margin-top: 6px; }
+
+/* Activity panel of an Agent node: MCP tool calls */
+.activity { margin: 0 0 8px; padding: 6px 8px; background: #15181c; border: 1px solid #2a2f36; border-radius: 6px; font-size: .75rem; }
+.activity-title { margin-bottom: 4px; color: #9aa4b2; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: .68rem; }
+.activity-empty { color: #768390; }
+.activity-row { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+.act-server { color: #9aa4b2; }
+.act-server::after { content: " /"; }
+.act-tool { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.act-status { padding: 1px 8px; border-radius: 999px; font-weight: 600; }
+.act-running { background: rgba(255, 109, 90, .18); color: #ff6d5a; animation: pulse 1.2s ease-in-out infinite; }
+.act-completed { background: rgba(63, 185, 80, .18); color: #3fb950; }
+.act-failed { background: rgba(248, 81, 73, .22); color: #f85149; }
+.act-duration { min-width: 52px; text-align: right; color: #9aa4b2; font-variant-numeric: tabular-nums; }
+
+/* Agent Settings: tool permissions under a selected MCP server */
+.mcp-perm { margin: 0 0 8px 22px; padding-left: 10px; border-left: 2px solid #343a43; }
+.form-panel label.mcp-tool-check { margin-bottom: 4px; font-size: .8rem; }
+.mcp-perm .hint { margin: 4px 0; }
+.mcp-perm p.mcp-meta { margin: 2px 0 6px; }
+.mcp-discover { margin: 4px 0 0 0 !important; padding: 3px 10px !important; font-size: .75rem; }
+
+/* Workflow bar (New / Save / Save As / Load / Delete) and its dialogs */
+.wfbar { position: absolute; top: 52px; left: 24px; z-index: 10; display: flex; align-items: center; gap: 8px; }
+.wfbar > button { margin-top: 0; padding: 6px 12px; }
+.wf-title { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: #e4e6ea; padding: 0 6px; }
+.wf-msg { font-size: .8rem; color: #3fb950; }
+.wf-msg-error { color: #f85149; }
+.wf-panel { width: 420px; }
+.wf-panel .wf-cancel { margin-left: 8px; }
+.wf-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #2a2f36; }
+.wf-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-row button { margin: 0; padding: 3px 12px; }
+.wf-folder { margin: 10px 0 0; word-break: break-all; }
+.wf-confirm-text { margin: 0 0 12px; font-size: .9rem; }
+
+/* Execution History */
+.hist-panel { width: 820px; max-width: 94vw; max-height: 86vh; overflow-y: auto; }
+.hist-row { font-size: .8rem; }
+.hist-time { color: #9aa4b2; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hist-wf { font-weight: 600; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-req { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #9aa4b2; }
+.hist-status.status { margin: 0; }
+.hist-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+.hist-text { min-height: 0; max-height: 220px; margin: 0 0 8px; padding: 8px; background: #15181c; border: 1px solid #343a43; border-radius: 6px; }
+.hist-step { margin: 0 0 8px; padding: 6px 10px; background: #1a1e23; border: 1px solid #2a2f36; border-radius: 6px; }
+.hist-step > summary { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.hist-step-name { flex: 1; min-width: 0; font-weight: 600; }
+.hist-decision { margin: 6px 0; font-size: .85rem; }
+.hist-tool { margin: 4px 0; }
+
+.hist-step > label { margin-top: 8px; }
+.hist-actions { position: sticky; top: -16px; z-index: 1; display: flex; justify-content: flex-end; gap: 8px; margin: -16px -16px 8px; padding: 10px 16px; background: #1f2329; border-bottom: 1px solid #2a2f36; }
+.hist-actions button { margin: 0 !important; padding: 4px 14px; }
+
+/* Shared Memory panel (floating, not modal: it stays visible while a workflow runs) */
+.mem-panel { position: fixed; right: 16px; bottom: 16px; z-index: 12; width: 380px; max-height: 55vh; overflow-y: auto; box-sizing: border-box;
+             padding: 12px 14px; background: #1f2329; border: 1px solid #343a43; border-radius: 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, .4); }
+.mem-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.mem-title { margin: 10px 0 6px; font-size: .75rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #9aa4b2; }
+.mem-title .mcp-meta { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: 6px; }
+.mem-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: .82rem; }
+.mem-key { flex: 0 0 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; color: #e4e6ea; }
+.mem-row input.mem-val { flex: 1; min-width: 0; margin: 0; padding: 3px 6px; font-size: .82rem; }
+.mem-row button.icon { padding: 0 4px; }
+.mem-add { display: flex; gap: 6px; margin-top: 8px; }
+.mem-add input { margin: 0; padding: 4px 6px; font-size: .82rem; min-width: 0; }
+.mem-add .mem-new-key { flex: 0 0 110px; }
+.mem-add button { margin: 0; padding: 4px 12px; }
+.mem-empty, .mem-run-empty { margin: 4px 0; }
+.mem-run-val { flex: 1; min-width: 0; word-break: break-word; white-space: pre-wrap; }
+.mem-src { flex: 0 0 auto; font-size: .7rem; color: #768390; }
+.mem-changed .mem-src { color: #3fb950; }
+.mem-changed { animation: memflash 1.6s ease-out; }
+@keyframes memflash { from { background: rgba(63, 185, 80, .28); } to { background: transparent; } }
+.mem-badge { display: inline-block; margin: 0 0 8px 8px; padding: 2px 8px; border-radius: 999px; font-size: .7rem; background: #263140; color: #8ab4f8; }
+.mem-panel .hint { margin: 6px 0 0; }
+
+/* Agent Memory: the per-agent panel reuses the Shared Memory panel look; a node button opens it */
+.amem-panel { right: 416px; }
+.amem-open { margin: 0 0 8px 8px; padding: 2px 10px; font-size: .72rem; }
+.amem-panel .amem-note, .amem-panel .amem-empty { margin: 4px 0; }
+.amem-panel .mem-add .amem-new-key { flex: 0 0 110px; }
+.amem-panel .mem-add .amem-new-value { flex: 1; }
+.amem-clear { margin: 0; padding: 4px 12px; font-size: .8rem; }
+.form-panel label.amem-check { align-items: flex-start; }
+
+/* Token usage (per agent, per workflow, in the history) and the subscription limits panel */
+.usage { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 0 0 8px; font-size: .72rem; color: #9aa4b2; }
+.usage .u-time { color: #8ab4f8; }
+.wf-usage, .hist-usage-total { margin-top: 10px; }
+.usage-label { display: block; margin-bottom: 2px; font-size: .7rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #9aa4b2; }
+.hist-step-usage .usage { margin: 6px 0; }
+.lim-row { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 6px 0; border-bottom: 1px solid #343a43; font-size: .85rem; }
+.lim-name { flex: 1 1 100%; font-weight: 600; color: #e4e6ea; }
+.lim-used { color: #e4e6ea; }
+.lim-reset { color: #9aa4b2; }
+.lim-panel button { margin-top: 12px; }
+
+/* Project Workspace and sandbox */
+.ws-badge { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 10px; border-radius: 999px; font-size: .72rem; background: #263140; color: #8ab4f8; }
+.ws-badge-error { background: #3b2326; color: #f2a0a0; }
+.ws-panel .ws-input { width: 100%; box-sizing: border-box; margin: 8px 0; }
+.ws-panel button { margin-top: 10px; }
+.sandbox-badge { background: #3b3223; color: #f0c674; }
+.sandbox-select { width: 100%; box-sizing: border-box; margin-bottom: 6px; }
+
+/* Codex session of an agent (id shown on the node and in the history) */
+.session { margin: 0 0 8px; font-size: .7rem; color: #9aa4b2; word-break: break-all; }
+.session-id { font-family: ui-monospace, Consolas, monospace; }
+.session-resumed { color: #3fb950; }
+.session-badge { background: #233a2f; color: #7ee2a8; }
+.hist-session { margin: 6px 0; font-size: .75rem; color: #9aa4b2; }
+.hist-session-id { font-family: ui-monospace, Consolas, monospace; color: #e4e6ea; }
+
+/* Model / speed and the ESTIMATED cost (never an actual charge) */
+.cost-block { margin: 0 0 8px; font-size: .72rem; }
+.model-info { color: #9aa4b2; }
+.cost { color: #f0c674; }
+.cost-na { color: #768390; }
+.cost-partial { color: #9aa4b2; }
+.cost-note { margin: 4px 0 0; font-size: .68rem; color: #768390; }
+.hist-cost-total { margin-top: 8px; }
+
+/* Stop button and the Cancelled status */
+.run-row { display: flex; gap: 8px; }
+.run-row button { margin: 0; }
+.status-cancelled { background: rgba(240, 198, 116, .2); color: #f0c674; }
+.act-cancelled { color: #f0c674; }
+
+/* Pause / Resume: the workflow state */
+.run-row { flex-wrap: wrap; }
+.run-state { margin-top: 8px; font-size: .78rem; font-weight: 600; }
+.run-state-pausing { color: #f0c674; }
+.run-state-paused { color: #8ab4f8; }
+
+/* Retry */
+.retry-note { margin: 6px 0 0; }
+.hist-attempt { color: #f0c674; }
+
+/* Model and reasoning effort of an agent */
+.model-select, .effort-select { width: 100%; box-sizing: border-box; margin-bottom: 6px; }
+.model-badge { background: #2f2a3d; color: #c9b3ff; }
+
+/* Continue Loop (shown when the loop ran out of iterations without approval) */
+.continue-row { align-items: center; }
+.continue-row label.inline { display: flex; align-items: center; gap: 8px; font-size: .85rem; }
+.continue-row .continue-extra { width: 60px; margin: 0; }

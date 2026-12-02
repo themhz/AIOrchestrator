@@ -1,0 +1,1411 @@
+@page "/"
+@implements IDisposable
+@inject IJSRuntime JS
+
+@{ var graphError = NewExecutor().Validate() ?? WorkspaceBlocker() ?? AgentMemoryBlocker(); }
+
+<div class="@(running ? "canvas running" : "canvas")" @onclick="() => selected = null">
+    <h1>AI Orchestrator</h1>
+
+    @* Workflows: saved as local JSON files (design only: no outputs, statuses or credentials). *@
+    <div class="wfbar">
+        <span class="wf-title" title="@(wfName is null ? "Not saved yet" : WorkflowStore.Directory)">@(wfName ?? "Untitled")</span>
+        <button class="secondary wf-new" @onclick="NewWorkflow" @onclick:stopPropagation disabled="@running">New</button>
+        <button class="secondary wf-save" @onclick="SaveWorkflow" @onclick:stopPropagation disabled="@running">Save</button>
+        <button class="secondary wf-saveas" @onclick="OpenSaveAs" @onclick:stopPropagation disabled="@running">Save As</button>
+        <button class="secondary wf-load-btn" @onclick="OpenLoad" @onclick:stopPropagation disabled="@running">Load</button>
+        <button class="secondary wf-delete" @onclick="DeleteWorkflow" @onclick:stopPropagation disabled="@(running || wfName is null)">Delete</button>
+        <button class="secondary ws-open" @onclick="OpenWorkspace" @onclick:stopPropagation>Project Workspace</button>
+        @if (workspace is not null)
+        {
+            <span class="ws-badge @(workspaceError is null ? "" : "ws-badge-error")" title="@workspace">@workspace</span>
+        }
+        @if (wfMessage is not null)
+        {
+            <span class="wf-msg @(wfMessageIsError ? "wf-msg-error" : "")">@wfMessage</span>
+        }
+    </div>
+
+    <div class="toolbar">
+        @if (selected is not null)
+        {
+            <button class="secondary" @onclick="DeleteSelected" @onclick:stopPropagation disabled="@running">Delete Connection</button>
+            <button class="secondary reset-path" @onclick="ResetSelectedPath" @onclick:stopPropagation disabled="@running" title="Remove the waypoints of this connection (double-click a connection to add one, drag to move it, double-click it to remove it)">Reset Path</button>
+        }
+        <button class="secondary mem-open" @onclick="ToggleMemory" @onclick:stopPropagation>Shared Memory</button>
+        <button class="secondary hist-open" @onclick="OpenHistory" @onclick:stopPropagation>Execution History</button>
+        <button class="secondary lim-open" @onclick="OpenLimits" @onclick:stopPropagation>Usage Limits</button>
+        <button class="secondary" @onclick="OpenMcp" @onclick:stopPropagation>MCP Servers</button>
+        <button class="secondary" @onclick="AddIf" @onclick:stopPropagation disabled="@running">+ Add IF</button>
+        <button class="secondary" @onclick="AddLoop" @onclick:stopPropagation disabled="@(running || loopSlot is not null)"
+                title="@(loopSlot is not null ? "Only one loop per workflow is supported" : "")">+ Add Loop</button>
+        <button class="secondary" @onclick="OpenAdd" @onclick:stopPropagation disabled="@running">+ Add Agent</button>
+    </div>
+
+    @* Connections are stored by stable node id (not list order). The wide transparent path makes thin lines easy to click. *@
+    <svg class="edges">
+        @foreach (var c in connections)
+        {
+            <g @key="c">
+                <path class="edge-hit" data-from="@c.From" data-to="@c.To" data-port="@c.Port" @onclick="() => Select(c)" @onclick:stopPropagation />
+                <path class="@(c == selected ? "edge selected" : followedEdges.Contains(c) ? "edge followed" : "edge")" data-from="@c.From" data-to="@c.To" data-port="@c.Port" />
+            </g>
+        }
+    </svg>
+    <svg class="edges"><path class="preview" /></svg> @* the line shown while dragging a new connection *@
+    <svg class="edges wp-layer"><g class="wps"></g></svg> @* the waypoint handles of the selected connection (drawn by canvas.js) *@
+
+    <div class="node" id="node-requirements">
+        <div class="node-header">Requirements</div>
+        <div class="node-body">
+            <textarea rows="6" placeholder="Describe what to build…" maxlength="@WorkflowFile.MaxRequirements" @bind="requirements" @bind:event="oninput"></textarea>
+            <div class="run-row">
+                <button @onclick="RunAsync" disabled="@(running || graphError is not null || string.IsNullOrWhiteSpace(requirements))">
+                    @(running ? "Running…" : "Run")
+                </button>
+                @* Retry: only after a FAILED run: runs the failed agents again and continues; nothing that completed is repeated *@
+                <button class="secondary retry-btn" @onclick="RetryAsync" disabled="@(!RetryAvailable)" title="Run the failed agents again and continue the workflow">Retry</button>
+                @* Pause: running agents finish, nothing new starts (Pausing, then Paused). Resume continues where it stopped. *@
+                <button class="secondary pause-btn" @onclick="PauseRun" disabled="@(!running || stopping || pauseState != PauseState.Running)" title="Let the running agents finish, then wait">Pause</button>
+                <button class="secondary resume-btn" @onclick="ResumeRun" disabled="@(!running || stopping || pauseState == PauseState.Running)" title="Continue the paused workflow">Resume</button>
+                @* Stop: cancels the running execution (only the Codex processes it started); partial results stay *@
+                <button class="secondary stop-btn" @onclick="StopRun" disabled="@(!running || stopping)" title="Stop the running workflow">@(stopping ? "Stopping…" : "Stop")</button>
+            </div>
+            @if (RetryAvailable)
+            {
+                <p class="mcp-meta retry-note">Retry runs again: @RetryNames, then continues. Completed agents are not repeated.</p>
+            }
+            @* Continue Loop: only when the loop ran out of iterations without approval: more iterations, starting from the last Reviewer feedback *@
+            @if (ContinueAvailable)
+            {
+                <div class="run-row continue-row">
+                    <button class="secondary continue-btn" @onclick="ContinueLoopAsync" disabled="@(!ContinueValid)" title="Run more loop iterations, starting from the last feedback">Continue Loop</button>
+                    <label class="inline">+ iterations <input type="number" class="continue-extra" min="1" max="@ContinueRoom" @bind="continueExtra" @bind:event="oninput" /></label>
+                </div>
+                <p class="mcp-meta continue-note">The loop stopped after @retryCtx!.State.LoopIteration @(retryCtx.State.LoopIteration == 1 ? "iteration" : "iterations") without approval. Continue Loop adds up to @ContinueRoom more and goes on from the last feedback; the nodes before the Loop and everything completed are not repeated.</p>
+            }
+            @if (running && pauseState != PauseState.Running)
+            {
+                <div class="run-state run-state-@pauseState.ToString().ToLowerInvariant()">@(pauseState == PauseState.Pausing ? "Pausing…" : "Paused")</div>
+            }
+            @if (graphError is not null)
+            {
+                <p class="hint">Run is disabled: @graphError</p>
+            }
+            @if (runUsage is { } workflowUsage)
+            {
+                @* Token usage of the whole workflow (all agents, all loop iterations and parallel branches) *@
+                <div class="wf-usage"><span class="usage-label">Workflow</span>@UsageView((workflowUsage, runWallMs is { } wall ? FormatDuration(TimeSpan.FromMilliseconds(wall)) : "running…"))@CostView(workflowUsage)<p class="cost-note">Estimates only: not your actual subscription charges.</p></div>
+            }
+        </div>
+        <span class="port out"></span>
+    </div>
+
+    @foreach (var node in nodes)
+    {
+        <div @key="node.Id" class="node" id="node-@node.Id" data-orient="@node.Orient" style="left:@(node.X)px; top:@(node.Y)px">
+            <span class="port in"></span>
+            <div class="node-header" title="@node.Agent.Instructions" @ondblclick="() => OpenSettings(node)">
+                <span>@node.Agent.Name Agent</span>
+                <span class="actions">
+                    <button class="icon flip" title="Flip: swap the input and output sides" @onclick="() => Flip(node)" disabled="@running">⇄</button>
+                    <button class="icon rotate" title="Rotate the ports 90° clockwise" @onclick="() => Rotate(node)" disabled="@running">⟳</button>
+                    <button class="icon settings" title="Agent settings" @onclick="() => OpenSettings(node)" disabled="@running">⚙</button>
+                    <button class="icon delete" title="Delete agent" @onclick="() => Delete(node)" disabled="@running">×</button>
+                </span>
+            </div>
+            <div class="node-body">
+                <div class="status status-@node.Status.ToString().ToLowerInvariant()">@node.Status</div>
+                @if (node.Agent.ReadsMemory || node.Agent.WritesMemory)
+                {
+                    <span class="mem-badge" title="Shared workflow memory">Memory: @(node.Agent.ReadsMemory ? "read" : "")@(node.Agent.ReadsMemory && node.Agent.WritesMemory ? " + " : "")@(node.Agent.WritesMemory ? "write" : "")</span>
+                }
+                @if (node.Agent.Sandbox == SandboxMode.WorkspaceWrite)
+                {
+                    <span class="mem-badge sandbox-badge" title="This agent may create and change files inside the Project Workspace (and nowhere else)">Sandbox: workspace-write</span>
+                }
+                @if (node.Agent.Model is not null)
+                {
+                    <span class="mem-badge model-badge" title="The model and reasoning effort this agent runs with">Model: @node.Agent.Model@(node.Agent.ReasoningEffort is null ? "" : " · " + node.Agent.ReasoningEffort)</span>
+                }
+                @if (node.Agent.ReuseSession)
+                {
+                    <span class="mem-badge session-badge" title="Later runs of this agent in one execution resume its own Codex session">Session: reused</span>
+                }
+                @if (node.SessionId is not null)
+                {
+                    <div class="session"><span class="session-id" title="Codex session id">Session @node.SessionId</span>@if (node.ResumedRuns > 0) { <span class="session-resumed"> · resumed ×@node.ResumedRuns</span> }</div>
+                }
+                @if (node.Usage is { } agentUsage)
+                {
+                    @UsageView((agentUsage, FormatDuration(TimeSpan.FromMilliseconds(agentUsage.DurationMs))))
+                    @CostView(agentUsage)
+                }
+                @if (node.Agent.HasMemory)
+                {
+                    <button class="secondary amem-open" title="View, edit or clear this agent's own persistent memory" @onclick="() => OpenAgentMemory(node)" @onclick:stopPropagation>Agent Memory</button>
+                }
+                @* Activity: the MCP tool calls of the last run of this agent (names, status and duration only). *@
+                <div class="activity">
+                    <div class="activity-title">Activity</div>
+                    @if (node.Activity.Count == 0)
+                    {
+                        <div class="activity-empty">No MCP tool calls</div>
+                    }
+                    @foreach (var call in node.Activity)
+                    {
+                        <div class="activity-row" @key="call.Id">
+                            <span class="act-server">@call.Server</span>
+                            <span class="act-tool">@call.Tool</span>
+                            <span class="act-status act-@call.Status.ToString().ToLowerInvariant()">@call.Status</span>
+                            <span class="act-duration">@FormatDuration(call.Duration ?? DateTime.UtcNow - call.StartedAt)</span>
+                        </div>
+                    }
+                </div>
+                <pre>@node.Response</pre>
+            </div>
+            <span class="port out"></span>
+        </div>
+    }
+
+    @foreach (var node in ifNodes)
+    {
+        @* IF/ELSE: checks a field of the previous agent's JSON output; only the True or the False output is followed. *@
+        <div @key="node.Id" class="node if-node" id="node-@node.Id" style="left:@(node.X)px; top:@(node.Y)px">
+            <span class="port in"></span>
+            <div class="node-header">
+                <span>IF @node.Id[3..]</span>
+                <span class="actions">
+                    <button class="icon delete" title="Delete IF" @onclick="() => DeleteIf(node)" disabled="@running">×</button>
+                </span>
+            </div>
+            <div class="node-body">
+                <div class="status status-@node.Status.ToString().ToLowerInvariant()">@node.Status</div>
+                <div class="cond">
+                    <input class="cond-field" placeholder="JSON field" @bind="node.Field" @bind:event="oninput" disabled="@running" />
+                    <select @bind="node.Operator" disabled="@running">
+                        <option value="equals">equals</option>
+                        <option value="not equals">not equals</option>
+                    </select>
+                    <input class="cond-value" placeholder="value" @bind="node.Value" @bind:event="oninput" disabled="@running" />
+                </div>
+                <p class="iteration">@node.Text</p>
+            </div>
+            <span class="port out" data-port="true"><em>True</em></span>
+            <span class="port out" data-port="false"><em>False</em></span>
+        </div>
+    }
+
+    @if (loopSlot is int slot)
+    {
+        @* The Loop node repeats the agents connected after it (Loop → agents → back to Loop). *@
+        <div class="node" id="node-loop" style="left:@(loopX)px; top:@(loopY)px">
+            <span class="port in"></span>
+            <div class="node-header">
+                <span>Loop</span>
+                <span class="actions">
+                    <button class="icon delete" title="Delete loop" @onclick="DeleteLoop" disabled="@running">×</button>
+                </span>
+            </div>
+            <div class="node-body">
+                <div class="status status-@loopStatus.ToString().ToLowerInvariant()">@loopStatus</div>
+                <label class="inline">Max iterations
+                    <input type="number" min="1" max="@WorkflowExecutor.IterationLimit" @bind="loopIterations" @bind:event="oninput" disabled="@running" />
+                </label>
+                <p class="iteration">@loopText</p>
+            </div>
+            <span class="port out"></span>
+        </div>
+    }
+
+    @if (wfDialog != WfDialog.None)
+    {
+        <div class="backdrop" @onclick="CloseWorkflowDialog" @onclick:stopPropagation></div>
+        <div class="form-panel wf-panel" @onclick:stopPropagation>
+            @if (wfDialog == WfDialog.SaveAs)
+            {
+                <h2>Save workflow as</h2>
+                <label>Name</label>
+                <input class="wf-name" @bind="wfInput" @bind:event="oninput" placeholder="e.g. my-workflow" />
+                @if (wfInput.Trim().Length > 0 && WorkflowStore.ValidateName(wfInput.Trim()) is { } nameError)
+                {
+                    <p class="hint">@nameError</p>
+                }
+                @if (wfOverwrite)
+                {
+                    <p class="hint wf-overwrite">A workflow named '@wfInput.Trim()' already exists. Overwrite it?</p>
+                }
+                @if (wfError is not null)
+                {
+                    <p class="hint">@wfError</p>
+                }
+                <button class="wf-submit" @onclick="ConfirmSaveAs" disabled="@(running || WorkflowStore.ValidateName(wfInput.Trim()) is not null)">@(wfOverwrite ? "Overwrite" : "Save")</button>
+                <button class="secondary wf-cancel" @onclick="CloseWorkflowDialog">Cancel</button>
+            }
+            else if (wfDialog == WfDialog.Load)
+            {
+                <h2>Load workflow</h2>
+                @if (wfError is not null)
+                {
+                    <p class="hint wf-error">@wfError</p>
+                }
+                @if (wfList.Count == 0)
+                {
+                    <p class="mcp-empty">No saved workflows yet.</p>
+                }
+                @foreach (var info in wfList)
+                {
+                    <div class="wf-row" @key="info.Name">
+                        <span class="wf-row-name">@info.Name</span>
+                        <span class="mcp-meta">@info.Modified.ToString("yyyy-MM-dd HH:mm")</span>
+                        <button class="secondary wf-load" @onclick="() => LoadWorkflow(info.Name)" disabled="@running">Load</button>
+                    </div>
+                }
+                <p class="mcp-meta wf-folder">Folder: @WorkflowStore.Directory</p>
+                <button class="secondary wf-cancel" @onclick="CloseWorkflowDialog">Close</button>
+            }
+            else
+            {
+                <h2>Please confirm</h2>
+                <p class="wf-confirm-text">@wfConfirmText</p>
+                <button class="wf-confirm" @onclick="RunWfConfirm" disabled="@running">Continue</button>
+                <button class="secondary wf-cancel" @onclick="CloseWorkflowDialog">Cancel</button>
+            }
+        </div>
+    }
+
+    @if (memOpen)
+    {
+        @* Shared Memory: the initial entries are edited here (saved with the workflow); each run works on its own copy,
+           shown live below. Agents read it / write it only when their settings allow it. *@
+        <div class="mem-panel" @onclick:stopPropagation>
+            <div class="mem-head"><b>Shared Memory</b><button class="icon mem-close" title="Close" @onclick="ToggleMemory">×</button></div>
+            <div class="mem-title">Initial memory <span class="mcp-meta">every run starts with a copy</span></div>
+            @if (initialMemory.Count == 0)
+            {
+                <p class="mcp-empty mem-empty">No entries yet.</p>
+            }
+            @foreach (var entry in initialMemory.Snapshot())
+            {
+                <div class="mem-row" @key="(entry.Key, entry.Version, memEpoch)">
+                    <span class="mem-key" title="@entry.Key">@entry.Key</span>
+                    <input class="mem-val" value="@entry.Value" maxlength="@SharedMemory.MaxValueLength" @onchange="ev => EditMemory(entry.Key, ev.Value?.ToString())" disabled="@running" />
+                    <button class="icon mem-del" title="Delete entry" @onclick="() => DeleteMemory(entry.Key)" disabled="@running">×</button>
+                </div>
+            }
+            <div class="mem-add">
+                <input class="mem-new-key" placeholder="key" maxlength="64" @bind="memKey" @bind:event="oninput" disabled="@running" />
+                <input class="mem-new-value" placeholder="value" maxlength="@SharedMemory.MaxValueLength" @bind="memValue" @bind:event="oninput" disabled="@running" />
+                <button class="mem-add-btn" @onclick="AddMemory" disabled="@(running || memKey.Trim().Length == 0)">Add</button>
+            </div>
+            @if (memError is not null)
+            {
+                <p class="hint mem-error">@memError</p>
+            }
+            <div class="mem-title">Run memory <span class="mcp-meta">@(running ? "live" : runMemory is null ? "" : "last run")</span></div>
+            @if (runMemory is null)
+            {
+                <p class="mcp-empty mem-run-empty">Appears when the workflow runs. A run never changes the initial memory.</p>
+            }
+            else if (runMemory.Count == 0)
+            {
+                <p class="mcp-empty mem-run-empty">Empty.</p>
+            }
+            else
+            {
+                @foreach (var entry in runMemory.Snapshot())
+                {
+                    <div class="mem-row mem-run-row @(entry.Source == SharedMemory.InitialSource ? "" : "mem-changed")" @key="(entry.Key, entry.Version)">
+                        <span class="mem-key" title="@entry.Key">@entry.Key</span>
+                        <span class="mem-run-val">@entry.Value</span>
+                        <span class="mem-src">@(entry.Source == SharedMemory.InitialSource ? "initial" : "by " + entry.Source)</span>
+                    </div>
+                }
+            }
+        </div>
+    }
+
+    @if (amNode is not null)
+    {
+        @* Agent Memory: the individual persistent memory of ONE agent (stored per saved workflow + agent id). Only this agent
+           reads or updates it. Edits are saved at once; they are not part of the workflow file. *@
+        <div class="mem-panel amem-panel" @onclick:stopPropagation>
+            <div class="mem-head"><b class="amem-title">Memory of @amNode.Agent.Name</b><button class="icon amem-close" title="Close" @onclick="CloseAgentMemory">×</button></div>
+            @if (wfName is null)
+            {
+                <p class="mcp-empty amem-note">Agent memory is stored per saved workflow: save the workflow first.</p>
+            }
+            else if (!amNode.Agent.HasMemory)
+            {
+                <p class="mcp-empty amem-note">Agent memory is not enabled for this agent.</p>
+            }
+            else
+            {
+                <div class="mem-title">Saved in '@wfName' <span class="mcp-meta">@(running ? "read-only during a run" : "private to this agent")</span></div>
+                @if (amMemory.Count == 0)
+                {
+                    <p class="mcp-empty mem-empty amem-empty">Empty.</p>
+                }
+                @foreach (var entry in amMemory.Snapshot())
+                {
+                    <div class="mem-row amem-row" @key="(entry.Key, entry.Version, amEpoch)">
+                        <span class="mem-key" title="@entry.Key">@entry.Key</span>
+                        <input class="mem-val amem-val" value="@entry.Value" maxlength="@SharedMemory.MaxValueLength" @onchange="ev => EditAgentMemory(entry.Key, ev.Value?.ToString())" disabled="@running" />
+                        <button class="icon amem-del" title="Delete entry" @onclick="() => DeleteAgentMemory(entry.Key)" disabled="@running">×</button>
+                    </div>
+                }
+                <div class="mem-add">
+                    <input class="amem-new-key" placeholder="key" maxlength="64" @bind="amKey" @bind:event="oninput" disabled="@running" />
+                    <input class="amem-new-value" placeholder="value" maxlength="@SharedMemory.MaxValueLength" @bind="amValue" @bind:event="oninput" disabled="@running" />
+                    <button class="amem-add-btn" @onclick="AddAgentMemory" disabled="@(running || amKey.Trim().Length == 0)">Add</button>
+                </div>
+                <div class="mem-add">
+                    <button class="secondary amem-clear" @onclick="ClearAgentMemory" disabled="@running">@(amConfirmClear ? "Click again to clear all entries" : "Clear Memory")</button>
+                </div>
+            }
+            @if (amError is not null)
+            {
+                <p class="hint amem-error">@amError</p>
+            }
+        </div>
+    }
+
+    @if (histOpen)
+    {
+        @* Execution History: previous runs (requirements, each agent's input/output/duration, loop iterations, IF decisions,
+           MCP tool call metadata). Read-only: nothing here changes a workflow. *@
+        <div class="backdrop" @onclick="CloseHistory" @onclick:stopPropagation></div>
+        <div class="form-panel hist-panel" @onclick:stopPropagation>
+            @if (histDetail is null)
+            {
+                <div class="hist-actions"><button class="secondary hist-close" @onclick="CloseHistory">Close</button></div>
+                <h2>Execution History</h2>
+                @if (histError is not null)
+                {
+                    <p class="hint hist-error">@histError</p>
+                }
+                @if (histList.Count == 0)
+                {
+                    <p class="mcp-empty hist-empty">No executions yet.</p>
+                }
+                @foreach (var info in histList)
+                {
+                    <div class="wf-row hist-row" @key="info.Id">
+                        <span class="hist-time">@FormatTime(info.StartedAt)</span>
+                        <span class="hist-wf">@info.Workflow</span>
+                        <span class="status status-@info.Status.ToLowerInvariant() hist-status">@info.Status</span>
+                        <span class="mcp-meta hist-dur">@FormatDuration(info.DurationMs is { } listMs ? TimeSpan.FromMilliseconds(listMs) : info.EndedAt - info.StartedAt)</span>
+                        <span class="hist-req">@Snippet(info.Requirements)</span>
+                        <button class="secondary hist-view" @onclick="() => ShowExecution(info.Id)">View</button>
+                    </div>
+                }
+                <p class="mcp-meta wf-folder">Newest @ExecutionStore.ListLimit shown. Folder: @ExecutionStore.Directory</p>
+            }
+            else
+            {
+                var d = histDetail;
+                <div class="hist-actions"><button class="secondary hist-back" @onclick="() => histDetail = null">Back to list</button><button class="secondary hist-close" @onclick="CloseHistory">Close</button></div>
+                <h2>Execution @d.Id</h2>
+                <div class="hist-head">
+                    <span class="status status-@d.Status.ToLowerInvariant() hist-status">@d.Status</span>
+                    <span class="hist-wf">@d.Workflow</span>
+                    <span class="mcp-meta">@FormatTime(d.StartedAt) → @FormatTime(d.EndedAt) (@FormatDuration(RecordDuration(d)))</span>
+                </div>
+                <label>Requirements</label>
+                <pre class="hist-text hist-requirements">@d.Requirements</pre>
+                @if (d.Usage is { } total)
+                {
+                    <div class="hist-usage-total"><span class="usage-label">Workflow tokens</span>@UsageView((new UsageSummary(total, 0, true), FormatDuration(RecordDuration(d))))</div>
+                }
+                else
+                {
+                    <p class="mcp-meta hist-usage-none">Token usage: not reported by Codex for this execution.</p>
+                }
+                @if (d.ContinueCount > 0)
+                {
+                    <p class="mcp-meta hist-continues">Loop continued after reaching its maximum: @d.ContinueCount time(s)</p>
+                }
+                @if (d.RetryCount > 0)
+                {
+                    <p class="mcp-meta hist-retries">Retries: @d.RetryCount@(d.RetryUsage is { } ru ? " · tokens of the retry attempts: Input " + Tokens(ru.InputTokens) + ", Cached " + Tokens(ru.CachedInputTokens) + ", Output " + Tokens(ru.OutputTokens) : "")</p>
+                }
+                <div class="hist-cost-total">@CostView(UsageSummary.Of(d.Steps))<p class="cost-note">@CodexPricing.Note</p></div>
+                @if (d.Error is not null)
+                {
+                    <p class="hint hist-error">@d.Error</p>
+                }
+                <label>Steps (in the order they finished)</label>
+                @foreach (var step in d.Steps)
+                {
+                    <details class="hist-step hist-step-@step.Type" open="@(step.Type == "agent" && d.Steps.Count <= 3)">
+                        <summary>
+                            <span class="hist-step-name">@step.Name</span>
+                            @if (step.Iteration is { } iteration) { <span class="mcp-meta">iteration @iteration</span> }
+                            @if (step.Attempt is { } attempt) { <span class="mcp-meta hist-attempt">attempt @attempt</span> }
+                            <span class="act-status act-@step.Status.ToLowerInvariant()">@step.Status</span>
+                            <span class="act-duration">@FormatDuration(TimeSpan.FromMilliseconds(step.DurationMs))</span>
+                        </summary>
+                        @if (step.Decision is not null) { <p class="hist-decision">Decision: @step.Decision</p> }
+                        @if (step.Type == "loop" && step.Output is not null) { <p class="hist-decision">@step.Output</p> }
+                        @if (step.Error is not null) { <p class="hint">@step.Error</p> }
+                        @foreach (var call in step.Tools)
+                        {
+                            <div class="activity-row hist-tool">
+                                <span class="act-server">@call.Server</span>
+                                <span class="act-tool">@call.Tool</span>
+                                <span class="act-status act-@call.Status.ToLowerInvariant()">@call.Status</span>
+                                <span class="act-duration">@(call.DurationMs is { } ms ? FormatDuration(TimeSpan.FromMilliseconds(ms)) : "")</span>
+                            </div>
+                        }
+                        @if (step.Type == "agent")
+                        {
+                            <div class="hist-step-cost">@CostView(UsageSummary.Of(new[] { step }))</div>
+                        }
+                        @if (step.Type == "agent" && step.SessionId is not null)
+                        {
+                            <p class="hist-session">Session: <span class="hist-session-id">@step.SessionId</span>@(step.Resumed ? " (resumed)" : " (new)")</p>
+                        }
+                        @if (step.Type == "agent" && step.Usage is { } stepUsage)
+                        {
+                            <div class="hist-step-usage">@UsageView((new UsageSummary(stepUsage, step.DurationMs, true), FormatDuration(TimeSpan.FromMilliseconds(step.DurationMs))))</div>
+                        }
+                        @if (step.Type == "agent")
+                        {
+                            <label>Input</label>
+                            <pre class="hist-text hist-input">@step.Input</pre>
+                            <label>Output</label>
+                            <pre class="hist-text hist-output">@step.Output</pre>
+                        }
+                    </details>
+                }
+            }
+        </div>
+    }
+
+    @if (wsOpen)
+    {
+        @* Project Workspace: the folder every agent runs in; Workspace-write agents can change files only there. Saved with the workflow. *@
+        <div class="backdrop" @onclick="CloseWorkspace" @onclick:stopPropagation></div>
+        <div class="form-panel ws-panel" @onclick:stopPropagation>
+            <h2>Project Workspace</h2>
+            <p class="mcp-meta">Every agent runs inside this folder. Agents set to <b>Workspace-write</b> can create and change files in it and nowhere else; the others cannot change anything. Saved with the workflow.</p>
+            <input class="ws-input" placeholder="C:ProjectsMyApp" maxlength="@ProjectWorkspace.MaxLength" @bind="wsInput" @bind:event="oninput" disabled="@running" />
+            @if (wsPanelError is not null)
+            {
+                <p class="hint ws-error">@wsPanelError</p>
+            }
+            @if (workspace is not null)
+            {
+                <p class="mcp-meta ws-current">Current: @workspace</p>
+                @if (workspaceError is not null)
+                {
+                    <p class="hint ws-current-error">@workspaceError</p>
+                }
+            }
+            else
+            {
+                <p class="mcp-meta ws-current">No workspace: agents run where the app runs and can only be read-only.</p>
+            }
+            <button class="ws-set" @onclick="SetWorkspace" disabled="@(running || wsInput.Trim().Length == 0)">Set workspace</button>
+            <button class="secondary ws-clear" @onclick="ClearWorkspace" disabled="@(running || workspace is null)">Clear</button>
+            <button class="secondary ws-close" @onclick="CloseWorkspace">Close</button>
+        </div>
+    }
+
+    @if (limOpen)
+    {
+        @* Subscription usage limits and reset times, exactly as the official Codex interface reports them (never estimated). *@
+        <div class="backdrop" @onclick="CloseLimits" @onclick:stopPropagation></div>
+        <div class="form-panel lim-panel" @onclick:stopPropagation>
+            <h2>Usage Limits</h2>
+            <p class="mcp-meta">Read from Codex (the ChatGPT subscription). Never estimated from token counts.</p>
+            @if (limBusy)
+            {
+                <p class="mcp-empty lim-loading">Asking Codex…</p>
+            }
+            else if (limError is not null)
+            {
+                <p class="hint lim-error">Not available: @limError</p>
+            }
+            else if (limits is { Count: 0 })
+            {
+                <p class="mcp-empty lim-none">Codex reported no usage limits for this account.</p>
+            }
+            else if (limits is not null)
+            {
+                @foreach (var w in limits)
+                {
+                    <div class="lim-row">
+                        <span class="lim-name">@w.Name · @w.Window</span>
+                        <span class="lim-used">@w.UsedPercent% used</span>
+                        <span class="lim-reset">@(w.ResetsAt is { } at ? "resets " + FormatTime(at) : "reset time not reported")</span>
+                    </div>
+                }
+                @if (limReadAt is { } readAt) { <p class="mcp-meta">Read @readAt.ToString("HH:mm:ss")</p> }
+            }
+            <button class="secondary lim-refresh" @onclick="RefreshLimits" disabled="@limBusy">Refresh</button>
+            <button class="secondary lim-close" @onclick="CloseLimits">Close</button>
+        </div>
+    }
+
+    @if (mcpOpen)
+    {
+        @* MCP servers configured in Codex: listed with `codex mcp list`, changed with `codex mcp add` / `codex mcp remove`. *@
+        <div class="backdrop" @onclick="() => mcpOpen = false" @onclick:stopPropagation></div>
+        <div class="form-panel mcp-panel" @onclick:stopPropagation>
+            <h2>MCP Servers</h2>
+            <p class="mcp-warning">⚠ Adding or removing a server changes the <b>shared Codex configuration</b> (~/.codex/config.toml). It affects every Codex session on this machine, not only this app.</p>
+            @if (running)
+            {
+                <p class="mcp-empty">Configuration changes are disabled while a workflow is running.</p>
+            }
+            @if (mcpError is not null)
+            {
+                <p class="hint mcp-error">@mcpError</p>
+            }
+            @if (mcpNotice is not null)
+            {
+                <p class="mcp-notice">@mcpNotice</p>
+            }
+            @if (mcpLoading)
+            {
+                <p class="mcp-empty">@(mcpBusy ? "Updating…" : "Loading…")</p>
+            }
+            else if (mcpServers.Count == 0)
+            {
+                if (mcpError is null) { <p class="mcp-empty">No MCP servers are configured in Codex.</p> }
+            }
+            else
+            {
+                <table class="mcp-table">
+                    <thead><tr><th>Name</th><th>Transport</th><th>Status</th><th></th></tr></thead>
+                    <tbody>
+                        @foreach (var server in mcpServers)
+                        {
+                            <tr>
+                                <td>@server.Name</td><td>@server.Transport</td><td>@server.Status</td>
+                                <td class="mcp-actions">
+                                    @if (confirmRemove == server.Name)
+                                    {
+                                        <span>Remove from the shared configuration?</span>
+                                        <button class="mcp-confirm" @onclick="() => RemoveMcp(server)" disabled="@(running || mcpBusy)">Confirm</button>
+                                        <button class="secondary" @onclick="() => confirmRemove = null">Cancel</button>
+                                    }
+                                    else
+                                    {
+                                        @if (server.Enabled)
+                                        {
+                                            <button class="secondary mcp-tools" @onclick="() => ShowTools(server)" disabled="@toolsLoading">Tools</button>
+                                        }
+                                        <button class="secondary mcp-remove" @onclick="() => confirmRemove = server.Name" disabled="@(running || mcpBusy)">Remove</button>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            }
+
+            @if (toolsFor is not null)
+            {
+                @* Tools advertised by one server (MCP `tools/list`). Nothing is executed. *@
+                <div class="mcp-tools-panel">
+                    <h3>Tools of '@toolsFor'</h3>
+                    @if (toolsLoading)
+                    {
+                        <p class="mcp-empty">Querying the server…</p>
+                    }
+                    else if (toolsError is not null)
+                    {
+                        <p class="hint mcp-tools-error">@toolsError</p>
+                    }
+                    else if (tools.Count == 0)
+                    {
+                        <p class="mcp-empty">This server does not advertise any tools.</p>
+                    }
+                    else
+                    {
+                        @foreach (var tool in tools)
+                        {
+                            <div class="mcp-tool">
+                                <b class="mcp-tool-name">@tool.Name</b>
+                                @if (tool.Description.Length > 0) { <p class="mcp-tool-desc">@tool.Description</p> }
+                                <details><summary>Input schema</summary><pre class="mcp-tool-schema">@tool.InputSchema</pre></details>
+                            </div>
+                        }
+                    }
+                    <button class="secondary mcp-tools-close" @onclick="() => toolsFor = null">Hide tools</button>
+                </div>
+            }
+
+            @if (mcpAdding)
+            {
+                var nameError = McpServers.ValidateName(mcpName.Trim())
+                    ?? (mcpServers.Any(s => string.Equals(s.Name, mcpName.Trim(), StringComparison.OrdinalIgnoreCase)) ? "A server with this name already exists." : null);
+                var urlError = McpServers.ValidateUrl(mcpUrl.Trim());
+                <div class="mcp-form">
+                    <label>Name</label>
+                    <input class="mcp-name" @bind="mcpName" @bind:event="oninput" placeholder="e.g. docs" />
+                    @if (mcpName.Length > 0 && nameError is not null) { <p class="hint">@nameError</p> }
+                    <label>HTTP URL</label>
+                    <input class="mcp-url" @bind="mcpUrl" @bind:event="oninput" placeholder="https://example.com/mcp" />
+                    @if (mcpUrl.Length > 0 && urlError is not null) { <p class="hint">@urlError</p> }
+                    <button class="mcp-submit" @onclick="AddMcp" disabled="@(running || mcpBusy || nameError is not null || urlError is not null)">Add</button>
+                    <button class="secondary" @onclick="() => mcpAdding = false">Cancel</button>
+                </div>
+            }
+
+            <div class="mcp-buttons">
+                <button class="secondary mcp-add" @onclick="OpenAddMcp" disabled="@(running || mcpBusy || mcpLoading || mcpAdding)">Add MCP Server</button>
+                <button class="mcp-refresh" @onclick="LoadMcp" disabled="@(mcpLoading || mcpBusy)">@(mcpLoading ? "Refreshing…" : "Refresh")</button>
+                <button class="secondary mcp-close" @onclick="() => mcpOpen = false">Close</button>
+            </div>
+        </div>
+    }
+
+    @if (formOpen)
+    {
+        @* One modal form for both adding an agent and editing an existing agent's settings *@
+        <div class="backdrop" @onclick="() => formOpen = false" @onclick:stopPropagation></div>
+        <div class="form-panel agent-form" @onclick:stopPropagation>
+            <h2>@(editing is null ? "Add Agent" : "Agent Settings")</h2>
+            <div class="form-body">
+            <label>Name</label>
+            <input @bind="formName" @bind:event="oninput" />
+            <label>Instructions</label>
+            <textarea rows="5" @bind="formInstructions" @bind:event="oninput"></textarea>
+            <label>MCP Servers</label>
+            <div class="mcp-select">
+                @if (formMcpLoading)
+                {
+                    <p class="mcp-empty">Loading…</p>
+                }
+                else
+                {
+                    @if (formMcpError is not null)
+                    {
+                        <p class="hint">@formMcpError</p>
+                    }
+                    else if (FormMcpNames.Count == 0)
+                    {
+                        <p class="mcp-empty">No enabled MCP servers are configured in Codex.</p>
+                    }
+                    @foreach (var name in FormMcpNames)
+                    {
+                        var info = formMcpServers.FirstOrDefault(s => s.Name == name);
+                        <label class="mcp-check">
+                            <input type="checkbox" checked="@formPerm.ContainsKey(name)" @onchange="e => ToggleMcp(name, (bool)e.Value!)" disabled="@running" />
+                            @name <span class="mcp-meta">@(info is null ? "(not available: not configured or disabled)" : info.Transport)</span>
+                        </label>
+                        @if (formPerm.TryGetValue(name, out var perm))
+                        {
+                            @* Tool permissions of a selected server: every tool is denied unless it is checked. *@
+                            <div class="mcp-perm">
+                                @if (perm.Loading)
+                                {
+                                    <span class="mcp-meta">Discovering tools…</span>
+                                }
+                                else
+                                {
+                                    @foreach (var tool in perm.ToolNames)
+                                    {
+                                        var found = perm.Found?.FirstOrDefault(t => t.Name == tool);
+                                        var safe = McpServers.IsSafeToolName(tool);
+                                        <label class="mcp-check mcp-tool-check" title="@found?.Description">
+                                            <input type="checkbox" checked="@perm.Allowed.Contains(tool)" @onchange="e => ToggleTool(perm, tool, (bool)e.Value!)" disabled="@(running || !safe)" />
+                                            @tool <span class="mcp-meta">@(!safe ? "(name not supported)" : perm.Found is not null && found is null ? "(not found on the server)" : "")</span>
+                                        </label>
+                                    }
+                                    @if (perm.Error is not null)
+                                    {
+                                        <p class="hint">@perm.Error</p>
+                                    }
+                                    @if (perm.Allowed.Count == 0)
+                                    {
+                                        <p class="mcp-meta">No tool permitted: this server stays disabled for this agent.</p>
+                                    }
+                                    <button class="secondary mcp-discover" @onclick="() => DiscoverTools(name, perm)" disabled="@(running || perm.Loading)">Discover tools</button>
+                                }
+                            </div>
+                        }
+                    }
+                }
+            </div>
+            <label>Shared Memory</label>
+            <label class="mem-check mem-read-check"><input type="checkbox" checked="@formReadsMemory" @onchange="e => formReadsMemory = (bool)e.Value!" disabled="@running" /> Receive shared memory in its prompt</label>
+            <label class="mem-check mem-write-check"><input type="checkbox" checked="@formWritesMemory" @onchange="e => formWritesMemory = (bool)e.Value!" disabled="@running" /> May write shared memory (a "memory" object in its JSON output)</label>
+            <label>Sandbox</label>
+            <select class="sandbox-select" @onchange="SetSandbox" disabled="@running">
+                <option value="read-only" selected="@(formSandbox == SandboxMode.ReadOnly)">Read-only (default)</option>
+                <option value="workspace-write" selected="@(formSandbox == SandboxMode.WorkspaceWrite)">Workspace-write</option>
+            </select>
+            @if (formSandbox == SandboxMode.WorkspaceWrite)
+            {
+                <p class="mcp-empty sandbox-note">Can create and change files only inside the Project Workspace@(workspace is null ? " (none is set yet: Run stays disabled until you choose one)" : ""). No other folders, no approval escalation.</p>
+            }
+            <label>Model</label>
+            <select class="model-select" @onchange="SetModel" disabled="@(running || formModels is null)">
+                <option value="" selected="@(formModel is null)">Default (Codex's own configuration)</option>
+                @foreach (var m in formModels ?? [])
+                {
+                    <option value="@m.Model" selected="@(formModel == m.Model)">@m.DisplayName@(m.IsDefault ? " (Codex's default)" : "")</option>
+                }
+                @if (formModel is not null && formModels is not null && formModels.All(m => m.Model != formModel))
+                {
+                    <option value="@formModel" selected>@formModel (not available now)</option>
+                }
+                @if (formModel is not null && formModels is null)
+                {
+                    <option value="@formModel" selected>@formModel</option>
+                }
+            </select>
+            <label>Reasoning effort</label>
+            <select class="effort-select" @onchange="e => formEffort = string.IsNullOrEmpty(e.Value?.ToString()) ? null : e.Value!.ToString()" disabled="@(running || formModel is null || formModels is null)">
+                <option value="" selected="@(formEffort is null)">Default</option>
+                @foreach (var effort in FormEfforts)
+                {
+                    <option value="@effort" selected="@(formEffort == effort)">@effort</option>
+                }
+                @if (formEffort is not null && !FormEfforts.Contains(formEffort))
+                {
+                    <option value="@formEffort" selected>@formEffort (not supported by this model)</option>
+                }
+            </select>
+            @if (formModelsLoading)
+            {
+                <p class="mcp-empty model-note">Asking Codex for its models…</p>
+            }
+            else if (formModelsError is not null)
+            {
+                <p class="hint model-error">Codex could not list its models: @formModelsError (the Default and the saved selection are kept.)</p>
+            }
+            else
+            {
+                <p class="mcp-empty model-note">Models come from Codex. Default changes nothing. An unavailable model or effort makes the agent fail: it is never replaced.</p>
+            }
+            <label>Codex Session</label>
+            <label class="mem-check session-check"><input type="checkbox" checked="@formReuseSession" @onchange="e => formReuseSession = (bool)e.Value!" disabled="@running" /> Reuse session during workflow execution (in a loop, later iterations resume this agent's own Codex session by its id; every restriction is applied and verified again)</label>
+            <label>Agent Memory</label>
+            <label class="mem-check amem-check"><input type="checkbox" checked="@formHasMemory" @onchange="e => formHasMemory = (bool)e.Value!" disabled="@running" /> Enable Agent Memory (private, kept between runs of the saved workflow; updated through an "agent_memory" object in its JSON output)</label>
+            <p class="mcp-empty">Servers and tools not selected are disabled for this agent's run only. The shared Codex configuration is not changed.</p>
+            </div>
+            <div class="form-actions">
+                <button @onclick="Submit" disabled="@(running || string.IsNullOrWhiteSpace(formName) || string.IsNullOrWhiteSpace(formInstructions))">
+                    @(editing is null ? "Add" : "Save")
+                </button>
+                <button class="secondary form-cancel" @onclick="() => formOpen = false">Cancel</button>
+            </div>
+        </div>
+    }
+</div>
+
+@code {
+    private sealed class AgentNode(string id, int slot, Agent agent)
+    {
+        public string Id { get; } = id; // stable: never reused or changed
+        public int Slot { get; } = slot; // initial position on the canvas grid; slot 0 is the Requirements node
+        public Agent Agent { get; set; } = agent; // replaced on Save; Id (and so position/connections) never changes
+        public string Response { get; set; } = "";
+        public UsageSummary? Usage { get; set; }   // tokens and time of the last run (all loop iterations added up)
+        public string? SessionId { get; set; }     // the Codex session id of the agent's last run
+        public int ResumedRuns { get; set; }       // how many of its runs in this execution resumed that session
+        public List<ToolActivity> Activity { get; } = []; // MCP tool calls of the current/last run
+        public NodeStatus Status { get; set; }
+        public int X { get; set; } = SlotX(slot); // position on the canvas (saved with the workflow)
+        public int Y { get; set; } = SlotY(slot);
+        public int Orient { get; set; } // side of the input port: 0 left (default), 1 top, 2 right, 3 bottom; the output port is on the opposite side (saved with the workflow)
+    }
+
+    private void Rotate(AgentNode node) => node.Orient = (node.Orient + 1) % 4; // ports 90° clockwise
+    private void Flip(AgentNode node) => node.Orient = (node.Orient + 2) % 4;   // input and output swap sides
+
+    private static int SlotX(int slot) => 40 + 420 * (slot % 3);
+    private static int SlotY(int slot) => 100 + 360 * (slot / 3);
+
+    private sealed class IfNode(string id, int slot)
+    {
+        public string Id { get; } = id; // "if-N"
+        public int Slot { get; } = slot;
+        public string Field { get; set; } = "approved";
+        public string Operator { get; set; } = "equals";
+        public string Value { get; set; } = "true";
+        public NodeStatus Status { get; set; }
+        public string Text { get; set; } = ""; // result of the last evaluation
+        public int X { get; set; } = SlotX(slot);
+        public int Y { get; set; } = SlotY(slot);
+    }
+
+    private const string RequirementsId = WorkflowExecutor.RequirementsId;
+
+    // The workflow a new session (or "New") starts with: Requirements > Architect > Developer.
+    private static List<AgentNode> DefaultNodes() =>
+    [
+        new("agent-1", 1, new Agent("Architect",
+            "You are a Software Architect. Answer questions about system design, architecture trade-offs, " +
+            "and technology choices. Be concise and concrete, and explain your reasoning.")),
+        new("agent-2", 2, new Agent("Developer",
+            "You are a Software Developer. Answer questions about software implementation: write, explain, " +
+            "and review code. Be concise and concrete.")),
+    ];
+    private static List<Connection> DefaultConnections() => [new(RequirementsId, "agent-1"), new("agent-1", "agent-2")];
+
+    private readonly List<AgentNode> nodes = DefaultNodes();
+    private readonly List<Connection> connections = DefaultConnections();
+    private Connection? selected;
+    private int nextId = 3;
+
+    private readonly List<IfNode> ifNodes = [];
+    private int nextIfId = 1;
+    private readonly HashSet<Connection> followedEdges = []; // connections taken during the last run (highlighted)
+
+    // At most one Loop node (id "loop"). loopSlot is null while there is none.
+    private int? loopSlot;
+    private int loopX, loopY;
+    private int loopIterations = WorkflowExecutor.DefaultIterations;
+    private NodeStatus loopStatus;
+    private string loopText = ""; // e.g. "Iteration 2/3"
+
+    private string requirements = "";
+    private bool running;
+
+    private bool formOpen;
+    private AgentNode? editing; // null = the form adds a new agent
+    private string formName = "";
+    private string formInstructions = "";
+
+    private bool mcpOpen;
+    private bool mcpLoading;
+    private bool mcpBusy; // an add/remove is in progress
+    private bool mcpAdding; // the add form is shown
+    private string mcpName = "";
+    private string mcpUrl = "";
+    private string? confirmRemove; // name of the server whose removal awaits confirmation
+    private string? mcpError;
+    private string? mcpNotice;
+    private IReadOnlyList<McpServer> mcpServers = [];
+
+    private DotNetObjectReference<Home>? self;
+
+    private string? toolsFor; // server whose tools are shown
+    private IReadOnlyList<McpTool> tools = [];
+    private bool toolsLoading;
+    private string? toolsError;
+
+    // Lists a server's tools with the MCP `tools/list` request. Read-only: no tool is executed.
+    private async Task ShowTools(McpServer server)
+    {
+        if (toolsLoading) return;
+        (toolsFor, tools, toolsError, toolsLoading) = (server.Name, [], null, true);
+        StateHasChanged();
+        try
+        {
+            tools = await McpTools.ListAsync(server.Name);
+        }
+        catch (Exception ex)
+        {
+            toolsError = ex.Message;
+        }
+        finally
+        {
+            toolsLoading = false;
+        }
+    }
+
+    private async Task OpenMcp()
+    {
+        (mcpOpen, formOpen, mcpAdding, confirmRemove, mcpNotice, toolsFor) = (true, false, false, null, null, null);
+        await LoadMcp();
+    }
+
+    // Refresh: asks Codex for its configured MCP servers (read-only).
+    private async Task LoadMcp()
+    {
+        if (mcpLoading) return;
+        (mcpError, mcpNotice) = (null, null);
+        await ReloadMcp();
+    }
+
+    private async Task ReloadMcp()
+    {
+        if (mcpLoading) return;
+        mcpLoading = true;
+        StateHasChanged();
+        try
+        {
+            mcpServers = await McpServers.ListAsync();
+        }
+        catch (Exception ex)
+        {
+            (mcpServers, mcpError) = ([], ex.Message);
+        }
+        finally
+        {
+            mcpLoading = false;
+        }
+    }
+
+    private void OpenAddMcp()
+    {
+        if (running) return;
+        (mcpAdding, mcpName, mcpUrl, confirmRemove) = (true, "", "", null);
+    }
+
+    private Task AddMcp()
+    {
+        var (name, url) = (mcpName.Trim(), mcpUrl.Trim());
+        return ChangeMcp(() => McpServers.AddAsync(name, url), $"Added '{name}'.", () => mcpAdding = false);
+    }
+
+    private Task RemoveMcp(McpServer server) =>
+        ChangeMcp(() => McpServers.RemoveAsync(server.Name), $"Removed '{server.Name}'.");
+
+    // Runs an add/remove (never during a workflow run) and then refreshes the list, also after a failure.
+    private async Task ChangeMcp(Func<Task> change, string success, Action? onSuccess = null)
+    {
+        if (running || mcpBusy) return;
+        (mcpBusy, mcpError, mcpNotice, confirmRemove, toolsFor) = (true, null, null, null, null);
+        StateHasChanged();
+        try
+        {
+            await change();
+            mcpNotice = success;
+            onSuccess?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            mcpError = ex.Message;
+        }
+        await ReloadMcp();
+        mcpBusy = false;
+    }
+
+    private WorkflowExecutor NewExecutor() =>
+        new(nodes.ToDictionary(n => n.Id, n => n.Agent), connections, loopSlot is null ? null : loopIterations,
+            ifNodes.ToDictionary(n => n.Id, n => new Condition(n.Field ?? "", n.Operator, n.Value ?? "")), workspace: workspace);
+
+    private int FreeSlot() =>
+        Enumerable.Range(1, int.MaxValue).First(s => s != loopSlot && nodes.All(n => n.Slot != s) && ifNodes.All(n => n.Slot != s));
+
+    private void AddIf()
+    {
+        if (!running) ifNodes.Add(new($"if-{nextIfId++}", FreeSlot()));
+    }
+
+    private void DeleteIf(IfNode node)
+    {
+        if (running) return;
+        ifNodes.Remove(node);
+        connections.RemoveAll(c => c.From == node.Id || c.To == node.Id);
+        if (selected is not null && !connections.Contains(selected)) selected = null;
+    }
+
+    private void AddLoop()
+    {
+        if (running || loopSlot is not null) return;
+        (loopSlot, loopIterations, loopStatus, loopText) = (FreeSlot(), WorkflowExecutor.DefaultIterations, NodeStatus.Idle, "");
+        (loopX, loopY) = (SlotX(loopSlot.Value), SlotY(loopSlot.Value));
+    }
+
+    private void DeleteLoop()
+    {
+        if (running) return;
+        loopSlot = null;
+        connections.RemoveAll(c => c.From == WorkflowExecutor.LoopId || c.To == WorkflowExecutor.LoopId);
+        if (selected is not null && !connections.Contains(selected)) selected = null;
+    }
+
+    // Nodes and connections change with the state, so redraw the connections after every render.
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!running && retryCtx is not null && !RetryMatches) retryCtx = null; // the workflow or the requirements were edited: the kept retry state is gone for good
+        if (firstRender)
+        {
+            self = DotNetObjectReference.Create(this);
+            await JS.InvokeVoidAsync("orchestratorCanvas.init", self);
+        }
+        if (pendingPositions is { } positions)
+        {
+            pendingPositions = null;
+            await JS.InvokeVoidAsync("orchestratorCanvas.setPositions", positions);
+        }
+        if (pendingWaypoints is { } paths)
+        {
+            pendingWaypoints = null;
+            await JS.InvokeVoidAsync("orchestratorCanvas.setWaypoints", paths);
+        }
+        await JS.InvokeVoidAsync("orchestratorCanvas.draw");
+        if (baselinePending)
+        {
+            baselinePending = false;
+            savedSnapshot = (await ToFileAsync()).ToJson();
+        }
+    }
+
+    // Called from canvas.js when a dragged connection is dropped on an input port.
+    [JSInvokable]
+    public Task Connect(string from, string? port, string to)
+    {
+        var connection = new Connection(from, to, port);
+        var isIf = (string id) => ifNodes.Any(n => n.Id == id);
+        var isNode = (string id) => nodes.Any(n => n.Id == id) || isIf(id) || (id == WorkflowExecutor.LoopId && loopSlot is not null);
+        var validFrom = from == RequirementsId || isNode(from);
+        var validTo = isNode(to); // the Requirements node has no input port
+        var validPort = isIf(from) ? port is "true" or "false" : port is null; // IF nodes have a True and a False output
+        if (!running && validFrom && validTo && validPort && from != to && !connections.Contains(connection))
+        {
+            connections.Add(connection);
+            selected = null;
+        }
+        return InvokeAsync(StateHasChanged);
+    }
+
+    private void Select(Connection connection)
+    {
+        if (!running) selected = connection;
+    }
+
+    // Back to the automatic path (the waypoints live on the page, see canvas.js).
+    private async Task ResetSelectedPath()
+    {
+        if (running || selected is null) return;
+        await JS.InvokeVoidAsync("orchestratorCanvas.resetWaypoints", selected.From, selected.To, selected.Port);
+    }
+
+    private void DeleteSelected()
+    {
+        if (running || selected is null) return;
+        connections.Remove(selected);
+        selected = null;
+    }
+
+    // MCP servers offered in the agent form: only servers that are configured and enabled in Codex.
+    private IReadOnlyList<McpServer> formMcpServers = [];
+    private sealed class FormPerm
+    {
+        public HashSet<string> Allowed { get; } = []; // tools the agent may use (default: none = server disabled)
+        public List<string> Denied { get; } = [];     // tools that were shown and left unchecked when last discovered
+        public IReadOnlyList<McpTool>? Found { get; set; }
+        public bool Loading { get; set; }
+        public string? Error { get; set; }
+        public HashSet<string> Shown { get; } = []; // tools that were permitted when the form opened (stay listed when unchecked)
+        public List<string> ToolNames => (Found?.Select(t => t.Name) ?? []).Union(Shown).Union(Allowed).Order().ToList();
+    }
+    private readonly Dictionary<string, FormPerm> formPerm = []; // selected servers of the agent being added/edited (default: none)
+    private bool formReadsMemory, formWritesMemory; // shared memory settings of the agent being added/edited
+    private SandboxMode formSandbox;                // sandbox mode of the agent being added/edited
+    private string? formModel, formEffort;           // Model / Reasoning effort of the agent being added/edited (null = Default)
+    private IReadOnlyList<ModelOption>? formModels;  // what Codex offers (null: not listed)
+    private bool formModelsLoading;
+    private string? formModelsError;
+    private IReadOnlyList<string> FormEfforts => formModels?.FirstOrDefault(m => m.Model == formModel)?.Efforts ?? [];
+
+    // Choosing another model: an effort the new model does not support goes back to Default (visible in the form, before anything runs).
+    private void SetModel(ChangeEventArgs e)
+    {
+        formModel = string.IsNullOrEmpty(e.Value?.ToString()) ? null : e.Value!.ToString();
+        if (formModel is null || (formEffort is not null && !FormEfforts.Contains(formEffort))) formEffort = null;
+    }
+    private bool formReuseSession;                  // "Reuse session during workflow execution" of the agent being added/edited
+    private bool formHasMemory;                     // "Enable Agent Memory" of the agent being added/edited
+    private bool formMcpLoading;
+    private string? formMcpError;
+    private List<string> FormMcpNames => formMcpServers.Select(s => s.Name).Union(formPerm.Keys).Order().ToList();
+
+    private Task OpenAdd() => OpenForm(null, "", "", new Dictionary<string, McpPermission>());
+
+    private Task OpenSettings(AgentNode node) =>
+        running ? Task.CompletedTask // no editing during workflow execution
+                : OpenForm(node, node.Agent.Name, node.Agent.Instructions, node.Agent.McpPermissions);
+
+    private async Task OpenForm(AgentNode? node, string name, string instructions, IReadOnlyDictionary<string, McpPermission> permissions)
+    {
+        (editing, formName, formInstructions, formOpen) = (node, name, instructions, true);
+        (formReadsMemory, formWritesMemory, formHasMemory) = (node?.Agent.ReadsMemory ?? false, node?.Agent.WritesMemory ?? false, node?.Agent.HasMemory ?? false);
+        formSandbox = node?.Agent.Sandbox ?? SandboxMode.ReadOnly;
+        formReuseSession = node?.Agent.ReuseSession ?? false;
+        (formModel, formEffort, formModels, formModelsError, formModelsLoading) = (node?.Agent.Model, node?.Agent.ReasoningEffort, null, null, true);
+        formPerm.Clear();
+        foreach (var (server, permission) in permissions)
+        {
+            var perm = new FormPerm();
+            perm.Allowed.UnionWith(permission.Allowed);
+            perm.Shown.UnionWith(permission.Allowed);
+            perm.Denied.AddRange(permission.Denied);
+            formPerm[server] = perm;
+        }
+        (formMcpLoading, formMcpError) = (true, null);
+        StateHasChanged();
+        try
+        {
+            formMcpServers = (await McpServers.ListAsync()).Where(s => s.Enabled).ToList(); // read-only `codex mcp list`
+        }
+        catch (Exception ex)
+        {
+            (formMcpServers, formMcpError) = ([], ex.Message);
+        }
+        finally
+        {
+            formMcpLoading = false;
+        }
+        // The models Codex offers (read-only `codex app-server` model/list: no inference). If it cannot be listed the saved selection is kept as it is.
+        StateHasChanged();
+        try
+        {
+            formModels = await CodexModels.ListAsync();
+        }
+        catch (Exception ex)
+        {
+            (formModels, formModelsError) = (null, ex.Message);
+        }
+        finally
+        {
+            formModelsLoading = false;
+        }
+    }
+
+    private async Task ToggleMcp(string name, bool selected)
+    {
+        if (running) return;
+        if (!selected) { formPerm.Remove(name); return; }
+        var perm = formPerm[name] = new FormPerm(); // nothing permitted yet
+        await DiscoverTools(name, perm);
+    }
+
+    private void ToggleTool(FormPerm perm, string tool, bool allowed)
+    {
+        if (running) return;
+        if (allowed) perm.Allowed.Add(tool); else perm.Allowed.Remove(tool);
+    }
+
+    // Asks the server for its tools (MCP tools/list). Read-only: no tool is executed.
+    private async Task DiscoverTools(string server, FormPerm perm)
+    {
+        (perm.Loading, perm.Error) = (true, null);
+        StateHasChanged();
+        try
+        {
+            perm.Found = await McpTools.ListAsync(server);
+        }
+        catch (Exception ex)
+        {
+            perm.Error = ex.Message;
+        }
+        finally
+        {
+            perm.Loading = false;
+        }
+    }
+
+    private void Submit()
+    {
+        if (running) return;
+        var permissions = formPerm.ToDictionary(kv => kv.Key, kv => new McpPermission(
+            kv.Value.Allowed.Order().ToList(),
+            // denied = the tools that were shown and not checked (or, if not discovered this time, the earlier ones)
+            (kv.Value.Found is { } found ? found.Select(t => t.Name).Where(McpServers.IsSafeToolName) : kv.Value.Denied)
+                .Where(t => !kv.Value.Allowed.Contains(t)).Order().ToList()));
+        var agent = new Agent(formName.Trim(), formInstructions.Trim(), permissions, formReadsMemory, formWritesMemory, formHasMemory, formSandbox, formReuseSession, formModel, formEffort);
+        if (editing is null)
+        {
+            // New agents start unconnected; the user wires them up.
+            nodes.Add(new($"agent-{nextId++}", FreeSlot(), agent));
+        }
+        else
+        {
+            editing.Agent = agent;
+            if (amNode == editing) ReloadAgentMemory(); // the option may have been switched off
+        }
+        formOpen = false;
+    }
+
+    private void Delete(AgentNode node)
+    {
+        if (running) return;
+        nodes.Remove(node);
+        connections.RemoveAll(c => c.From == node.Id || c.To == node.Id);
+        if (selected is not null && !connections.Contains(selected)) selected = null;
+        if (amNode == node) CloseAgentMemory(); // its saved memory stays until the workflow is saved without this agent
+    }
+
+    // Tokens as reported by Codex plus the duration: shown for an agent, the workflow and in the history. Nothing is estimated.
+    private RenderFragment<(UsageSummary U, string Time)> UsageView => x => @<div class="usage">
+        @if (x.U.Reported)
+        {
+            <span class="u-in" title="Input tokens">Input @Tokens(x.U.Tokens.InputTokens)</span>
+            <span class="u-cached" title="Cached input tokens">Cached @Tokens(x.U.Tokens.CachedInputTokens)</span>
+            <span class="u-out" title="Output tokens">Output @Tokens(x.U.Tokens.OutputTokens)</span>
+        }
+        else
+        {
+            <span class="u-none">Tokens: not reported</span>
+        }
+        <span class="u-time" title="Execution duration">@x.Time</span>
+    </div>;
+
+    // The model / reasoning effort / speed Codex used, and the ESTIMATED cost (tokens x the official Codex price list). An estimate, never a charge.
+    private RenderFragment<UsageSummary> CostView => u => @<div class="cost-block">
+        <div class="model-info" title="From Codex's effective configuration for the run">@(u.Models is { Count: > 0 } && u.Models.Any(m => m != "Not available") ? "Model " + string.Join("; ", u.Models) : "Model: Not available")</div>
+        @if (u.Priced > 0)
+        {
+            <div class="cost" title="@CodexPricing.Note">Estimated cost ≈ <span class="cost-credits">@CodexPricing.FormatCredits(u.Credits) credits</span> (≈ <span class="cost-usd">$@CodexPricing.FormatUsd(u.Usd)</span> USD-equivalent)@if (u.Unpriced > 0) { <span class="cost-partial"> · @u.Unpriced run(s) not priced</span> }</div>
+        }
+        else
+        {
+            <div class="cost cost-na" title="@CodexPricing.Note">Estimated cost: Not available@(u.Reason is null ? "" : " (" + u.Reason + ")")</div>
+        }
+    </div>;
+
+    private volatile bool anyToolRunning; // lets the timer refresh the elapsed time of running tool calls
+
+    private static string FormatDuration(TimeSpan t) =>
+        t.TotalSeconds < 1 ? $"{Math.Max(0, t.TotalMilliseconds):0} ms" : $"{t.TotalSeconds:0.0} s";
+
+    private PauseControl? pauseCtl;               // Pause / Resume of the running execution
+    private PauseState pauseState;
+    private void PauseRun() { if (running && !stopping) pauseCtl?.Pause(); }
+    private void ResumeRun() { if (running && !stopping) pauseCtl?.Resume(); }
+
+    private CancellationTokenSource? runCts;   // cancelled by Stop
+    private bool stopping;                     // Stop was pressed: waiting for the running agents to be stopped
+
+    // Stop: no new agent is started, the running Codex processes (and their children) are stopped, results so far are kept.
+    private void StopRun()
+    {
+        if (!running || runCts is null || stopping) return;
+        stopping = true;
+        runCts.Cancel();
+    }
+
+    private Task RunAsync() => ExecuteAsync(retrying: false);
+    private Task RetryAsync() => ExecuteAsync(retrying: true);
+    private Task ContinueLoopAsync() => ExecuteAsync(retrying: false, extraIterations: continueExtra);
+
+    // A new run, a Retry of the failed agents of the last (failed) execution, or (extraIterations > 0) Continue Loop of an execution whose
+    // loop ran out of iterations. All revalidate everything first; every agent run is verified again by the Agent itself (login, MCP
+    // isolation, security configuration, workspace).
+    private async Task ExecuteAsync(bool retrying, int extraIterations = 0)
+    {
+        var continuing = extraIterations > 0;
+        var executor = NewExecutor();
+        if (executor.Validate() is not null || AgentMemoryBlocker() is not null) return;
+        RecheckWorkspace(); // the folder may have been moved or deleted since it was set / loaded
+        if (WorkspaceBlocker() is not null) return;
+        var ctx = retrying || continuing ? retryCtx : null;
+        if (retrying && (ctx is null || !RetryAvailable)) return; // the workflow changed since: nothing to retry
+        if (continuing && (ctx is null || !ContinueValid)) return; // the workflow changed since, or the number of iterations is not allowed
+
+        running = true;
+        amConfirmClear = false;
+        formOpen = false;
+        (mcpAdding, confirmRemove) = (false, null); // no MCP configuration changes during a run
+        wfDialog = WfDialog.None; // and no workflow changes
+        selected = null;
+        anyToolRunning = false;
+        retryCtx = null; // a new run or a retry starts from a clean slate: the old retry state is consumed
+        ExecutionRecorder recorder; SharedMemory memory; AgentSessions sessions; AgentMemories? agentMemories;
+        if (ctx is null)
+        {
+            followedEdges.Clear();
+            foreach (var n in nodes) n.Activity.Clear();
+            recorder = new ExecutionRecorder(wfName ?? "Untitled", requirements);
+            StartUsage();
+            memory = StartRunMemory(); // this run's own copy of the shared memory: isolated from other runs and the editor
+            sessions = new AgentSessions(); // this execution's own Codex sessions: never shared with another agent, workflow or run
+            agentMemories = wfName is null ? null : new AgentMemories(wfName); // each agent's own persistent memory (this workflow only)
+        }
+        else
+        {
+            // Retry: the SAME execution goes on (its recorder, memory, sessions); only its failed agents will run again.
+            (recorder, memory, sessions, agentMemories) = (ctx.Recorder, ctx.Memory, ctx.Sessions, ctx.AgentMemories);
+            if (continuing)
+            {
+                recorder.BeginContinue(); // Continue Loop: the same execution and history record, not a retry of an agent
+                ctx.State.Continues++;
+            }
+            else
+            {
+                recorder.BeginRetry();
+                ctx.State.Retries++;
+            }
+        }
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        RetryState? next = null;
+        string? runError = null;
+        using var cts = runCts = new CancellationTokenSource();
+        stopping = false;
+        var pause = pauseCtl = new PauseControl();
+        pauseState = PauseState.Running;
+        pause.Changed += state => { pauseState = state; _ = InvokeAsync(StateHasChanged); };
+        // Refreshes the elapsed time of tool calls that are still running.
+        using var tick = new System.Threading.Timer(_ => { if (anyToolRunning) _ = InvokeAsync(StateHasChanged); }, null, 500, 500);
+        try
+        {
+            next = await executor.RunAsync(requirements, async (id, status, output) =>
+            {
+                if (id == WorkflowExecutor.LoopId)
+                {
+                    (loopStatus, loopText) = (status, output ?? loopText);
+                }
+                else if (ifNodes.FirstOrDefault(n => n.Id == id) is { } ifNode)
+                {
+                    (ifNode.Status, ifNode.Text) = (status, output ?? ifNode.Text);
+                }
+                else
+                {
+                    var node = nodes.First(n => n.Id == id);
+                    node.Status = status;
+                    if (status == NodeStatus.Running) node.Activity.Clear(); // a new execution of this agent
+                    if (output is not null) node.Response = output;
+                    if (status != NodeStatus.Running) RefreshUsage(recorder); // the agent's step is already recorded
+                    if (status != NodeStatus.Running && amNode == node) ReloadAgentMemory(); // the agent may have updated its memory
+                }
+                await InvokeAsync(StateHasChanged);
+            },
+            async connection =>
+            {
+                followedEdges.Add(connection); // highlight the connection that was selected
+                await InvokeAsync(StateHasChanged);
+            },
+            (id, call) => InvokeAsync(() => // an MCP tool call started, progressed or finished (arrives on another thread)
+            {
+                if (nodes.FirstOrDefault(n => n.Id == id) is not { } node) return;
+                var i = node.Activity.FindIndex(a => a.Id == call.Id);
+                if (i >= 0) node.Activity[i] = call; else node.Activity.Add(call);
+                anyToolRunning = nodes.Any(n => n.Activity.Any(a => a.Status == ToolStatus.Running));
+                StateHasChanged();
+            }), recorder, memory, agentMemories, sessions, pause, cts.Token, ctx?.State, extraIterations);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            // stopped by the user: not an error (the executor normally returns without throwing)
+        }
+        catch (Exception ex)
+        {
+            runError = ex.Message;
+            throw;
+        }
+        finally
+        {
+            var cancelled = cts.IsCancellationRequested;
+            running = false;
+            (runCts, stopping) = (null, false);
+            (pauseCtl, pauseState) = (null, PauseState.Running);
+            if (cancelled) // a tool call that was still in progress when the run was stopped did not finish
+            {
+                foreach (var n in nodes)
+                    for (var i = 0; i < n.Activity.Count; i++)
+                        if (n.Activity[i].Status == ToolStatus.Running) n.Activity[i] = n.Activity[i] with { Status = ToolStatus.Failed, Duration = DateTime.UtcNow - n.Activity[i].StartedAt };
+                anyToolRunning = false;
+            }
+            runWallMs = (ctx?.WallMs ?? 0) + clock.ElapsedMilliseconds;
+            RefreshUsage(recorder);
+            ReloadAgentMemory();
+            SaveHistory(recorder, runError, cancelled); // the run is recorded whether it completed, failed or was stopped
+            // Only a FAILED execution can be retried (never a stopped one): its state is kept in memory for the Retry button.
+            if (!cancelled && runError is null && next is not null)
+                retryCtx = new RetryContext { State = next, Recorder = recorder, Memory = memory, Sessions = sessions, AgentMemories = agentMemories, Requirements = requirements, WfName = wfName, Fingerprint = DesignFingerprint(), WallMs = runWallMs ?? 0 };
+        }
+    }
+
+    public void Dispose() => self?.Dispose();
+}

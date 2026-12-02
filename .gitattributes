@@ -1,0 +1,16 @@
+# Normalise line endings: text files are stored with LF in the repository
+* text=auto
+
+*.cs text diff=csharp
+*.razor text
+*.csproj text
+*.css text
+*.js text
+*.mjs text
+*.md text diff=markdown
+*.json text
+
+# Windows scripts keep CRLF
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.bat text eol=crlf

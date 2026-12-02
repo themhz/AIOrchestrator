@@ -1,0 +1,63 @@
+namespace AIOrchestrator.Components.Pages;
+
+// Execution History: every run is saved as a local JSON file (see ExecutionHistory.cs) and can be viewed afterwards.
+public partial class Home
+{
+    private bool histOpen;
+    private IReadOnlyList<ExecutionInfo> histList = [];
+    private ExecutionRecord? histDetail;   // the execution shown in detail (null = the list)
+    private string? histError;
+
+    private void OpenHistory()
+    {
+        (histOpen, histDetail, formOpen, mcpOpen, wfDialog) = (true, null, false, false, WfDialog.None);
+        LoadHistoryList();
+    }
+
+    private void CloseHistory() => (histOpen, histDetail, histError) = (false, null, null);
+
+    private void LoadHistoryList()
+    {
+        try
+        {
+            (histList, histError) = (ExecutionStore.List(), null);
+        }
+        catch (Exception ex)
+        {
+            (histList, histError) = ([], ex.Message);
+        }
+    }
+
+    private void ShowExecution(string id)
+    {
+        try
+        {
+            (histDetail, histError) = (ExecutionStore.Load(id), null);
+        }
+        catch (Exception ex)
+        {
+            histError = $"Could not open '{id}': {ex.Message}";
+        }
+    }
+
+    // Saves the finished run. A history problem never affects the run itself: it is only reported.
+    private void SaveHistory(ExecutionRecorder recorder, string? error, bool cancelled = false)
+    {
+        try
+        {
+            ExecutionStore.Save(recorder.Finish(error, cancelled));
+            if (histOpen && histDetail is null) LoadHistoryList();
+        }
+        catch (Exception ex)
+        {
+            Report($"Could not save the execution history: {ex.Message}", error: true);
+        }
+    }
+
+    // The time the execution was really running (a retry does not count the waiting before it).
+    private static TimeSpan RecordDuration(ExecutionRecord d) => d.DurationMs is { } ms ? TimeSpan.FromMilliseconds(ms) : d.EndedAt - d.StartedAt;
+
+    private static string FormatTime(DateTime utc) => utc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+
+    private static string Snippet(string text) => text.Length <= 80 ? text.ReplaceLineEndings(" ") : text[..80].ReplaceLineEndings(" ") + "…";
+}
