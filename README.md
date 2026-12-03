@@ -153,8 +153,9 @@ Reviewer feedback; the Architect and everything completed are not repeated.
 
 ### Security (every agent run)
 - `approval_policy=never`, hooks off, and **no** `danger-full-access` or approval-bypass flags: those are deliberately unsupported.
-- **No network for agents**: a read-only agent runs in Codex's read-only sandbox, which has no network access; a workspace-write agent gets
-  `network_access=false`. **Web search is disabled** for every run (a search, or the pages it fetches, could carry data out).
+- **No internet for agents**: a read-only agent runs in Codex's read-only sandbox; a workspace-write agent gets `network_access=false`.
+  **Web search is disabled** for every run (a search, or the pages it fetches, could carry data out). In the tested configuration (see
+  *Security: what is NOT guaranteed*) external internet access was blocked, but **loopback (`127.0.0.1` / `localhost`) stays reachable**.
 - The commands an agent runs get **no environment variables whose names contain KEY, SECRET or TOKEN** (Codex's default exclusions, forced on).
 - **Codex's Windows sandbox must be set up** (`windows.sandbox` = `elevated` or `unelevated` in your Codex `config.toml`): without it Codex
   cannot enforce read-only / workspace-write on Windows, so agents do not run. The browser and computer-use tools must be off, and a trusted project
@@ -339,9 +340,23 @@ Codex exist too, but only run if you opt in explicitly. See [`tests/README.md`](
 - With worktree isolation, an agent that works on two tasks at the same time has one node on the canvas: its live display shows the latest run.
 
 ### Security: what is NOT guaranteed
-- **Agents can read files on this computer.** Codex's read-only sandbox (and workspace-write, outside the workspace) lets an agent read whatever your
-  Windows user can read, including credential files; only writing is limited. Without network or web search it cannot send them anywhere itself, but
-  it can put what it read into its answer (stored redacted, shown to you) or into a call of a permitted MCP tool - MCP servers run outside the sandbox.
+Verified with the real Codex (live test, Codex CLI 0.172, ChatGPT login, Windows sandbox `elevated`, 3 requests): read-only agents changed nothing;
+workspace-write agents wrote only inside their workspace / worktree (nothing outside, no escalation, also after `codex exec resume`); they could not
+change a worktree's `.git` file or the repository's `.git\config`; no web search tool was offered; cancelling a run ended every process it had started.
+What that does NOT cover:
+- **Loopback network access remains available.** In every mode - read-only, workspace-write and after a resume - an agent could connect to a
+  listener on `127.0.0.1`, although Codex reports `network_access=false`. An agent can therefore reach any service on this computer that listens on
+  loopback (local MCP or development servers, databases, this app - which needs its sign-in). A local service that itself has internet access could
+  become a way out. The app cannot close this: it is how Codex's Windows sandbox behaves.
+- **External internet access was blocked in the tested configuration** (a request to `https://example.com` failed in read-only and in workspace-write
+  mode). This is what Codex's command output showed for that configuration (version, `elevated` sandbox); it was not checked against an external
+  server of our own, nor with other Codex versions or the `unelevated` sandbox.
+- **Filesystem reads are not limited.** Codex's sandbox limits writing only: an agent can read whatever your Windows user can read, inside and outside
+  the workspace, credential files included (the live test deliberately did not read any). Without internet or web search it cannot send them out
+  itself, but it can put what it read into its answer (stored redacted, shown to you), into a call of a permitted MCP tool (MCP servers run outside
+  the sandbox) or to a service on loopback.
+- **Sub-agent isolation is unverified.** Codex offers agents tools to start sub-agents (`spawn_agent` and related). Whether a sub-agent always gets the
+  same sandbox, network and approval restrictions as the agent that started it has not been tested.
 - The sandbox itself is Codex's: the app verifies that Codex reports the settings above as in effect (and that its Windows sandbox is set up), not
   how the operating system enforces them.
 - Processes that Codex's Windows sandbox starts through its own service (not as children of this app) are ended by Codex, not by the app's Job Object.

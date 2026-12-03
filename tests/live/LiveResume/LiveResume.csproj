@@ -7,8 +7,13 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
-  <!-- the application's own sources (not the web host): the real classes are what is checked -->
+  <!-- the application's own sources (not the web host): the real classes are what is checked. Some of them (LocalAccess.cs) use ASP.NET Core
+       types, so the shared framework and its namespaces are referenced as well; nothing of the web host is started. -->
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Using Include="Microsoft.AspNetCore.Http" />
+    <Using Include="Microsoft.Extensions.Configuration" />
+    <Using Include="Microsoft.Extensions.Hosting" />
     <Compile Include="../../../*.cs" Exclude="../../../Program.cs" />
   </ItemGroup>
 
