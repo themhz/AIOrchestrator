@@ -371,6 +371,33 @@ What that does NOT cover:
 - The list of security-sensitive files in the approval preview is a heuristic: read the whole diff (it is cut after 200 KB in the panel; use
   `git diff` for the rest).
 
+## Changelog (v1.0)
+
+What was built and fixed on the way to v1.0, in order. Every step was tested against the fake Codex (no AI requests) unless it says otherwise.
+
+**Features**
+- **Live Agent Activity** - what Codex reports while an agent runs (messages, commands, file changes, tool calls), live on its node, redacted and kept in the history.
+- **Task Board** - persistent tasks per saved workflow and Project Workspace: create, edit, assign, dependencies (no cycles), states, stored outside the workspace.
+- **Project Manager agent** - turns the Requirements (and an Architect's plan) into validated tasks, all-or-nothing; **Run tasks** runs them in dependency order with reviews, corrections and limits.
+- **Usage Budget** - an optional credit budget per execution: running agents finish, nothing new starts once it is reached or when a cost is unknown; raise it and resume.
+- **Git worktree isolation** - up to three tasks at once, each in its own worktree and branch, merged one by one into an integration branch; conflicts block only that task; hooks never run.
+- **Autonomous team (Start Project)** - Architect -> Project Manager -> tasks in parallel worktrees -> final read-only review -> **your explicit approval** before anything goes into your branch; never pushes.
+- **Execution profiles** (Economy / Balanced / Quality) - reasoning effort and prompt size per role and task complexity; tokens and estimated cost per phase and task.
+- **Restarts** - a project's execution, usage, costs and budget are saved while it runs and restored after a restart of the application; interrupted runs count as unknown cost, nothing is counted twice; the manual planning's cost survives too.
+- **Runs outlive the browser** - closing or refreshing the page never stops a run; a page opened again (or a second tab) shows the run in progress with its controls; a workflow never runs twice at once.
+
+**Fixes before the release**
+- The unsaved-changes dialog after *New* (a race in taking the baseline), outdated test fixtures (now stricter), a diagnostic script that was counted as a test, an intermittent failure when saving a file another program was reading (saves now retry), the cost of the manual planning lost after a restart, and a test whose "no repository" folder was inside this repository.
+
+**Security hardening (v1.0 audit)**
+- **Git** - the orchestrator's Git commands use verified metadata only, lock it while Git runs, and never start a program the repository defines (filters, drivers, includes); a tampered worktree blocks its task.
+- **Who may use the app** - loopback only, strict Host / Origin checks (DNS rebinding), a single-use sign-in link (the token is never logged or written to disk) and an HttpOnly, SameSite=Strict session cookie.
+- **Agents** - web search off, no KEY / SECRET / TOKEN environment variables for their commands, Codex's Windows sandbox required, browser / computer-use tools refused; a warning that MCP tools run outside the sandbox.
+- **Processes** - a Windows Job Object ends everything the app started when it ends, also on a crash.
+- **Data** - one credential redaction for history, activity, memory and the Task Board; credential and auto-start folders (`.ssh`, `.aws`, AppData, Startup, PowerShell profile, ...) can never be a workspace.
+- **Approval** - the full diff and the security-sensitive files of the exact commit are shown, sensitive changes must be acknowledged, and exactly the reviewed commit is merged.
+- **Live verification with the real Codex** (3 requests): read-only and workspace-write limits, resumed sessions, protected Git metadata and process cleanup confirmed; loopback stays reachable and sub-agent isolation is unverified (see *Security: what is NOT guaranteed*).
+
 ## License
 
 AI Orchestrator is free software, released under the **GNU General Public License version 2 or later** (`GPL-2.0-or-later`).
