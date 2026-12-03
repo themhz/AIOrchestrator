@@ -19,7 +19,7 @@ tests/
 ├── e2e/                   browser end-to-end suites (Node.js) + runners
 │   ├── run-e2e.ps1             run ONE suite
 │   ├── run-all.ps1             FULL REGRESSION (all suites, one after the other)
-│   ├── e2e.mjs, e2e2.mjs … e2e42.mjs   (there is no e2e8: it was a diagnostic and is now diagnostics/mcp-panel.mjs)
+│   ├── e2e.mjs, e2e2.mjs … e2e43.mjs   (there is no e2e8: it was a diagnostic and is now diagnostics/mcp-panel.mjs)
 │   ├── diagnostics/            scripts that only print or capture something for a person to look at: NOT tests, never part of a regression
 │   ├── mock/                   mock MCP servers (stdio and HTTP) used by the MCP suites
 │   ├── CATALOG.md              what every suite covers (generated: node tests/e2e/make-catalog.mjs)
@@ -92,6 +92,7 @@ suite covers; for example:
 | `e2e33` | Continue Loop |
 | `e2e34` | Live agent activity: the current activity and elapsed time, the scrollable list, redaction, loops, parallel branches, Stop, Retry, history |
 | `e2e35` | Task Board: create / edit / assign / move / delete, circular dependencies, persistence, isolation per workflow and workspace, storage outside the workspace |
+| `e2e43` | Runs outlive the browser: a project and a workflow run go on when the page is closed; a new tab / a refresh shows the live progress and controls (Pause, Resume, Stop act on that run); a second start runs nothing twice; the sign-in still applies |
 | `e2e42` | Who may use the app (security, raw HTTP + the browser): nothing without the session cookie (pages, files, Blazor negotiation and WebSocket), signing in, Host checks against DNS rebinding, Origin / Sec-Fetch-Site checks, framing headers, a browser without the sign-in link, loopback-only start (refused addresses), the token never in the output |
 | `e2e41` | A REAL restart of the application (ONLY its process killed in the middle of a project: its Job Object ends the running agent, its cmd.exe and child; then started again): the same history record, tokens, costs and budget limit restored, the interrupted run as unknown cost, nothing repeated or counted twice |
 | `e2e40` | Execution profiles (real Git, fake Codex): Economy vs Quality efforts per role and complexity, review-only tasks left out, deferred reviews, concise prompts, cost per phase and task |
@@ -108,7 +109,7 @@ To keep a change cheap, run **the suites that touch it**, not everything (a hand
 .\tests\e2e\run-all.ps1 -Only e2e29,e2e33       # a selection, with a summary
 .\tests\e2e\run-all.ps1 -Skip e2e24             # everything except some suites
 ```
-The full regression runs all 40 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
+The full regression runs all 41 suites sequentially and takes **a long time (roughly 40–60 minutes)**, because the fake agents
 deliberately take a moment to run. A summary goes to `tests/.work/full-regression/summary.txt` with one log per suite; the exit
 code is 0 only if every suite passed. Live tests are never part of it.
 

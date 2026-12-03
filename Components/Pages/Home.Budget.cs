@@ -10,13 +10,10 @@ namespace AIOrchestrator.Components.Pages;
 public partial class Home
 {
     private sealed record BudgetSetting(double? Credits);
-    private volatile BudgetSetting budgetSetting = new(null);   // read from the threads of the running agents
+    // budgetSetting, budgetSteps, budgetRecorder, pauseReason: shared with every page that shows the run (see Home.LiveRun.cs)
     private double? budgetCredits => budgetSetting.Credits;
     private string? budgetError;
     private int budgetEpoch;                                     // bumped after a rejected entry so that the field shows the real value again
-    private Func<List<StepRecord>>? budgetSteps;                 // the steps that count for the budget of the current / last execution
-    private ExecutionRecorder? budgetRecorder;                   // its history recorder: the budget and its changes are recorded there
-    private string? pauseReason;                                 // why the running execution paused itself (null: it did not)
 
     private BudgetSnapshot BudgetNow => UsageBudget.Compute(budgetCredits, budgetSteps?.Invoke() ?? []);
 
@@ -53,7 +50,7 @@ public partial class Home
         var pause = pauseCtl = new PauseControl { Gate = BudgetGate };
         (pauseState, pauseReason) = (PauseState.Running, null);
         pause.AutoPaused += reason => recorder.NoteBudgetPause(reason);
-        pause.Changed += state => { (pauseState, pauseReason) = (state, pause.Reason); _ = InvokeAsync(StateHasChanged); };
+        pause.Changed += state => { (pauseState, pauseReason) = (state, pause.Reason); _ = Render(); };
         return pause;
     }
 

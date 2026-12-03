@@ -8,9 +8,8 @@ namespace AIOrchestrator.Components.Pages;
 public partial class Home
 {
     private bool taskOpen;
-    private TaskBoard? board;              // the board of (wfName, workspace); null when the workflow is not saved or the file is damaged
+    // board (the board of wfName + workspace; null when the workflow is not saved or the file is damaged) and taskNotice: shared with the run (Home.LiveRun.cs)
     private string? taskError;             // a problem with the stored board (shown instead of the board)
-    private string? taskNotice;            // short result of the last action
     private bool taskFormOpen;
     private string? tfId;                  // the task being edited (null = a new one)
     private string tfTitle = "", tfDescription = "", tfCriteria = "", tfAgent = "";
@@ -37,6 +36,8 @@ public partial class Home
 
     private void LoadBoard()
     {
+        // while a run works on the board (also one started on another page) the live board is the truth, never a copy read from disk
+        if (AdoptIfLive() || running) return;
         (board, taskError) = (null, null);
         if (wfName is null) return;
         try

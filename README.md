@@ -63,6 +63,11 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   execution) and carry on from the last Reviewer feedback. The nodes before the Loop are not re-run, and sessions, memory, outputs,
   iteration counters, usage and the history record are all preserved.
 - **Project Workspace**: one local folder in which every agent runs; only `workspace-write` agents may change files, and only there.
+- **Runs live on the server, not in the browser**: closing the tab or the browser, refreshing, or losing the connection never stops a run (a
+  workflow Run / Retry / Continue Loop, *Generate tasks*, *Run tasks* or a project). A page opened again - or a second tab - shows the run in
+  progress at once, with its live activity, budget and *Pause / Resume / Stop*, which act on that very run. A workflow runs at most once at a
+  time per Project Workspace: a second start (from any tab) starts nothing and shows the run in progress. (Stopping the application itself
+  still ends its runs: see *Restarts*.)
 
 ### Task Board
 - **Task Board** (button in the workflow bar): a board of the planned work of the saved workflow in its Project Workspace, with the
@@ -281,7 +286,8 @@ Program.cs                   host setup
 LocalAccess.cs               who may use the app: loopback only, Host / Origin checks, the single-use sign-in link and the session cookie
 ProcessJob.cs                the Windows Job Object that ends every process the app started when the app ends (also on a crash)
 Redaction.cs                 the one set of credential-redaction rules for the history, activity, memory and Task Board
-Components/Pages/Home.*      the single page: canvas, run/retry/continue, history, memory, MCP, usage (partial classes)
+Components/Pages/Home.*      the single page: canvas, run/retry/continue, history, memory, MCP, usage (partial classes); Home.LiveRun.cs keeps runs
+                             independent of the browser (shared run state, the registry of runs in progress)
 WorkflowExecutor.cs          runs a graph: parallel branches, IF, Loop, pause/stop, retry, continue loop
 RetryState.cs                what is kept to retry a failed agent or continue an exhausted loop
 Agent.cs                     one `codex exec` run, with every security check
@@ -296,7 +302,7 @@ SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enf
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
 tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles)
-tests/e2e                    40 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
+tests/e2e                    41 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README

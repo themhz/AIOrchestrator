@@ -39,7 +39,7 @@ public partial class Home
     // again through their CountsFor link - also when the tasks have not run yet - and counts for the budget again, exactly once.
     private TaskExecution? TryRestoreExecution()
     {
-        if (board is null || wfName is null) return null;
+        if (board is null || wfName is null || FindLive(RunKey) is not null) return null;   // running right now (maybe shown on another page): nothing to restore
         var project = board.Project is { Status: not ProjectStatus.Idle, ExecutionId: not null };
         var id = project ? board.Project.ExecutionId! : board.ExecutionId;
         if (id is null) return null;
@@ -75,14 +75,9 @@ public partial class Home
         return taskCtx = new TaskExecution { Recorder = recorder, Sessions = new AgentSessions(), Requirements = requirements, WfName = wfName, Workspace = workspace, WallMs = record?.DurationMs ?? 0, Fresh = record is null };
     }
 
-    private TaskExecution? taskCtx;
-    private string taskPhase = "";                     // what the Project Manager / the runner is doing now
-    private string? taskNowAgent;                      // the agent that is running (its live activity is shown)
-    private ActivityLog pmLive = new();                // the live activity of the Project Manager (it has no node on the canvas)
-    private DateTime? pmStartedAt;
+    // taskCtx, taskPhase, taskNowAgent, pmLive (the Project Manager's live activity), pmStartedAt, taskReport, taskReportIsError: shared with every page that
+    // shows the run (see Home.LiveRun.cs)
     private string? planSource;                        // the agent whose last output is the plan given to the Project Manager (null = auto, "" = none)
-    private List<string> taskReport = [];              // what the last planning / run did (shown on the board)
-    private bool taskReportIsError;
 
     private string PlanSourceId => planSource ?? DefaultPlanSource() ?? "";
 
@@ -159,6 +154,7 @@ public partial class Home
             (taskReport, taskReportIsError) = ([budgetReason + " The Project Manager did not run. Raise the budget (or turn it off) first."], true);
             return;
         }
+        if (BeginLive("plan") is not { } live) return;
         StartRunState();
         taskPhase = "The Project Manager is planning…";
         pmLive = new ActivityLog();
@@ -169,12 +165,14 @@ public partial class Home
         var source = nodes.FirstOrDefault(n => n.Id == PlanSourceId && n.Response.Length > 0);
         var agentList = nodes.Select(n => (n.Id, n.Agent.Name, n.Agent.Instructions)).ToList();
         using var cts = runCts = new CancellationTokenSource();
-        using var tick = new System.Threading.Timer(_ => _ = InvokeAsync(StateHasChanged), null, 500, 500);
+        using var tick = new System.Threading.Timer(_ => _ = Render(), null, 500, 500);
         // The planning is its own history record, and its cost counts for the budget of the task execution.
         var steps = new AgentStepRunner(MakeCallbacks(null), step => { recorder.Add(step); execution.Recorder.AddBudgetOnly(step); }, null, null);
         ProjectManager.PlanRun run;
+        live.RecorderId = recorder.Id;
         try { run = await ProjectManager.RunPlanAsync(steps, board!, requirements, source?.Agent.Name, source?.Response, agentList, AgentIds, null, workspace, cts.Token, TaskStore.Save); }
         catch (Exception ex) { run = new ProjectManager.PlanRun(null, ex.Message, false, null); }
+        finally { EndLive(live); }
         if (run.Outcome is { Ok: true } && run.Error is not null) LoadBoard(); // the plan was applied but could not be saved: what is on disk is the truth
         var (cancelled, runError, outcome) = (run.Cancelled, run.Error, run.Outcome);
 
@@ -194,6 +192,7 @@ public partial class Home
             if (outcome.Skipped.Count > 0) taskReport.Add($"Skipped {outcome.Skipped.Count} duplicate(s): {string.Join("; ", outcome.Skipped)}.");
         }
         SaveHistory(recorder, runError, cancelled);
+        await Render();
     }
 
     // What the agents' runs report while they work (node status, live activity, tool calls) and the board changing: the same for the tasks, the Project Manager
@@ -226,23 +225,22 @@ public partial class Home
                 taskNowAgent = null; // the Project Manager: it has no node, its live activity is shown from pmLive
                 pmLive = new ActivityLog();
             }
-            await InvokeAsync(StateHasChanged);
+            await Render();
         },
-        () => InvokeAsync(StateHasChanged),
-        (id, call) => InvokeAsync(() =>
+        Render,
+        (id, call) => Render(() =>
         {
             if (nodes.FirstOrDefault(n => n.Id == id) is not { } node) return;
             var i = node.Activity.FindIndex(a => a.Id == call.Id);
             if (i >= 0) node.Activity[i] = call; else node.Activity.Add(call);
             anyToolRunning = nodes.Any(n => n.Activity.Any(a => a.Status == ToolStatus.Running));
-            StateHasChanged();
         }),
         (id, liveEvent) =>
         {
             // every event Codex reports while an agent runs, in the order it arrives; nothing is added or guessed
             if (nodes.FirstOrDefault(n => n.Id == id) is { } liveNode) liveNode.Live.Apply(liveEvent);
             else if (id == "project-manager") pmLive.Apply(liveEvent);
-            return InvokeAsync(StateHasChanged);
+            return Render();
         });
 
     // ---- running the tasks ----------------------------------------------------------------------------------------------
@@ -257,7 +255,9 @@ public partial class Home
     {
         RecheckWorkspace();
         if (WorkspaceBlocker() is not null) return;
+        if (BeginLive(phaseText == "Project…" ? "project" : "tasks") is not { } live) return;
         var ctx = EnsureTaskCtx();
+        live.RecorderId = ctx.Recorder.Id;
         StartRunState();
         if (ctx.Fresh)
         {
@@ -275,7 +275,7 @@ public partial class Home
         string? runError = null;
         using var cts = runCts = new CancellationTokenSource();
         var pause = NewPause(recorder);
-        using var tick = new System.Threading.Timer(_ => { if (anyToolRunning || anyAgentRunning) _ = InvokeAsync(StateHasChanged); }, null, 500, 500);
+        using var tick = new System.Threading.Timer(_ => { if (anyToolRunning || anyAgentRunning) _ = Render(); }, null, 500, 500);
         try
         {
             outcome = await body(ctx, MakeCallbacks(recorder), pause, cts.Token);
@@ -306,6 +306,8 @@ public partial class Home
             taskReport = outcome?.Report ?? [];
             if (runError is not null) taskReport.Add(runError);
             SaveHistory(recorder, failure, cancelled);
+            EndLive(live);
+            _ = Render();
         }
     }
 

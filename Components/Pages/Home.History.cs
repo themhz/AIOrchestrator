@@ -60,7 +60,7 @@ public partial class Home
     private static string FormatTime(DateTime utc) => utc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
 
     // A record saved while its execution ran ("Running") whose execution is not running now: the application was stopped meanwhile.
-    private string HistStatus(string id, string status) => status == "Running" && !(running && taskCtx?.Recorder.Id == id) ? "Interrupted" : status;
+    private string HistStatus(string id, string status) => status == "Running" && !(running && taskCtx?.Recorder.Id == id) && !IsLiveRecord(id) ? "Interrupted" : status;
 
     private static string Snippet(string text) => text.Length <= 80 ? text.ReplaceLineEndings(" ") : text[..80].ReplaceLineEndings(" ") + "…";
 }

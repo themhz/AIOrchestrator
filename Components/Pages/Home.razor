@@ -1318,17 +1318,16 @@
 
     private readonly List<IfNode> ifNodes = [];
     private int nextIfId = 1;
-    private readonly HashSet<Connection> followedEdges = []; // connections taken during the last run (highlighted)
+    private HashSet<Connection> followedEdges = []; // connections taken during the last run (highlighted; the run's own set on a page that took the run over)
 
     // At most one Loop node (id "loop"). loopSlot is null while there is none.
     private int? loopSlot;
     private int loopX, loopY;
     private int loopIterations = WorkflowExecutor.DefaultIterations;
-    private NodeStatus loopStatus;
-    private string loopText = ""; // e.g. "Iteration 2/3"
+    // loopStatus, loopText (e.g. "Iteration 2/3"): shared with the run (see Home.LiveRun.cs)
 
     private string requirements = "";
-    private bool running;
+    // running: shared with every page that shows the run (see Home.LiveRun.cs)
 
     private bool formOpen;
     private AgentNode? editing; // null = the form adds a new agent
@@ -1474,6 +1473,14 @@
         loopSlot = null;
         connections.RemoveAll(c => c.From == WorkflowExecutor.LoopId || c.To == WorkflowExecutor.LoopId);
         if (selected is not null && !connections.Contains(selected)) selected = null;
+    }
+
+    // A page shows its own state, or - when a run is in progress on the server (started on a page that was closed, refreshed or is still open
+    // elsewhere) - that run (see Home.LiveRun.cs).
+    protected override void OnInitialized()
+    {
+        rs.Attach(this);
+        AdoptLatestLiveRun();
     }
 
     // Nodes and connections change with the state, so redraw the connections after every render.
@@ -1751,12 +1758,12 @@
         }
     </div>;
 
-    private volatile bool anyToolRunning; // lets the timer refresh the elapsed time of running tool calls
+    // anyToolRunning: lets the timer refresh the elapsed time of running tool calls (shared, Home.LiveRun.cs)
 
     private static string FormatDuration(TimeSpan t) =>
         t.TotalSeconds < 1 ? $"{Math.Max(0, t.TotalMilliseconds):0} ms" : $"{t.TotalSeconds:0.0} s";
 
-    private volatile bool anyAgentRunning; // lets the timer refresh the elapsed time shown for a running agent
+    // anyAgentRunning: lets the timer refresh the elapsed time shown for a running agent (shared, Home.LiveRun.cs)
 
     // Live activity: the time since the start of the run, the kind of an event and how it ended (kind and status come as text so that the
     // history, which stores them as text, uses the same helpers)
@@ -1777,13 +1784,11 @@
         _ => "",
     };
 
-    private PauseControl? pauseCtl;               // Pause / Resume of the running execution
-    private PauseState pauseState;
+    // pauseCtl (Pause / Resume of the running execution), pauseState: shared with every page that shows the run (Home.LiveRun.cs)
     private void PauseRun() { if (running && !stopping) pauseCtl?.Pause(); }
     private void ResumeRun() { if (running && !stopping) pauseCtl?.Resume(); }
 
-    private CancellationTokenSource? runCts;   // cancelled by Stop
-    private bool stopping;                     // Stop was pressed: waiting for the running agents to be stopped
+    // runCts (cancelled by Stop) and stopping (Stop was pressed: waiting for the running agents to be stopped): shared, Home.LiveRun.cs
 
     // Stop: no new agent is started, the running Codex processes (and their children) are stopped, results so far are kept.
     private void StopRun()
@@ -1810,6 +1815,7 @@
         var ctx = retrying || continuing ? retryCtx : null;
         if (retrying && (ctx is null || !RetryAvailable)) return; // the workflow changed since: nothing to retry
         if (continuing && (ctx is null || !ContinueValid)) return; // the workflow changed since, or the number of iterations is not allowed
+        if (BeginLive("workflow") is not { } live) return;      // the same workflow runs already (shown here now): never twice
 
         running = true;
         amConfirmClear = false;
@@ -1846,6 +1852,7 @@
                 ctx.State.Retries++;
             }
         }
+        live.RecorderId = recorder.Id;
         var clock = System.Diagnostics.Stopwatch.StartNew();
         RetryState? next = null;
         string? runError = null;
@@ -1854,7 +1861,7 @@
         UseBudget(recorder); // the budget counts everything this execution has used so far (also across Retry / Continue Loop)
         var pause = NewPause(recorder);
         // Refreshes the elapsed time of tool calls that are still running.
-        using var tick = new System.Threading.Timer(_ => { if (anyToolRunning || anyAgentRunning) _ = InvokeAsync(StateHasChanged); }, null, 500, 500);
+        using var tick = new System.Threading.Timer(_ => { if (anyToolRunning || anyAgentRunning) _ = Render(); }, null, 500, 500);
         try
         {
             next = await executor.RunAsync(requirements, async (id, status, output) =>
@@ -1887,26 +1894,25 @@
                     if (status != NodeStatus.Running) RefreshUsage(recorder); // the agent's step is already recorded
                     if (status != NodeStatus.Running && amNode == node) ReloadAgentMemory(); // the agent may have updated its memory
                 }
-                await InvokeAsync(StateHasChanged);
+                await Render();
             },
             async connection =>
             {
                 followedEdges.Add(connection); // highlight the connection that was selected
-                await InvokeAsync(StateHasChanged);
+                await Render();
             },
-            (id, call) => InvokeAsync(() => // an MCP tool call started, progressed or finished (arrives on another thread)
+            (id, call) => Render(() => // an MCP tool call started, progressed or finished (arrives on another thread)
             {
                 if (nodes.FirstOrDefault(n => n.Id == id) is not { } node) return;
                 var i = node.Activity.FindIndex(a => a.Id == call.Id);
                 if (i >= 0) node.Activity[i] = call; else node.Activity.Add(call);
                 anyToolRunning = nodes.Any(n => n.Activity.Any(a => a.Status == ToolStatus.Running));
-                StateHasChanged();
             }), recorder, memory, agentMemories, sessions, pause, cts.Token, ctx?.State, extraIterations,
             (id, liveEvent) =>
             {
                 // every event Codex reports while an agent runs, in the order it arrives (the log is thread safe); nothing is added or guessed
                 if (nodes.FirstOrDefault(n => n.Id == id) is { } liveNode) liveNode.Live.Apply(liveEvent);
-                return InvokeAsync(StateHasChanged);
+                return Render();
             });
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
@@ -1940,8 +1946,10 @@
             // Only a FAILED execution can be retried (never a stopped one): its state is kept in memory for the Retry button.
             if (!cancelled && runError is null && next is not null)
                 retryCtx = new RetryContext { State = next, Recorder = recorder, Memory = memory, Sessions = sessions, AgentMemories = agentMemories, Requirements = requirements, WfName = wfName, Fingerprint = DesignFingerprint(), WallMs = runWallMs ?? 0 };
+            EndLive(live);
+            _ = Render();
         }
     }
 
-    public void Dispose() => self?.Dispose();
+    // (Dispose: see Home.LiveRun.cs - the page stops showing the run; the run goes on)
 }

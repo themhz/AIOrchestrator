@@ -10,8 +10,7 @@ public partial class Home
     private bool projOpen;
     private string pjArchitect = "", pjReviewer = "";
     private HashSet<string> pjDevs = [];
-    private string? projNotice;
-    private bool projNoticeIsError, projConfirmApprove, projConfirmReset, projBusy;
+    private bool projConfirmApprove, projConfirmReset, projBusy;   // (projNotice / projNoticeIsError: shared with the run, see Home.LiveRun.cs)
     private GitInfo? projGit;
     private MergePreview? projPreview;      // what the approval would merge: the exact commit, the files (sensitive ones flagged) and the diff
     private string? projPreviewError;
@@ -162,7 +161,7 @@ public partial class Home
             var report = new List<string> { $"Project {result.Status}." + (result.Message is null ? "" : " " + result.Message) };
             return new ExecutionOutcome(report, result.Status is ProjectStatus.Failed or ProjectStatus.NeedsAttention ? result.Message : null);
         });
-        await LoadPreviewAsync();
+        foreach (var page in rs.Viewers()) _ = page.LoadPreviewAsync();   // on every page that shows the run (also one opened after it started)
     }
 
     private void RequestReset() => projConfirmReset = true;

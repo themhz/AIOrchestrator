@@ -141,6 +141,7 @@ public partial class Home
 
     private void ClearDesign()
     {
+        UnshareRunState();   // another design: this page no longer shows a run that another page shows too
         (formOpen, mcpOpen, selected, loopSlot, loopStatus, loopText, loopIterations) =
             (false, false, null, null, NodeStatus.Idle, "", WorkflowExecutor.DefaultIterations);
         nodes.Clear();
@@ -285,6 +286,7 @@ public partial class Home
         {
             ApplyFile(file);
             (wfName, wfDialog) = (name, WfDialog.None);
+            if (AdoptIfLive()) return Task.CompletedTask;   // this workflow is running (started on another page): that execution is shown, never a second one
             Report($"Loaded '{name}'.");
             SyncAgentMemory(name, file, replaced: false);
             SyncTasks(name, file, replaced: false);

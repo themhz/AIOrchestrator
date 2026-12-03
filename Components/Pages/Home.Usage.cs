@@ -7,8 +7,7 @@ namespace AIOrchestrator.Components.Pages;
 // reset times come from the official Codex interface only (see CodexLimits): if Codex cannot tell, nothing is shown.
 public partial class Home
 {
-    private UsageSummary? runUsage;          // all agents of the current / last run (null before the first run)
-    private long? runWallMs;                 // wall-clock time of that run (parallel branches overlap): null while it runs
+    // runUsage (all agents of the current / last run) and runWallMs (its wall-clock time): shared with the run (see Home.LiveRun.cs)
 
     private bool limOpen, limBusy;
     private IReadOnlyList<LimitWindow>? limits;   // null = not read (yet) or not available

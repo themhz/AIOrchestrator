@@ -21,7 +21,7 @@ public partial class Home
         public long WallMs { get; init; }
     }
 
-    private RetryContext? retryCtx;
+    // retryCtx: shared with every page that shows the run (see Home.LiveRun.cs)
 
     // Retry is offered while the kept state still matches the workflow and the requirements it was made for.
     private bool RetryMatches =>
