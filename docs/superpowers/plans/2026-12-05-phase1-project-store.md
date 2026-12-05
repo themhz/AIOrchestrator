@@ -14,25 +14,25 @@ memory layers. The record is filled deterministically from the Requirements text
 
 **Tech Stack:** C# / .NET 10, Blazor Server, System.Text.Json, console unit tests (`Check`), DevTools e2e with the fake Codex.
 
-**Spec:** `docs/superpowers/specs/2026-12-05-phase1-project-store-design.md`. Its parent is `docs/superpowers/specs/2026-12-05-part2-roadmap.md`, amendments A1–A9.
+**Spec:** `docs/superpowers/specs/2026-12-05-phase1-project-store-design.md`, **including its "Amendments at approval" P1–P6, which override the plan where they differ**. Its parent is `docs/superpowers/specs/2026-12-05-part2-roadmap.md`, amendments A1–A9.
 
 ## Global Constraints
 
 - **Authority.** Only validated app logic commits revisions and entries (A2). There is no method that edits or deletes a revision.
   Agents never write the store.
-- **Never cut essential items.** Requirements and all blueprint item texts are never truncated (A3): over 4,000 chars the item is
-  refused with a reason. Memory entry text over 2,000 chars is cut with `"\n… (cut)"`.
+- **Never cut essential items.** Requirements and all blueprint item texts are never truncated (A3): a requirement item may be as long
+  as 50,000 chars (`WorkflowFile.MaxRequirements`), other kinds 4,000; over that the item is refused with a reason. Memory entry text over 2,000 chars is cut with `"\n… (cut)"`.
 - **Limits:**
 
   | What | Limit |
   |---|---|
-  | Requirement items | 300 |
+  | Requirement items | 2,000 |
   | Revisions | 2,000 |
   | Changes per revision | 500 |
   | Reason | 500 chars (cut) |
-  | Entries | 2,000 (prune oldest `Outdated`, else refuse) |
+  | Entries | 10,000 (refused beyond; **never pruned**) |
   | Files per item or entry | 50 |
-  | Store file | 4,000,000 bytes |
+  | Store file | 16,000,000 bytes |
 
 - **Redaction.** Every stored text goes through `ExecutionStore.Clean` before validation and comparison.
 - **Storage.** The store is at `Path.Combine(TaskStore.Directory, workflow, "project", TaskStore.KeyOf(workspace) + ".json")`,
@@ -46,6 +46,33 @@ memory layers. The record is filled deterministically from the Requirements text
   - File paths are relative, contain no `..` segment, and are not rooted.
 - **Compatibility.** Existing boards, tests and prompts are unchanged. `ProjectDirector` without a store behaves exactly as today.
 - **Tests.** Run the new suite and the related ones only; never the full ~40 min e2e regression.
+
+## Changes at approval (P1–P6 of the design; they apply to the tasks below)
+
+- **Task 1**
+  - `BlueprintItem` and `BlueprintChange` gain `MemoryStatus Status`.
+  - `BlueprintRevision` gains `string? SourceText`.
+  - Limit constants: `MaxRequirementText = WorkflowFile.MaxRequirements` (50,000), `MaxItemText = 4000` (other kinds),
+    `MaxRequirements = 2000`, `MaxEntries = 10000`.
+  - There is **no pruning**. Test 5 becomes: entry 10,001 is refused, and nothing is deleted.
+  - Test 3 uses a 4,001-char *Decision* (refused) and a 50,001-char *Requirement* (refused).
+- **Task 2**
+  - The sync pairs unmatched old and new items by Jaccard ≥ 0.5 (P1) into `Update`s that keep the ID.
+  - Every requirement is `Status = Assumed`.
+  - Each sync revision stores `SourceText`.
+  - New tests:
+    - "reorder keeps IDs": the same lines in another order make no revision;
+    - "edit keeps ID": changing one word in R2 makes one `Update` of R2 and no `Add`;
+    - "rewrite is a new ID": a completely different line is a `Remove` plus an `Add`;
+    - "extracted is Assumed": every R item has the `Assumed` status;
+    - "original kept": revision 1's `SourceText` equals the first text after redaction, also after later edits.
+  - The 4,001-char refusal becomes a 50,001-char refusal.
+- **Task 3**: new rule and test: a project reset (`Status == Idle`, `Plan == null`, current plan entry not `Outdated`) → `Outdated`.
+- **Task 5**
+  - New test "crash between board and store":
+    - Save the board with task-1 Completed, but not the store (simulate it with a store save that throws once).
+    - The next run's start records `done:task-1` exactly once.
+  - New test "leftover .tmp": a stray `<store>.tmp` is ignored on load and replaced on save.
 
 ## Review Focus
 
