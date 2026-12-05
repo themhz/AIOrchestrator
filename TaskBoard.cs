@@ -122,6 +122,9 @@ public sealed class TaskBoard
     public int Count => tasks.Count;
     public TaskItem? Get(string id) => tasks.Find(t => t.Id == id);
 
+    // The statuses a task can have on the board's columns and in its menus (Proposed tasks are shown in Project, waiting for the approval).
+    public static readonly TaskState[] BoardStates = [TaskState.Pending, TaskState.InProgress, TaskState.InReview, TaskState.Completed, TaskState.Blocked];
+
     public static string StateLabel(TaskState s) => s switch
     {
         TaskState.InProgress => "In Progress",

@@ -15,6 +15,8 @@ public partial class Home
     private MergePreview? projPreview;      // what the approval would merge: the exact commit, the files (sensitive ones flagged) and the diff
     private string? projPreviewError;
     private bool projAckSensitive;          // the person confirmed having read the security-sensitive changes
+    private bool projRejecting;             // the person is writing why the plan goes back to the Architect
+    private string projRejectText = "";
 
     private ProjectInfo? Proj => board?.Project;
 
@@ -30,7 +32,7 @@ public partial class Home
         _ = LoadPreviewAsync();
     }
 
-    private void CloseProject() => (projOpen, projConfirmApprove, projConfirmReset) = (false, false, false);
+    private void CloseProject() => (projOpen, projConfirmApprove, projConfirmReset, projRejecting) = (false, false, false, false);
 
     private async Task RefreshProjectGitAsync()
     {
@@ -78,6 +80,17 @@ public partial class Home
     // Developers that cannot change files: they would "complete" tasks without writing anything.
     private IEnumerable<string> ReadOnlyDevelopers => nodes.Where(n => pjDevs.Contains(n.Id) && n.Agent.Sandbox == SandboxMode.ReadOnly).Select(n => n.Agent.Name);
 
+    // ---- the mode: Waterfall (one task at a time, in the folder) or Parallel (Git worktrees) ----
+
+    private void SetMode(ChangeEventArgs e)
+    {
+        if (running || board is null || !Enum.TryParse<ProjectMode>(e.Value?.ToString(), out var mode) || board.SetMode(mode) is not null) return;
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = (null, false);
+        _ = RefreshProjectGitAsync();
+    }
+
+    private static string ModeText(ProjectMode m) => m == ProjectMode.Waterfall ? "Waterfall – one task at a time, in the folder" : "Parallel – Git worktrees";
+
     // ---- the execution profile (token economy, see ExecutionProfiles.cs) ----
 
     private void SetProfile(ChangeEventArgs e)
@@ -112,10 +125,12 @@ public partial class Home
         if (running) return "Another run is in progress.";
         if (board is null) return wfName is null ? "Save the workflow first: a project belongs to a saved workflow." : "The task board is not available.";
         if (string.IsNullOrWhiteSpace(requirements)) return "Enter the Requirements first (they are the project).";
-        if (workspace is null) return "A project needs a Project Workspace that is a Git repository.";
+        var parallel = board.EffectiveMode == ProjectMode.Parallel;
+        if (workspace is null) return parallel ? "A project needs a Project Workspace that is a Git repository." : "A project needs a Project Workspace.";
         if (WorkspaceBlocker() is { } workspaceProblem) return workspaceProblem;
-        if (projGit is { Problem: { } gitProblem }) return gitProblem;
-        if (projGit is { IsRepo: true, Branch: null }) return "The workspace is on a detached HEAD: check out a branch first.";
+        if (parallel && projGit is { Problem: { } gitProblem }) return gitProblem;
+        if (parallel && projGit is { IsRepo: true, Branch: null }) return "The workspace is on a detached HEAD: check out a branch first.";
+        if (board.Project.Status == ProjectStatus.AwaitingApproval) return "The plan waits for your approval below.";
         if (board.Project.Status == ProjectStatus.Completed) return board.Project.IntegratedCommit is null ? "The project is completed: approve its integration below, or reset it." : "The project is completed and integrated: reset it to start another.";
         return NewDirector().Validate();
     }
@@ -123,6 +138,14 @@ public partial class Home
     private async Task StartProjectAsync()
     {
         if (ProjectBlocker() is not null || board!.Project.Status != ProjectStatus.Idle) return;
+        if (board.EffectiveMode == ProjectMode.Waterfall)
+        {
+            // no Git at all: the work is written into the folder itself, one task at a time
+            if (board.BeginProject() is { } notStarted) { (projNotice, projNoticeIsError) = (notStarted, true); return; }
+            if (!TrySaveBoard()) return;
+            await RunProjectAsync();
+            return;
+        }
         var info = await GitCli.InspectAsync(workspace!);
         if (info.Problem is not null || info.Branch is null) { (projNotice, projNoticeIsError) = (info.Problem ?? "The workspace is on a detached HEAD: check out a branch first.", true); return; }
         if (board.BeginProject(info.Branch, info.Head!) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
@@ -163,6 +186,36 @@ public partial class Home
         });
         foreach (var page in rs.Viewers()) _ = page.LoadPreviewAsync();   // on every page that shows the run (also one opened after it started)
     }
+
+    // ---- the plan approval: nothing reaches the backlog before the person approves the plan ----
+
+    private bool PlanDecisionReady => !running && board is { Project.Status: ProjectStatus.AwaitingApproval } && workspace is not null && WorkspaceBlocker() is null;
+
+    private async Task ApprovePlanAsync()
+    {
+        if (!PlanDecisionReady || board!.ApprovePlan() is { } error) return;
+        projRejecting = false;
+        if (!TrySaveBoard()) return;
+        await RunProjectAsync();
+    }
+
+    private void StartReject() => (projRejecting, projRejectText) = (true, "");
+
+    private async Task RejectPlanAsync()
+    {
+        if (!PlanDecisionReady || string.IsNullOrWhiteSpace(projRejectText)) return;
+        if (board!.RejectPlan(projRejectText) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        (projRejecting, projRejectText) = (false, "");
+        if (!TrySaveBoard()) return;
+        if (board.Project.Status == ProjectStatus.Running) await RunProjectAsync();   // the Architect plans again with the feedback
+    }
+
+    private static string StatusLabel(ProjectStatus s) => s switch
+    {
+        ProjectStatus.NeedsAttention => "Needs attention",
+        ProjectStatus.AwaitingApproval => "Awaiting your approval",
+        _ => s.ToString(),
+    };
 
     private void RequestReset() => projConfirmReset = true;
 
@@ -222,7 +275,7 @@ public partial class Home
     // ---- what the panel shows -----------------------------------------------------------------------------------------------------
 
     private static readonly (ProjectPhase Phase, string Label)[] ProjectPhases =
-        [(ProjectPhase.Architect, "Architect"), (ProjectPhase.Planning, "Project Manager"), (ProjectPhase.Execution, "Tasks"), (ProjectPhase.FinalReview, "Final review")];
+        [(ProjectPhase.Architect, "Architect"), (ProjectPhase.Planning, "Project Manager"), (ProjectPhase.PlanApproval, "Plan approval"), (ProjectPhase.Execution, "Tasks"), (ProjectPhase.FinalReview, "Final review")];
 
     // done | current | stopped | failed | attention | pending (for the phase tracker)
     private string PhaseState(ProjectPhase phase)
@@ -231,7 +284,7 @@ public partial class Home
         if (p is null || p.Status == ProjectStatus.Idle) return "pending";
         if (p.Status == ProjectStatus.Completed || p.Phase == ProjectPhase.Done || p.Phase > phase) return "done";
         if (p.Phase < phase) return "pending";
-        return p.Status switch { ProjectStatus.Running => "current", ProjectStatus.Stopped => "stopped", ProjectStatus.Failed => "failed", _ => "attention" };
+        return p.Status switch { ProjectStatus.Running or ProjectStatus.AwaitingApproval => "current", ProjectStatus.Stopped => "stopped", ProjectStatus.Failed => "failed", _ => "attention" };
     }
 
     private string ApprovalState => Proj switch

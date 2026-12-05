@@ -415,6 +415,19 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .mcp-exfil-warning { margin: 4px 0 8px; color: #e0b04a; }
 .proj-approval button { margin-right: 8px; }
 
+/* Plan approval and the project mode */
+.proj-status-awaitingapproval { color: #58a6ff; }
+.proj-mode-row { margin: 6px 0 2px; }
+.proj-plan-approval { margin: 10px 0; padding: 10px; border: 1px solid #58a6ff; border-radius: 8px; background: rgba(88, 166, 255, .07); }
+.proj-plan-box { margin: 6px 0; font-size: .8rem; }
+.proj-plan-box summary { cursor: pointer; }
+.proj-plan-text { max-height: 260px; overflow: auto; margin: 6px 0; padding: 6px; background: #15181c; border-radius: 6px; font-size: .75rem; white-space: pre-wrap; }
+.proj-proposed { margin: 6px 0; padding-left: 22px; font-size: .82rem; }
+.proj-proposed-task { margin: 4px 0; }
+.proj-proposed-criteria { margin: 2px 0; padding-left: 18px; font-size: .75rem; color: #9aa4b2; }
+.proj-reject-feedback { width: 100%; box-sizing: border-box; margin: 6px 0; }
+.proj-plan-approval button { margin-right: 8px; }
+
 /* Token economy */
 .proj-profile-row { margin: 6px 0 2px; }
 .proj-profile-text { font-size: .75rem; }

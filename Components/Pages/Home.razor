@@ -588,7 +588,14 @@
                 var pj = board.Project;
                 var blocker = ProjectBlocker();
                 var progress = TaskProgress;
-                <p class="mcp-meta proj-intro">The Architect plans from the Requirements, the Project Manager turns the plan into tasks for the Developers, the tasks are built and reviewed in parallel Git worktrees and merged into an integration branch, and the Reviewer checks the integrated application against the Requirements. Your own branch is only changed after you approve it. Nothing is pushed.</p>
+                @if (board.EffectiveMode == ProjectMode.Waterfall)
+                {
+                    <p class="mcp-meta proj-intro">The Architect plans from the Requirements and the Project Manager turns the plan into tasks, which wait for your approval. Once you approve them, the Developers build them one at a time, in the plan's order, directly in the Project Workspace; the Reviewer reviews and tests every task, and finally checks the whole application against the Requirements. No Git is needed.</p>
+                }
+                else
+                {
+                    <p class="mcp-meta proj-intro">The Architect plans from the Requirements, the Project Manager turns the plan into tasks for the Developers, which wait for your approval; the tasks are then built and reviewed in parallel Git worktrees and merged into an integration branch, and the Reviewer checks the integrated application against the Requirements. Your own branch is only changed after you approve it. Nothing is pushed.</p>
+                }
                 <div class="proj-team">
                     <label class="task-inline">Architect
                         <select class="proj-architect" value="@pjArchitect" @onchange="SetArchitect" disabled="@(!TeamEditable)">
@@ -618,6 +625,13 @@
                 {
                     <p class="hint proj-readonly-hint">@string.Join(", ", ReadOnlyDevelopers) @(ReadOnlyDevelopers.Count() == 1 ? "is" : "are") read-only (Agent Settings → Sandbox): they cannot change files, so their tasks will not produce any work.</p>
                 }
+                <div class="task-pm-row proj-mode-row">
+                    <label class="task-inline">Mode
+                        <select class="proj-mode" value="@board.EffectiveMode" @onchange="SetMode" disabled="@(running || pj.Status != ProjectStatus.Idle)">
+                            @foreach (var m in new[] { ProjectMode.Waterfall, ProjectMode.Parallel }) { <option value="@m">@ModeText(m)</option> }
+                        </select>
+                    </label>
+                </div>
                 <div class="task-pm-row proj-profile-row">
                     <label class="task-inline">Profile
                         <select class="proj-profile" value="@pj.Profile" @onchange="SetProfile" disabled="@(running || pj.Status == ProjectStatus.Running)">
@@ -643,14 +657,55 @@
                 {
                     <p class="mcp-meta proj-hint">@blocker</p>
                 }
-                <p class="proj-status">Status: <b class="proj-status-text proj-status-@pj.Status.ToString().ToLowerInvariant()">@(pj.Status == ProjectStatus.NeedsAttention ? "Needs attention" : pj.Status.ToString())</b>@if (pj.Status != ProjectStatus.Idle) { <span class="mcp-meta"> · phase: @pj.Phase</span> }@if (pj.Message is not null) { <span class="mcp-meta proj-message"> — @pj.Message</span> }</p>
+                <p class="proj-status">Status: <b class="proj-status-text proj-status-@pj.Status.ToString().ToLowerInvariant()">@StatusLabel(pj.Status)</b>@if (pj.Status != ProjectStatus.Idle) { <span class="mcp-meta"> · phase: @pj.Phase</span> }@if (pj.Message is not null) { <span class="mcp-meta proj-message"> — @pj.Message</span> }</p>
                 <ol class="proj-phases">
                     @foreach (var (phase, label) in ProjectPhases)
                     {
                         <li class="proj-phase proj-phase-@phase.ToString().ToLowerInvariant()" data-state="@PhaseState(phase)">@label</li>
                     }
-                    <li class="proj-phase proj-phase-approval" data-state="@ApprovalState">Your approval</li>
+                    @if (board.EffectiveMode == ProjectMode.Parallel) { <li class="proj-phase proj-phase-approval" data-state="@ApprovalState">Your approval</li> }
                 </ol>
+                @if (pj.Status == ProjectStatus.AwaitingApproval)
+                {
+                    var proposed = board.Proposed;
+                    <div class="proj-plan-approval">
+                        <p class="proj-await"><b>The plan waits for your approval.</b> Nothing is in the backlog yet and no Developer has started. Approve it to put its @proposed.Count task(s) in Pending and start the work, or send it back with what should change.</p>
+                        @if (pj.FinalRounds > 0 && pj.FinalFeedback is not null)
+                        {
+                            <p class="hint proj-plan-final-feedback">These tasks correct what the final review found: @pj.FinalFeedback</p>
+                        }
+                        <details class="proj-plan-box" open>
+                            <summary>The Architect's plan</summary>
+                            <pre class="proj-plan-text">@pj.Plan</pre>
+                        </details>
+                        <ol class="proj-proposed">
+                            @foreach (var t in proposed)
+                            {
+                                <li class="proj-proposed-task" data-task="@t.Id">
+                                    <b>@t.Title</b> <span class="mcp-meta">@t.Priority · @(nodes.FirstOrDefault(n => n.Id == t.AssignedAgentId)?.Agent.Name ?? t.AssignedAgentId ?? "unassigned")@(t.Dependencies.Count > 0 ? " · after " + string.Join(", ", t.Dependencies.Select(d => board.Get(d)?.Title ?? d)) : "")</span>
+                                    @if (t.Description.Length > 0) { <div class="mcp-meta">@t.Description</div> }
+                                    @if (t.AcceptanceCriteria.Count > 0)
+                                    {
+                                        <ul class="proj-proposed-criteria">@foreach (var c in t.AcceptanceCriteria) { <li>@c</li> }</ul>
+                                    }
+                                </li>
+                            }
+                        </ol>
+                        <div class="task-pm-row">
+                            <button class="proj-approve-plan" @onclick="ApprovePlanAsync" disabled="@(!PlanDecisionReady)">Approve plan</button>
+                            @if (!projRejecting) { <button class="secondary proj-reject-plan" @onclick="StartReject" disabled="@(!PlanDecisionReady)">Reject…</button> }
+                        </div>
+                        @if (projRejecting)
+                        {
+                            <textarea class="proj-reject-feedback" rows="3" placeholder="What should change in the plan?" @bind="projRejectText" @bind:event="oninput"></textarea>
+                            <div class="task-pm-row">
+                                <button class="proj-reject-send" @onclick="RejectPlanAsync" disabled="@(!PlanDecisionReady || string.IsNullOrWhiteSpace(projRejectText))">@(pj.FinalRounds > 0 ? "Reject the corrections" : "Send back to the Architect")</button>
+                                <button class="secondary proj-reject-cancel" @onclick="() => projRejecting = false">Cancel</button>
+                            </div>
+                        }
+                        @if (projNotice is not null && projNoticeIsError) { <p class="hint proj-plan-error">@projNotice</p> }
+                    </div>
+                }
                 <div class="proj-progress">
                     <div class="budget-bar" role="progressbar" aria-valuemin="0" aria-valuemax="@progress.Total" aria-valuenow="@progress.Done"><div class="budget-fill" style="width:@(progress.Total == 0 ? 0 : progress.Done * 100 / progress.Total)%"></div></div>
                     <span class="mcp-meta proj-progress-text">Tasks: @progress.Done of @progress.Total completed@(board.Tasks.Count(t => t.State == TaskState.InProgress) > 0 ? " · " + board.Tasks.Count(t => t.State == TaskState.InProgress) + " in progress" : "")@(board.Tasks.Count(t => t.State == TaskState.InReview) > 0 ? " · " + board.Tasks.Count(t => t.State == TaskState.InReview) + " in review" : "")@(board.Tasks.Count(t => t.State == TaskState.Blocked) > 0 ? " · " + board.Tasks.Count(t => t.State == TaskState.Blocked) + " blocked" : "")@(pj.FinalRounds > 0 ? " · final review corrections: " + pj.FinalRounds : "")</span>
@@ -788,7 +843,7 @@
                     <div>
                         <label>Status</label>
                         <select class="task-status-select" @bind="tfState">
-                            @foreach (var s in Enum.GetValues<TaskState>()) { <option value="@s">@TaskBoard.StateLabel(s)</option> }
+                            @foreach (var s in TaskBoard.BoardStates) { <option value="@s">@TaskBoard.StateLabel(s)</option> }
                         </select>
                     </div>
                     <div>
@@ -834,6 +889,10 @@
             else if (board is not null)
             {
                 <p class="mcp-meta task-board-id" title="@board.Workspace">Workflow '@board.Workflow' · @(board.Workspace is null ? "no Project Workspace" : "workspace " + board.Workspace)</p>
+                @if (board.Proposed.Count is > 0 and var waitingCount)
+                {
+                    <p class="hint task-proposed-notice">A plan with @waitingCount task(s) is waiting for your approval in Project.</p>
+                }
                 @if (WorkspaceNotSaved)
                 {
                     <p class="hint task-unsaved">This board belongs to the workflow together with its Project Workspace, and the workspace shown here is not saved with the workflow yet. Save the workflow, or this board will not be found again when it is loaded.</p>
@@ -903,12 +962,12 @@
                         <p class="mcp-meta task-report @(taskReportIsError ? "task-report-error" : "")">@line</p>
                     }
                 </div>
-                @if (board.Count == 0)
+                @if (board.Tasks.All(t => t.State == TaskState.Proposed))
                 {
                     <p class="mcp-empty task-empty">No tasks yet.</p>
                 }
                 <div class="task-columns">
-                    @foreach (var state in Enum.GetValues<TaskState>())
+                    @foreach (var state in TaskBoard.BoardStates)
                     {
                         var column = board.Tasks.Where(t => t.State == state).ToList();
                         <div class="task-col task-col-@state.ToString().ToLowerInvariant()" data-state="@state">
@@ -949,7 +1008,7 @@
                                     }
                                     <div class="task-card-actions">
                                         <select class="task-move" value="@t.State" @onchange="e => MoveTask(t.Id, e.Value?.ToString())" disabled="@running" title="Change status">
-                                            @foreach (var s in Enum.GetValues<TaskState>()) { <option value="@s">@TaskBoard.StateLabel(s)</option> }
+                                            @foreach (var s in TaskBoard.BoardStates) { <option value="@s">@TaskBoard.StateLabel(s)</option> }
                                         </select>
                                         <button class="secondary task-edit" @onclick="() => EditTask(t)" disabled="@running">Edit</button>
                                         <button class="secondary task-delete" @onclick="() => DeleteTask(t.Id)" disabled="@running">@(taskConfirmDelete == t.Id ? "Confirm?" : "Delete")</button>
