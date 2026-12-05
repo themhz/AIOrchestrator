@@ -21,7 +21,7 @@ using System.Text;
 public sealed record ProjectResult(ProjectStatus Status, string? Message);
 
 public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string, Agent> agents, string requirements, string workspace, string workflow, Action<TaskBoard> save, Agent? projectManager = null,
-                             Func<CancellationToken, Task<IReadOnlyList<ModelOption>>>? listModels = null)
+                             Func<CancellationToken, Task<IReadOnlyList<ModelOption>>>? listModels = null, ProjectMemoryStore? memoryStore = null)
 {
     public const int MaxFinalRounds = 2;
 
@@ -99,6 +99,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     public async Task<ProjectResult> RunAsync(StepCallbacks cb, ExecutionRecorder recorder, AgentSessions sessions, PauseControl? pause, CancellationToken ct)
     {
         var p = board.Project;
+        ProjectMemory? memory = null;   // loaded below, after the checks (see Save)
         if (p.Status != ProjectStatus.Running) throw new InvalidOperationException("The project is not started.");
         if (Validate() is { } invalid) throw new InvalidOperationException(invalid);
         // every run is recorded and added to the tokens and cost of its phase (and task)
@@ -114,13 +115,32 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return await End(ProjectStatus.Stopped, "Stopped by the user."); }
             catch (Exception) { models = null; } // no list: every agent keeps its own effort (nothing is guessed)
         }
-        async Task Save() { save(board); if (cb.Changed is not null) await cb.Changed(); }
+        // the project memory (when kept): the board is saved first, then what it shows is observed into the memory (idempotent, so a lost write
+        // between the two is caught up by the next save or run)
+        async Task Save()
+        {
+            save(board);
+            if (memory is not null && memory.Observe(board)) memoryStore!.Save(memory);
+            if (cb.Changed is not null) await cb.Changed();
+        }
         async Task<ProjectResult> End(ProjectStatus status, string? message)
         {
             (p.Status, p.Message) = (status, ExecutionStore.Clean(message));   // (errors can quote what an agent wrote)
             if (status == ProjectStatus.Completed) (p.Phase, p.CompletedAt) = (ProjectPhase.Done, DateTime.UtcNow);
             await Save();
             return new ProjectResult(status, message);
+        }
+        if (memoryStore is not null)
+        {
+            // every (re)start: the Requirements as they are now (a revision only when they changed), then what the board already shows
+            // (this is also how a project of the previous version gets its memory). A damaged memory file is never replaced: the run stops.
+            ProjectMemory loaded;
+            try { loaded = memoryStore.Load(workflow, board.Workspace); }
+            catch (InvalidDataException ex) { return await End(ProjectStatus.Failed, ex.Message); }
+            if (loaded.SyncRequirements(requirements, "user") is { } refused) return await End(ProjectStatus.Failed, "The Requirements could not be recorded in the project memory: " + refused);
+            loaded.Observe(board);
+            memoryStore.Save(loaded);
+            memory = loaded;
         }
         var devs = p.DeveloperIds.Select(id => (id, agents[id].Name, agents[id].Instructions)).ToList();
         var devSet = p.DeveloperIds.ToHashSet();

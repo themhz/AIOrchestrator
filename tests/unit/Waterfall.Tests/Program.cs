@@ -23,7 +23,8 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
 
 // The team: the Architect answers "PLAN #n", the Developer writes task-N.txt into the folder it runs in, the Reviewer answers with <review> (task reviews) or
 // <final> (the final review). The Project Manager answers with <pm>.
-(ProjectDirector Dir, TaskBoard Board, string Folder) Team(Func<string, string>? review = null, Func<string, string>? final = null, Func<string, string>? pm = null, TaskBoard? board = null, string? folder = null)
+(ProjectDirector Dir, TaskBoard Board, string Folder) Team(Func<string, string>? review = null, Func<string, string>? final = null, Func<string, string>? pm = null, TaskBoard? board = null, string? folder = null,
+                                                       ProjectMemoryStore? memory = null, string requirements = "Build the shop")
 {
     folder ??= NewFolder();
     if (board is null)
@@ -45,7 +46,7 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
             calls, Enter, Leave, SandboxMode.WorkspaceWrite),
     };
     var manager = new PmFake(pm ?? (_ => twoTasks), calls);
-    return (new ProjectDirector(board, agents, "Build the shop", folder, "flow", _ => { }, manager), board, folder);
+    return (new ProjectDirector(board, agents, requirements, folder, "flow", _ => { }, manager, memoryStore: memory), board, folder);
 }
 Task<ProjectResult> Run(ProjectDirector dir) => dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("flow", "Build the shop"), new AgentSessions(), null, CancellationToken.None);
 void Reset() { calls.Clear(); active = maxActive = 0; }
@@ -209,6 +210,76 @@ try
         board.ApprovePlan();
         Check(board.ApprovalBlocker is null && runner.Validate() is null, "after the approval both are free");
     }
+
+    ProjectMemoryEntry? Last(ProjectMemory m, string key) => m.Entries.LastOrDefault(e => e.Key == key);
+
+    Console.WriteLine("16. a full waterfall project fills the project memory");
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory16"));
+        var (dir, board, folder) = Team(memory: store);
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var r = await Run(dir);
+        var m = store.Load("flow", folder);
+        Check(r.Status == ProjectStatus.Completed && m.Revisions.Count == 1 && m.Blueprint.Single() is { Id: "R1", Text: "Build the shop", Status: MemoryStatus.Assumed },
+              "revision 1 holds the requirements as R1, Assumed (extracted, not verified)");
+        Check(Last(m, "plan") is { Status: MemoryStatus.Verified, Text: "PLAN #1" } && Last(m, "done:task-1") is { Status: MemoryStatus.Verified } && Last(m, "done:task-2") is { Status: MemoryStatus.Verified },
+              "the approved plan and both completed tasks are Verified");
+        Check(m.Entries.Count(e => e.Text == "Project completed") == 1, "one Project completed entry");
+        Check(!Directory.EnumerateFiles(folder, "*.json", SearchOption.AllDirectories).Any(), "nothing of it is in the project folder");
+    }
+
+    Console.WriteLine("17. a requirements change between runs is one revision");
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory17"));
+        var (dir, board, folder) = Team(final: _ => "{\"approved\": false, \"feedback\": \"checkout is missing\"}", memory: store);
+        board.BeginProject(); await Run(dir); board.ApprovePlan(); await Run(dir);
+        var (dir2, _, _) = Team(final: _ => "{\"approved\": false, \"feedback\": \"still missing\"}", board: board, folder: folder, memory: store, requirements: "Build the shop\n\nAdd a cart");
+        board.ResumeProject(); await Run(dir2);
+        var m = store.Load("flow", folder);
+        Check(m.Revisions.Count == 2 && m.Revisions[1].Reason == "Requirements changed" && m.Blueprint.Select(i => i.Id).SequenceEqual(["R1", "R2"]), "exactly one new revision, R1 kept and R2 added");
+        Check(m.Entries.Count(e => e.Key.StartsWith("final:")) == 2, "each final review's problems are a known issue");
+    }
+
+    Console.WriteLine("18. migration, a damaged store, and a lost store write");
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory18"));
+        var (dir, board, folder) = Team(memory: store);
+        board.BeginProject();
+        board.Add(new TaskInput("Old step", "", TaskPriority.Medium, ["works"], [], "agent-2", TaskState.Pending), all, out _);
+        board.Add(new TaskInput("Next step", "", TaskPriority.Medium, ["works"], [], "agent-2", TaskState.Pending), all, out _);
+        board.Get("task-1")!.State = TaskState.Completed;
+        (board.Project.Plan, board.Project.PlanningDone, board.Project.Phase) = ("OLD PLAN", true, ProjectPhase.Execution);   // a project of the previous version, half done
+        var r = await Run(dir);
+        var m = store.Load("flow", folder);
+        Check(r.Status == ProjectStatus.Completed && m.Blueprint.Single().Id == "R1" && Last(m, "plan") is { Status: MemoryStatus.Verified, Text: "OLD PLAN" } && Last(m, "done:task-1") is { Status: MemoryStatus.Verified },
+              "an old project gets its memory on its first run: R1, its (approved) plan, its completed task");
+
+        Reset();
+        var damaged = new ProjectMemoryStore(Path.Combine(temp, "memory18b"));
+        var (dir2, board2, folder2) = Team(memory: damaged);
+        var path = damaged.PathOf("flow", folder2);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "{");
+        board2.BeginProject();
+        var bad = await Run(dir2);
+        Check(bad.Status == ProjectStatus.Failed && bad.Message!.Contains("damaged") && File.ReadAllText(path) == "{" && Names().Count == 0, "damaged store fails the run, before any agent, and is not overwritten: " + bad.Message);
+
+        Reset();
+        var lossy = new LossyStore(Path.Combine(temp, "memory18c"));
+        var (dir3, board3, folder3) = Team(final: _ => "{\"approved\": false, \"feedback\": \"not yet\"}", memory: lossy);
+        board3.BeginProject(); await Run(dir3); board3.ApprovePlan();
+        lossy.Lose = true;                                            // the board is saved, the store's writes are lost (a crash between the two)
+        await Run(dir3);
+        Check(board3.Tasks.All(t => t.State == TaskState.Completed) && Last(lossy.Load("flow", folder3), "done:task-1") is null, "the board has the completed tasks, the store does not");
+        lossy.Lose = false;
+        var (dir4, _, _) = Team(final: _ => "{\"approved\": false, \"feedback\": \"not yet\"}", board: board3, folder: folder3, memory: lossy);
+        board3.ResumeProject(); await Run(dir4);
+        var caught = lossy.Load("flow", folder3);
+        Check(caught.Entries.Count(e => e.Key == "done:task-1") == 1 && caught.Entries.Count(e => e.Key == "done:task-2") == 1, "crash between board and store: the next run records them, exactly once");
+    }
 }
 finally
 {
@@ -219,6 +290,13 @@ Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
 
 record Call(string Agent, string Workspace, string Task, string Prompt, SandboxMode Sandbox);
+
+// A store whose writes can be lost: what a crash between the board's save and the store's save leaves behind.
+sealed class LossyStore(string root) : ProjectMemoryStore(root)
+{
+    public bool Lose { get; set; }
+    public override void Save(ProjectMemory memory) { if (!Lose) base.Save(memory); }
+}
 
 // A fake agent that never starts Codex: it "works" by calling <work>(the folder it runs in, its prompt) and logs where it ran, what it was asked and with which sandbox.
 sealed class Fake(string name, Func<string, string, string> work, List<Call> calls, Action enter, Action leave, SandboxMode sandbox)
