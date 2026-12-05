@@ -264,6 +264,78 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
     }
 
 
+    // ---- what the board shows, recorded (deterministic and idempotent: the key of an entry says what it stands for) ----
+
+    // Turns the board's facts into entries: the plan (Proposed while it waits, Verified once the person approved it, Outdated when it is
+    // rejected, replaced or the project is reset), completed tasks, blocked tasks and the final review's problems (known issues), and the
+    // completion of the project. Facts that no longer hold become Outdated; nothing is deleted. The board is the authority: observing it
+    // again after a crash between the two saves records what was missed, and never twice. True when anything changed.
+    public bool Observe(TaskBoard board)
+    {
+        lock (gate)
+        {
+            var changed = false;
+            ProjectMemoryEntry? Latest(string key) => entries.FindLast(e => e.Key == key);
+            void Add(MemoryLayer layer, MemoryStatus status, string text, string key, string? task = null)
+            {
+                if (Remember(layer, status, text, "app", key, task) is { } error) throw new InvalidOperationException(error);
+                changed = true;
+            }
+            void Mark(ProjectMemoryEntry e, MemoryStatus status, string by)
+            {
+                if (e.Status == status) return;
+                SetStatus(e.Id, status, by);
+                changed = true;
+            }
+
+            var p = board.Project;
+            var plan = Latest("plan");
+            var executing = p.Phase is ProjectPhase.Execution or ProjectPhase.FinalReview or ProjectPhase.Done;
+            if (p.Plan is { } planText && !string.IsNullOrWhiteSpace(planText))
+            {
+                if (plan is null || plan.Status == MemoryStatus.Outdated || plan.Text != StoredText(planText))
+                {
+                    if (plan is not null) Mark(plan, MemoryStatus.Outdated, "app");
+                    Add(MemoryLayer.Architecture, executing ? MemoryStatus.Verified : MemoryStatus.Proposed, planText, "plan");
+                }
+                else if (executing && plan.Status == MemoryStatus.Proposed) Mark(plan, MemoryStatus.Verified, "user");
+            }
+            else if (plan is not null && plan.Status != MemoryStatus.Outdated && (p.Status == ProjectStatus.Idle || p.PlanFeedback is not null && plan.Status == MemoryStatus.Proposed))
+                Mark(plan, MemoryStatus.Outdated, "user");   // sent back, or the project was reset
+
+            var tasks = board.Tasks.ToDictionary(t => t.Id);
+            foreach (var (state, prefix) in new[] { (TaskState.Completed, "done:"), (TaskState.Blocked, "blocked:") })
+            {
+                foreach (var t in tasks.Values.Where(t => t.State == state))
+                    if (Latest(prefix + t.Id) is not { Status: not MemoryStatus.Outdated })
+                        Add(state == TaskState.Completed ? MemoryLayer.Task : MemoryLayer.Knowledge, MemoryStatus.Verified,
+                            state == TaskState.Completed ? $"{t.Id} completed (approved by the Reviewer): {t.Title}" : $"{t.Id} is Blocked: {t.Note ?? "no reason given."}", prefix + t.Id, t.Id);
+                foreach (var e in entries.Where(e => e.Key.StartsWith(prefix, StringComparison.Ordinal) && e.Status != MemoryStatus.Outdated).ToList())
+                    if (!tasks.TryGetValue(e.Key[prefix.Length..], out var t) || t.State != state) Mark(e, MemoryStatus.Outdated, "app");
+            }
+
+            if (p.Status == ProjectStatus.NeedsAttention && !string.IsNullOrWhiteSpace(p.FinalFeedback))
+            {
+                var key = "final:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(p.FinalFeedback)))[..12].ToLowerInvariant();
+                if (Latest(key) is null) Add(MemoryLayer.Knowledge, MemoryStatus.Verified, "Final review found problems: " + p.FinalFeedback, key);
+            }
+            if (p.Status == ProjectStatus.Completed)
+            {
+                foreach (var e in entries.Where(e => e.Key.StartsWith("final:", StringComparison.Ordinal) && e.Status != MemoryStatus.Outdated).ToList()) Mark(e, MemoryStatus.Outdated, "app");
+                if (p.CompletedAt is { } at && Latest("completed:" + at.ToUniversalTime().ToString("O")) is null)
+                    Add(MemoryLayer.ProjectState, MemoryStatus.Verified, "Project completed", "completed:" + at.ToUniversalTime().ToString("O"));
+            }
+            return changed;
+        }
+    }
+
+    // The text as an entry stores it (redacted, trimmed, cut), to compare with what is stored.
+    private static string StoredText(string text)
+    {
+        var clean = Redaction.Redact(text).Trim();
+        return clean.Length > MaxEntryText ? clean[..MaxEntryText] + CutMark : clean;
+    }
+
     // ---- the memory: entries are added and change status; nothing is deleted ----
 
     public string? Remember(MemoryLayer layer, MemoryStatus status, string text, string source, string key, string? taskId = null,
@@ -272,8 +344,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         lock (gate)
         {
             var now = DateTime.UtcNow;
-            var clean = Redaction.Redact(text ?? "").Trim();
-            if (clean.Length > MaxEntryText) clean = clean[..MaxEntryText] + CutMark;
+            var clean = StoredText(text ?? "");
             var entry = new ProjectMemoryEntry { Id = "E" + nextEntry, Layer = layer, Status = status, Text = clean, Source = source, TaskId = taskId, Refs = [.. refs ?? []], Files = [.. files ?? []],
                                           Key = key, CreatedAt = now, UpdatedAt = now };
             if (EntryProblem(entry, used) is { } error) return error;

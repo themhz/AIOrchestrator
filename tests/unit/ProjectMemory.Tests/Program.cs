@@ -166,6 +166,84 @@ try
         m.SyncRequirements(secret, "user");
         Check(m.Revisions.Count == 1, "redacted requirement is stable: the same text makes no new revision");
     }
+
+    var agents = new HashSet<string> { "agent-1", "agent-2", "agent-3" };
+    TaskBoard NewBoard()
+    {
+        var b = new TaskBoard("wf", null);
+        b.SetTeam("agent-1", ["agent-2"], "agent-3", agents);
+        b.Add(new TaskInput("Catalog page", "", TaskPriority.Medium, ["shows products"], [], "agent-2", TaskState.Pending), agents, out _);
+        b.Add(new TaskInput("Checkout", "", TaskPriority.Medium, ["pays"], [], "agent-2", TaskState.Pending), agents, out _);
+        return b;
+    }
+    ProjectMemoryEntry? ByKey(ProjectMemory m, string key) => m.Entries.LastOrDefault(e => e.Key == key);
+
+    Console.WriteLine("12. plan lifecycle");
+    {
+        var (b, m) = (NewBoard(), new ProjectMemory("wf", null));
+        (b.Project.Status, b.Project.Phase, b.Project.Plan) = (ProjectStatus.AwaitingApproval, ProjectPhase.PlanApproval, "PLAN A");
+        Check(m.Observe(b) && ByKey(m, "plan") is { Layer: MemoryLayer.Architecture, Status: MemoryStatus.Proposed, Text: "PLAN A" }, "a plan waiting for approval is Proposed");
+        (b.Project.Status, b.Project.Phase) = (ProjectStatus.Running, ProjectPhase.Execution);
+        m.Observe(b);
+        Check(ByKey(m, "plan") is { Status: MemoryStatus.Verified, StatusBy: "user" } && m.Entries.Count(e => e.Key == "plan") == 1, "once executing, the same entry is Verified (approved by the person)");
+        b.Project.Plan = "PLAN B";
+        m.Observe(b);
+        var plans = m.Entries.Where(e => e.Key == "plan").ToList();
+        Check(plans.Count == 2 && plans[0].Status == MemoryStatus.Outdated && plans[1] is { Status: MemoryStatus.Verified, Text: "PLAN B" }, "a new plan text makes the old one Outdated");
+
+        var (b2, m2) = (NewBoard(), new ProjectMemory("wf", null));
+        (b2.Project.Status, b2.Project.Phase, b2.Project.Plan) = (ProjectStatus.AwaitingApproval, ProjectPhase.PlanApproval, "PLAN X");
+        m2.Observe(b2);
+        (b2.Project.Status, b2.Project.Phase, b2.Project.Plan, b2.Project.PlanFeedback) = (ProjectStatus.Running, ProjectPhase.Architect, null, "smaller");
+        m2.Observe(b2);
+        Check(ByKey(m2, "plan") is { Status: MemoryStatus.Outdated, StatusBy: "user" }, "a rejected plan is Outdated");
+
+        var (b3, m3) = (NewBoard(), new ProjectMemory("wf", null));
+        (b3.Project.Status, b3.Project.Phase, b3.Project.Plan) = (ProjectStatus.Running, ProjectPhase.Execution, "PLAN R");
+        m3.Observe(b3);
+        b3.ResetProject();
+        m3.Observe(b3);
+        Check(ByKey(m3, "plan") is { Status: MemoryStatus.Outdated }, "a reset project's plan is Outdated");
+    }
+
+    Console.WriteLine("13. tasks");
+    {
+        var (b, m) = (NewBoard(), new ProjectMemory("wf", null));
+        b.Get("task-1")!.State = TaskState.Completed;
+        m.Observe(b);
+        Check(ByKey(m, "done:task-1") is { Layer: MemoryLayer.Task, Status: MemoryStatus.Verified, TaskId: "task-1", Text: "task-1 completed (approved by the Reviewer): Catalog page" }, "a Completed task is a Verified task entry");
+        b.Get("task-1")!.State = TaskState.Pending;
+        m.Observe(b);
+        Check(ByKey(m, "done:task-1") is { Status: MemoryStatus.Outdated }, "un-completed task: its entry is Outdated");
+        b.Get("task-1")!.State = TaskState.Completed;
+        m.Observe(b);
+        Check(m.Entries.Count(e => e.Key == "done:task-1") == 2 && ByKey(m, "done:task-1") is { Status: MemoryStatus.Verified }, "completed again: a new Verified entry (the old one stays Outdated)");
+        b.Delete("task-1", out _);
+        Check(m.Observe(b) && ByKey(m, "done:task-1") is { Status: MemoryStatus.Outdated }, "a deleted task's entry is Outdated");
+        (b.Get("task-2")!.State, b.Get("task-2")!.Note) = (TaskState.Blocked, "sent back 3 times");
+        m.Observe(b);
+        Check(ByKey(m, "blocked:task-2") is { Layer: MemoryLayer.Knowledge, Status: MemoryStatus.Verified, Text: "task-2 is Blocked: sent back 3 times" }, "a Blocked task is a known issue");
+        b.Get("task-2")!.State = TaskState.Pending;
+        m.Observe(b);
+        Check(ByKey(m, "blocked:task-2") is { Status: MemoryStatus.Outdated }, "back to Pending: the issue is Outdated");
+    }
+
+    Console.WriteLine("14. idempotent, and the project's own facts");
+    {
+        var (b, m) = (NewBoard(), new ProjectMemory("wf", null));
+        b.Get("task-1")!.State = TaskState.Completed;
+        (b.Project.Status, b.Project.Phase, b.Project.Plan) = (ProjectStatus.Running, ProjectPhase.Execution, "PLAN");
+        Check(m.Observe(b), "the first observe records");
+        var count = m.Entries.Count;
+        Check(!m.Observe(b) && m.Entries.Count == count, "the second changes nothing");
+        (b.Project.Status, b.Project.FinalFeedback) = (ProjectStatus.NeedsAttention, "checkout is missing");
+        m.Observe(b); m.Observe(b);
+        Check(m.Entries.Count(e => e.Key.StartsWith("final:")) == 1 && m.Entries.Single(e => e.Key.StartsWith("final:")) is { Layer: MemoryLayer.Knowledge, Text: "Final review found problems: checkout is missing" },
+              "a final review's problems are one known issue");
+        (b.Project.Status, b.Project.Phase, b.Project.CompletedAt, b.Project.FinalFeedback) = (ProjectStatus.Completed, ProjectPhase.Done, new DateTime(2026, 12, 5, 10, 0, 0, DateTimeKind.Utc), null);
+        m.Observe(b); m.Observe(b);
+        Check(m.Entries.Count(e => e.Layer == MemoryLayer.ProjectState && e.Text == "Project completed") == 1, "a completed project is one ProjectState entry");
+    }
 }
 finally
 {
