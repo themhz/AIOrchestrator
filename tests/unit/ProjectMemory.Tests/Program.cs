@@ -244,6 +244,50 @@ try
         m.Observe(b); m.Observe(b);
         Check(m.Entries.Count(e => e.Layer == MemoryLayer.ProjectState && e.Text == "Project completed") == 1, "a completed project is one ProjectState entry");
     }
+
+    Console.WriteLine("15. the store: save and load");
+    {
+        var store = new ProjectMemoryStore(Path.Combine(temp, "own"));
+        var ws = Path.Combine(temp, "workspace");
+        Check(store.Load("shop", ws) is { Revisions.Count: 0, Entries.Count: 0 }, "no file: an empty memory");
+        var m = store.Load("shop", ws);
+        m.SyncRequirements("- a\n- b", "user");
+        m.Remember(MemoryLayer.Knowledge, MemoryStatus.Assumed, "note", "app", "n");
+        store.Save(m);
+        var path = store.PathOf("shop", ws);
+        Check(path == Path.Combine(temp, "own", "shop", "project", TaskStore.KeyOf(ws) + ".json") && File.Exists(path), "one file per project, in the workflow's project folder: " + path);
+        Check(store.Load("shop", ws).ToJson() == m.ToJson(), "it loads back as saved");
+        Check(!Directory.Exists(ws) || !Directory.EnumerateFiles(ws, "*", SearchOption.AllDirectories).Any(), "nothing is written in the workspace");
+        try { store.PathOf("..\\evil", ws); Check(false, "a bad workflow name is refused"); }
+        catch (ArgumentException) { Check(true, "a bad workflow name is refused"); }
+
+        Console.WriteLine("16. a damaged file is refused and never overwritten");
+        File.WriteAllText(path, "{ not json");
+        try { store.Load("shop", ws); Check(false, "a damaged file is refused"); }
+        catch (InvalidDataException ex) { Check(ex.Message.Contains("damaged") && ex.Message.Contains(path), "a damaged file is refused, naming the file: " + ex.Message); }
+        Check(File.ReadAllText(path) == "{ not json", "its bytes are unchanged");
+        File.WriteAllText(path, m.ToJson());
+        File.WriteAllText(path + ".tmp", "half a write");
+        Check(store.Load("shop", ws).ToJson() == m.ToJson(), "a leftover .tmp of an interrupted write is ignored");
+        store.Save(m);
+        Check(store.Load("shop", ws).ToJson() == m.ToJson(), "and the next save goes through");
+    }
+
+    Console.WriteLine("17. the board listing ignores the store; deleting the workflow removes it");
+    {
+        var board = NewBoard();
+        TaskStore.Save(board);
+        var m = ProjectMemoryStore.Default.Load("wf", null);
+        m.SyncRequirements("- a", "user");
+        ProjectMemoryStore.Default.Save(m);
+        var path = ProjectMemoryStore.Default.PathOf("wf", null);
+        var bytes = File.ReadAllBytes(path);
+        Check(TaskStore.CountTasks("wf") == 2, "CountTasks counts only the board's tasks");
+        TaskStore.UnassignMissingAgents("wf", ["agent-1"]);
+        Check(File.ReadAllBytes(path).SequenceEqual(bytes), "UnassignMissingAgents never touches the store");
+        TaskStore.DeleteWorkflow("wf");
+        Check(!File.Exists(path), "DeleteWorkflow removes the store with the board");
+    }
 }
 finally
 {
