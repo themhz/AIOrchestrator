@@ -209,6 +209,61 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         return null;
     }
 
+    // ---- requirements: captured from the Requirements text (deterministic), with stable IDs ----
+
+    public const double SameRequirement = 0.5;   // word-set similarity from which an edited line is the same requirement (an update keeps its ID)
+
+    // Brings the blueprint's requirements in line with the Requirements text: unchanged items (whitespace, bullet style and order do not count)
+    // keep their IDs, edited ones are paired with their old item by word similarity and keep its ID, the rest are added or removed. One revision,
+    // only when something changed. Extracted requirements are Assumed: the split is the app's reading, not a confirmed meaning. null = done.
+    public string? SyncRequirements(string requirementsText, string author)
+    {
+        lock (gate)
+        {
+            var source = Redaction.Redact(requirementsText ?? "");
+            var parts = RequirementText.Split(source);
+            if (parts.FirstOrDefault(p => p.Text.Length > MaxRequirementText) is { Text: not null } longOne)
+                return $"Requirement starting on line {longOne.Line} is longer than {MaxRequirementText} characters: split it.";
+            var wanted = parts.DistinctBy(p => RequirementText.Normalize(p.Text)).ToList();
+            var current = active.Values.Where(i => i.Kind == BlueprintKind.Requirement).OrderBy(i => Number(i.Id)).ToList();
+
+            var keptOld = new HashSet<string>();
+            var unmatched = new List<(string Text, int Position)>();
+            for (var i = 0; i < wanted.Count; i++)
+            {
+                var norm = RequirementText.Normalize(wanted[i].Text);
+                if (current.FirstOrDefault(o => !keptOld.Contains(o.Id) && RequirementText.Normalize(o.Text) == norm) is { } same) keptOld.Add(same.Id);
+                else unmatched.Add((wanted[i].Text, i));
+            }
+            var leftOld = current.Where(o => !keptOld.Contains(o.Id)).ToList();
+            // edited lines: the most similar pairs first (ties: the lower ID, then the earlier line)
+            var pairs = (from o in leftOld from n in unmatched let sim = RequirementText.Similarity(o.Text, n.Text) where sim >= SameRequirement
+                         orderby sim descending, Number(o.Id), n.Position select (o, n)).ToList();
+            var changes = new List<BlueprintChange>();
+            var (pairedOld, pairedNew) = (new HashSet<string>(), new HashSet<int>());
+            foreach (var (o, n) in pairs)
+            {
+                if (pairedOld.Contains(o.Id) || pairedNew.Contains(n.Position)) continue;
+                pairedOld.Add(o.Id);
+                pairedNew.Add(n.Position);
+                changes.Add(new BlueprintChange { Op = ChangeOp.Update, Kind = BlueprintKind.Requirement, Id = o.Id, Text = n.Text, Essential = true, Status = MemoryStatus.Assumed, Files = o.Files, Refs = o.Refs });
+            }
+            var next = Number(NextIdLocked(BlueprintKind.Requirement, used));
+            foreach (var n in unmatched.Where(n => !pairedNew.Contains(n.Position)))
+                changes.Add(new BlueprintChange { Op = ChangeOp.Add, Kind = BlueprintKind.Requirement, Id = "R" + next++, Text = n.Text, Essential = true, Status = MemoryStatus.Assumed });
+            foreach (var o in leftOld.Where(o => !pairedOld.Contains(o.Id)))
+                changes.Add(new BlueprintChange { Op = ChangeOp.Remove, Kind = BlueprintKind.Requirement, Id = o.Id });
+            if (changes.Count == 0) return null;
+            var first = !used.Any(id => id[0] == 'R');
+            if (revisions.Count >= MaxRevisions) return $"The blueprint has {MaxRevisions} revisions: no more can be added.";
+            var (revision, error) = Prepare(revisions.Count + 1, DateTime.UtcNow, author, first ? "Requirements captured" : "Requirements changed", changes, source, active, used);
+            if (error is not null) return error;
+            Apply(revision!);
+            return null;
+        }
+    }
+
+
     // ---- the memory: entries are added and change status; nothing is deleted ----
 
     public string? Remember(MemoryLayer layer, MemoryStatus status, string text, string source, string key, string? taskId = null,
