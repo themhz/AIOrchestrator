@@ -819,6 +819,38 @@
                 {
                     <p class="@(projNoticeIsError ? "hint" : "mcp-meta") proj-notice">@projNotice</p>
                 }
+                @if (projMemoryError is not null)
+                {
+                    <p class="hint proj-memory-error">@projMemoryError</p>
+                }
+                else if (projMemory is { } mem && (mem.Revisions.Count > 0 || mem.Entries.Count > 0))
+                {
+                    var reqs = mem.Blueprint.Where(i => i.Kind == BlueprintKind.Requirement).ToList();
+                    <details class="proj-memory">
+                        <summary>Blueprint and memory — revision @mem.Revisions.Count · @reqs.Count requirements · @mem.Entries.Count entries</summary>
+                        <p class="mcp-meta">Kept by the app, read-only here. Requirements read from the Requirements text are <i>Assumed</i> until they are confirmed.</p>
+                        <ul class="proj-reqs">
+                            @foreach (var r in reqs)
+                            {
+                                <li class="proj-req"><b>@r.Id</b> @r.Text <span class="proj-entry-status status-@r.Status.ToString().ToLowerInvariant()">@r.Status</span></li>
+                            }
+                        </ul>
+                        @foreach (var layer in Enum.GetValues<MemoryLayer>())
+                        {
+                            var inLayer = mem.Entries.Where(e => e.Layer == layer).ToList();
+                            if (inLayer.Count == 0) continue;
+                            <div class="proj-layer" data-layer="@layer">
+                                <h4>@layer</h4>
+                                <ul>
+                                    @foreach (var e in inLayer)
+                                    {
+                                        <li class="proj-entry"><span class="proj-entry-status status-@e.Status.ToString().ToLowerInvariant()">@e.Status</span> <span class="proj-entry-text">@e.Text</span></li>
+                                    }
+                                </ul>
+                            </div>
+                        }
+                    </details>
+                }
                 <p class="mcp-meta">History, usage and cost: one Execution History record per project. The Task Board shows every task with its branch, worktree and integration status.</p>
             }
         </div>

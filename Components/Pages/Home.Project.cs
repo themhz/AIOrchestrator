@@ -19,6 +19,8 @@ public partial class Home
     private string projRejectText = "";
 
     private ProjectInfo? Proj => board?.Project;
+    private ProjectMemory? projMemory;                 // the project memory, as last read (read-only here: only the project's run writes it)
+    private string? projMemoryError;                   // why it cannot be read (a damaged file: the project cannot run until it is fixed or deleted)
 
     private void OpenProject()
     {
@@ -26,6 +28,7 @@ public partial class Home
         (projNotice, projNoticeIsError, projConfirmApprove, projConfirmReset, projPreview, projPreviewError, projGit) = (null, false, false, false, null, null, null);
         LoadBoard();
         if (board is not null) (pjArchitect, pjReviewer, pjDevs) = (board.Project.ArchitectId ?? "", board.ReviewerAgentId ?? "", [.. board.Project.DeveloperIds]);
+        LoadProjectMemory();
         // a project that was interrupted by a restart: its execution (usage, costs, budget) is shown again at once
         if (!running && taskCtx is null && TryRestoreExecution() is { } restored) UseBudget(restored.Recorder);
         _ = RefreshProjectGitAsync();
@@ -56,7 +59,14 @@ public partial class Home
         await InvokeAsync(StateHasChanged);
     }
 
-    private ProjectDirector NewDirector() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save);
+    private ProjectDirector NewDirector() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save, memoryStore: ProjectMemoryStore.Default);
+
+    private void LoadProjectMemory()
+    {
+        if (board is null || wfName is null) { (projMemory, projMemoryError) = (null, null); return; }
+        try { (projMemory, projMemoryError) = (ProjectMemoryStore.Default.Load(wfName, board.Workspace), null); }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or ArgumentException) { (projMemory, projMemoryError) = (null, ex.Message); }
+    }
 
     // ---- the team -----------------------------------------------------------------------------------------------------------------------
 
@@ -130,6 +140,7 @@ public partial class Home
         if (WorkspaceBlocker() is { } workspaceProblem) return workspaceProblem;
         if (parallel && projGit is { Problem: { } gitProblem }) return gitProblem;
         if (parallel && projGit is { IsRepo: true, Branch: null }) return "The workspace is on a detached HEAD: check out a branch first.";
+        if (projMemoryError is not null) return projMemoryError;
         if (board.Project.Status == ProjectStatus.AwaitingApproval) return "The plan waits for your approval below.";
         if (board.Project.Status == ProjectStatus.Completed) return board.Project.IntegratedCommit is null ? "The project is completed: approve its integration below, or reset it." : "The project is completed and integrated: reset it to start another.";
         return NewDirector().Validate();
@@ -184,7 +195,11 @@ public partial class Home
             var report = new List<string> { $"Project {result.Status}." + (result.Message is null ? "" : " " + result.Message) };
             return new ExecutionOutcome(report, result.Status is ProjectStatus.Failed or ProjectStatus.NeedsAttention ? result.Message : null);
         });
-        foreach (var page in rs.Viewers()) _ = page.LoadPreviewAsync();   // on every page that shows the run (also one opened after it started)
+        foreach (var page in rs.Viewers())   // on every page that shows the run (also one opened after it started)
+        {
+            _ = page.InvokeAsync(() => { page.LoadProjectMemory(); page.StateHasChanged(); });
+            _ = page.LoadPreviewAsync();
+        }
     }
 
     // ---- the plan approval: nothing reaches the backlog before the person approves the plan ----

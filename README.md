@@ -118,6 +118,13 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   no Developer has started. **Approve plan** puts the tasks in Pending and starts the work; **Reject…** sends the plan back to the Architect with your feedback
   (it gets the rejected plan too) and a new proposal replaces the old one - at most 3 times, the 4th rejection ends as Needs attention. The corrections a
   Parallel final review asks for wait for your approval too (rejecting them ends as Needs attention). A plan waiting for approval survives a restart.
+- **Project memory** (both modes): the app keeps one record per project in its own data folder (never in the workspace, never written by an agent).
+  The **Blueprint** is versioned: every change is a numbered revision that is never rewritten. The requirements are read from the Requirements text,
+  one per bullet, paragraph or heading, and keep stable IDs (R1, R2 …) across edits and reordering. Extracted requirements are *Assumed* until they
+  are confirmed, and the original text is kept with each revision. The **memory** records what the board shows: the plan (Proposed, then Verified
+  once you approve it, Outdated when it is rejected or replaced), completed tasks, blocked tasks and final-review problems, and the project's
+  completion. The Project panel shows both under **Blueprint and memory** (read-only). A damaged memory file is never overwritten: the project
+  waits until it is fixed or deleted. No prompt uses it yet, so token use is unchanged.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
   merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->
@@ -398,6 +405,7 @@ What was built and fixed on the way to v1.0, in order. Every step was tested aga
 - **Restarts** - a project's execution, usage, costs and budget are saved while it runs and restored after a restart of the application; interrupted runs count as unknown cost, nothing is counted twice; the manual planning's cost survives too.
 - **Runs outlive the browser** - closing or refreshing the page never stops a run; a page opened again (or a second tab) shows the run in progress with its controls; a workflow never runs twice at once.
 - **Waterfall projects and plan approval** - a project's plan waits for your approval before anything reaches the backlog (reject it with feedback and the Architect plans again); Waterfall mode builds one task at a time in the folder itself, without Git; a blocked task stops the project. Every running agent shows its last 5 events on its node.
+- **Project memory** - a versioned Blueprint (requirements with stable IDs, revisions that are never rewritten) and a memory of the plan, the tasks and the known issues, kept by the app beside the board and shown in the Project panel. No new AI calls.
 
 **Fixes before the release**
 - The Task Board showed the previous workflow's board after loading another workflow and starting a run.

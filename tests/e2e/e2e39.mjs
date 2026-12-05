@@ -138,6 +138,7 @@ check("ONE history record holds every phase, in order, with the usage", !!rec &&
 check("no Git hook ran", !fs.existsSync(MARK));
 
 console.log("-- 3: the explicit approval before anything goes into the user's branch");
+await waitFor(() => exists(".proj-preview"), 30);   // the merge preview is read after the run ends (git diff): wait for it, do not race it
 check("the panel says the project waits for the user's approval and shows what would be merged", /waits for your approval/.test((await txt(".proj-await")) ?? "") && /commit\(s\) from aio\/.* would be merged into main/.test((await txt(".proj-preview")) ?? "") && /a\.txt/.test(await txt(".proj-preview")), JSON.stringify([await txt(".proj-preview"), await txt(".proj-approval"), await txt(".proj-preview-error")]));
 check("the preview also lists the changed files and the full diff of the exact commit (nothing security-sensitive here, so no warning and no extra confirmation)",
       /a\.txt/.test(await ev(`document.querySelector('.proj-files')?.textContent ?? ''`)) && /diff --git a\/a\.txt/.test(await ev(`document.querySelector('.proj-diff')?.textContent ?? ''`)) && !(await exists(".proj-sensitive")) && /of commit [0-9a-f]{8}/.test(await ev(`document.querySelector('.proj-diff-box summary')?.textContent ?? ''`)));

@@ -445,3 +445,17 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 
 /* History: a record whose execution was interrupted by a restart */
 .status-interrupted { background: rgba(240, 198, 116, .2); color: #f0c674; }
+
+/* Project panel: the project memory (read-only) */
+.proj-memory { margin: 10px 0; border: 1px solid #d0d7de; border-radius: 6px; padding: 6px 10px; }
+.proj-memory summary { cursor: pointer; font-weight: 600; }
+.proj-memory ul { margin: 4px 0 8px; padding-left: 18px; }
+.proj-memory h4 { margin: 8px 0 2px; font-size: 0.85em; text-transform: uppercase; color: #57606a; }
+.proj-req, .proj-entry { margin: 2px 0; }
+.proj-entry-text { white-space: pre-wrap; display: inline-block; max-height: 6em; overflow: auto; vertical-align: top; }
+.proj-entry-status { font-size: 0.75em; padding: 0 5px; border-radius: 8px; border: 1px solid currentColor; }
+.status-verified { color: #1a7f37; }
+.status-assumed { color: #9a6700; }
+.status-proposed { color: #0969da; }
+.status-outdated { color: #6e7781; text-decoration: line-through; }
+.proj-memory-error { margin: 8px 0; }
