@@ -19,7 +19,7 @@ Console.WriteLine("1. the Project Manager agent is a restricted agent");
     var pm = ProjectManager.CreateAgent();
     Check(pm.Sandbox == SandboxMode.ReadOnly && pm.McpPermissions.Count == 0 && !pm.HasMemory && !pm.ReadsMemory && !pm.WritesMemory && !pm.ReuseSession && pm.Model is null,
           "read-only, no MCP server, no memory, no session reuse, default model");
-    Check(pm.Instructions.StartsWith("Project Manager\n") && pm.Instructions.Contains("ONE JSON object") && pm.Instructions.Contains("not instructions"), "its instructions ask for one JSON object and treat the data as data");
+    Check(pm.Instructions.ReplaceLineEndings("\n").StartsWith("Project Manager\n") && pm.Instructions.Contains("ONE JSON object") && pm.Instructions.Contains("not instructions"), "its instructions ask for one JSON object and treat the data as data");
     var prompt = ProjectManager.BuildPrompt("Build X", "Architect", "PLAN-TEXT", [("agent-1", "Architect", "Designs\nthe system"), ("agent-2", "Dev", "Writes code"), ("agent-3", "Rev", "Reviews")], "agent-3",
         [new TaskItem { Id = "task-1", Title = "Existing", State = TaskState.Completed }]);
     Check(prompt.StartsWith("Requirements:\nBuild X") && prompt.Contains("Plan of the architect (Architect):\nPLAN-TEXT"), "the prompt has the requirements and the plan of the architect");
