@@ -85,9 +85,11 @@ fs.rmSync(LOG, { force: true });
 await page.send("Page.navigate", { url: BASE }); await sleep(3500);
 await loadFile(page, "survive-flow");
 await page.click(".proj-open"); await sleep(1500);
+await page.pick(".proj-mode", "Parallel");   // (the tests of the parallel worktree projects)
 await page.pick(".proj-architect", "agent-1"); await page.pick(".proj-reviewer", "agent-3");
 for (const d of ["agent-2", "agent-4"]) await page.click(`.proj-dev-check[data-agent="${d}"]`);
 await page.click(".proj-start");
+await waitFor(async () => (await page.exists(".proj-approve-plan")) && (await page.disabled(".proj-approve-plan")) === false, 120); await page.click(".proj-approve-plan"); await sleep(600);   // the plan waits for the person's approval
 check("the project runs: DevA's task is done and DevB is working", await waitFor(() => { const t = boardOf("survive-flow").tasks; return t.find(x => x.title === "Write file A")?.state === "Completed" && names().includes("DEVB"); }, 120), JSON.stringify(boardOf("survive-flow").tasks?.map(t => t.state)));
 const devBPids = pidsOf("DEVB");
 await closePage(page);

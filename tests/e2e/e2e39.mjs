@@ -79,7 +79,9 @@ const scenario = async name => {
   await fresh(); await loadFile(name);
   await click(".proj-open"); await sleep(1500);
 };
-const team = async () => { await pick(".proj-architect", "agent-1"); await pick(".proj-reviewer", "agent-3"); for (const d of ["agent-2", "agent-4", "agent-5"]) await click(`.proj-dev-check[data-agent="${d}"]`); await sleep(300); };
+// (these are the tests of the parallel worktree projects; every plan waits for the person's approval first)
+const approve = async () => { if (await waitFor(async () => (await exists(".proj-approve-plan")) && (await disabled(".proj-approve-plan")) === false, 120)) { await click(".proj-approve-plan"); await sleep(600); return true; } return false; };
+const team = async () => { await pick(".proj-mode", "Parallel"); await pick(".proj-architect", "agent-1"); await pick(".proj-reviewer", "agent-3"); for (const d of ["agent-2", "agent-4", "agent-5"]) await click(`.proj-dev-check[data-agent="${d}"]`); await sleep(300); };
 
 await send("Page.enable");
 await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 1700, deviceScaleFactor: 1, mobile: false });
@@ -89,6 +91,7 @@ console.log("-- 1: choosing the team");
 await scenario("proj-main");
 check("the Project button opens the panel: Start is disabled and says what is missing", (await exists(".project-panel")) && (await disabled(".proj-start")) === true && /Choose the Architect/.test((await txt(".proj-hint")) ?? ""), JSON.stringify([await exists(".project-panel"), await disabled(".proj-start"), await txt(".proj-hint")]));
 check("every agent of the workflow can be chosen (Architect, Reviewer, Developers)", JSON.stringify(await ev(`[...document.querySelectorAll('.proj-architect option')].map(o=>o.value)`)) === JSON.stringify(["", "agent-1", "agent-2", "agent-4", "agent-5", "agent-3", "agent-6"]) && (await ev(`document.querySelectorAll('.proj-dev-check').length`)) === 6);
+await pick(".proj-mode", "Parallel");
 await pick(".proj-architect", "agent-1"); await pick(".proj-reviewer", "agent-3");
 await click('.proj-dev-check[data-agent="agent-1"]');
 check("the same agent in two roles is refused with a reason", /different agents/.test((await txt(".proj-team-hint")) ?? "") && (await disabled(".proj-start")) === true, await txt(".proj-team-hint"));
@@ -106,12 +109,14 @@ console.log("-- 2: one click runs the whole project");
 fs.rmSync(LOG, { force: true }); fs.rmSync(EXECLOG, { force: true });
 await click(".proj-start");
 check("the project started: Running, with the phases shown", await waitFor(async () => (await status()) === "Running", 30));
+check("the plan waits for the approval: nothing was built yet", await waitFor(() => exists(".proj-plan-approval"), 60) && !names().some(n => n.startsWith("DEV")) && (await status()) === "Awaiting your approval");
+await approve();
 check("while it runs, Start is disabled (no duplicate execution) and Pause / Stop are available", (await disabled(".proj-start")) === true && (await disabled(".proj-stop")) === false && (await disabled(".proj-pause")) === false);
 check("the activity line shows the current phase and what the agent is doing", /working|Project/.test((await txt(".proj-running")) ?? ""), await txt(".proj-running"));
 check("the project finished", await idle(240));
 check("the project is Completed (all tasks done and the final review succeeded)", (await status()) === "Completed" && boardOf("proj-main").project.status === "Completed" && boardOf("proj-main").project.phase === "Done", await status());
 const ph = await phases();
-check("the phase tracker: every phase done, and the approval is what is left", ph.slice(0, 4).every(p => p.endsWith(":done")) && ph[4] === "Your approval:current", JSON.stringify(ph));
+check("the phase tracker: every phase done, and the approval is what is left", ph.slice(0, 5).every(p => p.endsWith(":done")) && ph[5] === "Your approval:current", JSON.stringify(ph));
 check("the task progress: 3 of 3 completed", /Tasks: 3 of 3 completed/.test(await txt(".proj-progress-text")), await txt(".proj-progress-text"));
 const order = names();
 check("the order: the Architect, the Project Manager, three implementations and reviews, then the final review", order[0] === "ARCH" && order[1] === "Project Manager" && order.filter(n => n.startsWith("DEV")).length === 3 && order.filter(n => n === "REV").length === 4 && order.at(-1) === "REV" && order.filter(n => n === "ARCH").length === 1, order.join(" "));
@@ -133,7 +138,7 @@ check("ONE history record holds every phase, in order, with the usage", !!rec &&
 check("no Git hook ran", !fs.existsSync(MARK));
 
 console.log("-- 3: the explicit approval before anything goes into the user's branch");
-check("the panel says the project waits for the user's approval and shows what would be merged", /waits for your approval/.test((await txt(".proj-await")) ?? "") && /commit\(s\) from aio\/.* would be merged into main/.test((await txt(".proj-preview")) ?? "") && /a\.txt/.test(await txt(".proj-preview")), await txt(".proj-preview"));
+check("the panel says the project waits for the user's approval and shows what would be merged", /waits for your approval/.test((await txt(".proj-await")) ?? "") && /commit\(s\) from aio\/.* would be merged into main/.test((await txt(".proj-preview")) ?? "") && /a\.txt/.test(await txt(".proj-preview")), JSON.stringify([await txt(".proj-preview"), await txt(".proj-approval"), await txt(".proj-preview-error")]));
 check("the preview also lists the changed files and the full diff of the exact commit (nothing security-sensitive here, so no warning and no extra confirmation)",
       /a\.txt/.test(await ev(`document.querySelector('.proj-files')?.textContent ?? ''`)) && /diff --git a\/a\.txt/.test(await ev(`document.querySelector('.proj-diff')?.textContent ?? ''`)) && !(await exists(".proj-sensitive")) && /of commit [0-9a-f]{8}/.test(await ev(`document.querySelector('.proj-diff-box summary')?.textContent ?? ''`)));
 check("Start is disabled for a completed project (it cannot run twice)", (await disabled(".proj-start")) === true && /approve its integration/.test((await txt(".proj-hint")) ?? ""));
@@ -151,7 +156,7 @@ check("as a merge commit (two parents) with the project's work; the workspace is
 check("nothing was pushed: there is no remote, and no push is ever made", git(REPO, "remote") === "");
 check("no Git hook ran, not even in the user's branch", !fs.existsSync(MARK));
 check("the approval button is gone: it can only be approved once; the approval is in the history", !(await exists(".proj-approve")) && records().find(r => r.workflow === "proj-main").steps.some(s => s.taskPhase === "approve"));
-check("the approval step of the tracker is done", (await phases())[4] === "Your approval:done");
+check("the approval step of the tracker is done", (await phases())[5] === "Your approval:done");
 await click(".proj-reset"); await click(".proj-reset-confirm"); await sleep(500);
 check("Reset: no project any more, the team and the tasks stay, Start is possible again", (await status()) === "Idle" && boardOf("proj-main").project.status === "Idle" && boardOf("proj-main").tasks.length === 3 && (await disabled(".proj-start")) === false);
 
@@ -160,10 +165,11 @@ await scenario("proj-stop");
 await team();
 check("the team is chosen", (await disabled(".proj-start")) === false);
 await click(".proj-start");
+await approve();
 check("the tasks started (the Developers hang)", await waitFor(async () => (await ev(`document.querySelector('.proj-phase-execution')?.dataset.state`)) === "current" && names().filter(n => n.startsWith("DEV")).length >= 2, 90));
 await click(".proj-stop");
 check("Stop ended the run", await idle(60));
-check("the project is Stopped in the Tasks phase, with its plan and tasks", (await status()) === "Stopped" && (await phases())[2] === "Tasks:stopped" && boardOf("proj-stop").project.plan?.includes("PLAN") && boardOf("proj-stop").tasks.every(t => t.state === "Pending") && (await disabled(".proj-continue")) === false, JSON.stringify([await status(), await phases(), boardOf("proj-stop").project, boardOf("proj-stop").tasks.map(t => t.state)]).slice(0, 700));
+check("the project is Stopped in the Tasks phase, with its plan and tasks", (await status()) === "Stopped" && (await phases())[3] === "Tasks:stopped" && boardOf("proj-stop").project.plan?.includes("PLAN") && boardOf("proj-stop").tasks.every(t => t.state === "Pending") && (await disabled(".proj-continue")) === false, JSON.stringify([await status(), await phases(), boardOf("proj-stop").project, boardOf("proj-stop").tasks.map(t => t.state)]).slice(0, 700));
 check("Retry / Continue is offered; Start is not (no duplicate execution)", (await disabled(".proj-start")) === true && (await disabled(".proj-continue")) === false);
 const archBefore = names().filter(n => n === "ARCH").length, pmBefore = names().filter(n => n === "Project Manager").length;
 await click(".proj-close"); await sleep(300);
@@ -187,6 +193,7 @@ check("Resume is disabled until the budget is raised", (await disabled(".proj-re
 await pick(".project-panel .budget-input", "1000");
 check("then it is enabled", (await disabled(".proj-resume")) === false);
 await click(".proj-resume");
+await approve();
 check("the project went on to the end", await waitFor(async () => (await status()) === "Completed", 240) && await idle(60));
 check("the Architect was not run again; the other agents ran after the resume", names().filter(n => n === "ARCH").length === 1 && names().includes("Project Manager") && names().at(-1) === "REV", names().join(" "));
 check("the cost of all phases is on the budget: the Architect's 20 credits at least", parseFloat(((await txt(".project-panel .budget-consumed b")) ?? "0").replace(",", "")) >= 20);

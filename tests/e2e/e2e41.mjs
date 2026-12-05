@@ -95,12 +95,14 @@ await send("Page.enable");
 await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 1800, deviceScaleFactor: 1, mobile: false });
 await fresh(); await loadFile("restart-flow");
 await click(".proj-open"); await sleep(1500);
+await pick(".proj-mode", "Parallel");   // (the tests of the parallel worktree projects)
 await pick(".proj-architect", "agent-1"); await pick(".proj-reviewer", "agent-3");
 for (const d of ["agent-2", "agent-4"]) await click(`.proj-dev-check[data-agent="${d}"]`);
 await pick(".project-panel .budget-input", "500");   // a budget typed for this run only: the workflow is NOT saved with it
 
 console.log("-- 1: the project runs, and the application is killed in the middle of the tasks");
 await click(".proj-start");
+await waitFor(async () => (await exists(".proj-approve-plan")) && (await disabled(".proj-approve-plan")) === false, 120); await click(".proj-approve-plan"); await sleep(600);   // the plan waits for the person's approval
 check("DevA's task is merged and DevB is working", await waitFor(async () => { try { return taskOf("Write file A")?.state === "Completed" && names().includes("DEVB"); } catch { return false; } }, 180), JSON.stringify(board().tasks?.map(t => t.state)));
 await sleep(1500);
 const before = recordsOf();

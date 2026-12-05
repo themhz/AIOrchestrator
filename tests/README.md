@@ -14,6 +14,7 @@ tests/
 │   ├── TaskBoard.Tests/        Task Board: validation, circular dependencies, persistence, isolation, untrusted files
 │   ├── TaskRunner.Tests/       Project Manager plan validation and the task runner: scheduling, review, limits, Stop (fake agents)
 │   ├── Profiles.Tests/         token economy of projects: efforts per profile, focused prompts, review-only tasks, deferred reviews, cost per task and phase (fake agents)
+│   ├── Waterfall.Tests/        waterfall projects and the plan approval: the plan waits, rejections, one task at a time in the folder, no Git (fake agents)
 │   ├── UsageBudget.Tests/      Usage Budget: the arithmetic, the self-pausing gate, chains / parallel / loops / Retry / Continue Loop / tasks, persistence across restarts (fake agents)
 │   └── Worktrees.Tests/        Git worktree isolation and the autonomous project with REAL Git in temp repositories: hooks off, no repository-controlled programs (filters, drivers, tampered metadata), worktrees, merges, conflicts, parallel tasks, phases, approval (fake agents)
 ├── e2e/                   browser end-to-end suites (Node.js) + runners
@@ -49,6 +50,7 @@ dotnet run --project tests/unit/SharedMemory.Tests       # shared memory
 dotnet run --project tests/unit/TaskBoard.Tests           # Task Board (a throw-away folder in %TEMP%)
 dotnet run --project tests/unit/TaskRunner.Tests          # Project Manager plans and the task runner (fake agents)
 dotnet run --project tests/unit/Profiles.Tests            # execution profiles (token economy) of autonomous projects
+dotnet run --project tests/unit/Waterfall.Tests           # waterfall projects and the plan approval (fake agents, a folder in %TEMP%, no Git)
 dotnet run --project tests/unit/UsageBudget.Tests         # Usage Budget Control (fake agents that report 20 credits per run)
 dotnet run --project tests/unit/Worktrees.Tests           # Git worktree isolation (needs git on the PATH; repositories in %TEMP%, no remote)
 ```

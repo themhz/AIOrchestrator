@@ -55,7 +55,7 @@ Reviewer feedback; the Architect and everything completed are not repeated.
 - **Live agent activity**: while an agent runs, its node shows what Codex is doing right now ("Running command: dotnet build") with the
   elapsed time, and an expandable, scrollable list of everything Codex reported: agent messages, commands, file changes, plan updates,
   web searches and MCP tool calls. Only events that were really observed are shown, in real time, and the list follows the newest event
-  until you scroll up to read. It works for loops (each iteration starts a fresh list), parallel branches (each agent has its own),
+  until you scroll up to read. The **last 5 events** are always visible on the node, one line each, without opening anything. It works for loops (each iteration starts a fresh list), parallel branches (each agent has its own),
   resumed sessions, failures and Stop (what was running is shown as cancelled). The existing MCP *Activity* panel is unchanged.
 - **Pause / Resume** (running agents finish, nothing new starts) and **Stop** (only the Codex processes this app started are killed).
 - **Retry**: after a failure, re-run only the failed agents and continue; completed agents never run again.
@@ -105,8 +105,20 @@ Reviewer feedback; the Architect and everything completed are not repeated.
 
 ### Autonomous development team (Start Project)
 - **Project** (button in the workflow bar): choose an **Architect**, one or more **Developers** and a **Reviewer** from the agents of the workflow, then press
-  **Start Project**. It needs a saved workflow, Requirements and a Project Workspace that is a Git repository (on a branch).
-- One driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
+  **Start Project**. It needs a saved workflow, Requirements and a Project Workspace, and a board without open tasks (finish or delete them first), so that
+  exactly the plan you approve is what runs.
+- **Mode**: **Waterfall** (the default for a new project) or **Parallel**.
+  - **Waterfall** - one task at a time, in the plan's order (priority does not reorder it), written **directly in the Project Workspace**: no Git is needed
+    and none is used. Every task is implemented, then reviewed and tested by the Reviewer; a rejected task goes back to its Developer with the feedback, and a
+    task that reaches the rejection limit **stops the project** (Needs attention), so that no later task builds on rejected work. The final review reads the
+    folder (read-only); if it finds problems the project needs attention - a waterfall adds no tasks after the approval. There is no merge step at the end.
+  - **Parallel** - as described below: Git worktrees, an integration branch and your approval of the merge (the workspace must be a Git repository on a branch).
+- **Plan approval** (both modes): after the Architect's plan has been turned into tasks the project **stops and waits for you**. The panel shows the plan and the
+  proposed tasks (title, priority, Developer, dependencies, acceptance criteria); the Task Board only says that a plan waits - nothing is in the backlog yet and
+  no Developer has started. **Approve plan** puts the tasks in Pending and starts the work; **Reject…** sends the plan back to the Architect with your feedback
+  (it gets the rejected plan too) and a new proposal replaces the old one - at most 3 times, the 4th rejection ends as Needs attention. The corrections a
+  Parallel final review asks for wait for your approval too (rejecting them ends as Needs attention). A plan waiting for approval survives a restart.
+- Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
   merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->
   **Completed**. The Architect and the final review always run read-only, whatever the sandbox of their nodes.
@@ -385,8 +397,10 @@ What was built and fixed on the way to v1.0, in order. Every step was tested aga
 - **Execution profiles** (Economy / Balanced / Quality) - reasoning effort and prompt size per role and task complexity; tokens and estimated cost per phase and task.
 - **Restarts** - a project's execution, usage, costs and budget are saved while it runs and restored after a restart of the application; interrupted runs count as unknown cost, nothing is counted twice; the manual planning's cost survives too.
 - **Runs outlive the browser** - closing or refreshing the page never stops a run; a page opened again (or a second tab) shows the run in progress with its controls; a workflow never runs twice at once.
+- **Waterfall projects and plan approval** - a project's plan waits for your approval before anything reaches the backlog (reject it with feedback and the Architect plans again); Waterfall mode builds one task at a time in the folder itself, without Git; a blocked task stops the project. Every running agent shows its last 5 events on its node.
 
 **Fixes before the release**
+- The Task Board showed the previous workflow's board after loading another workflow and starting a run.
 - The unsaved-changes dialog after *New* (a race in taking the baseline), outdated test fixtures (now stricter), a diagnostic script that was counted as a test, an intermittent failure when saving a file another program was reading (saves now retry), the cost of the manual planning lost after a restart, and a test whose "no repository" folder was inside this repository.
 
 **Security hardening (v1.0 audit)**

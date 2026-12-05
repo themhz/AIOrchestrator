@@ -78,10 +78,12 @@ const run = async (name, profile) => {
   fs.rmSync(LOG, { force: true }); fs.rmSync(EXECLOG, { force: true });
   await fresh(); await loadFile(name);
   await click(".proj-open"); await sleep(1500);
+  await pick(".proj-mode", "Parallel");   // (the tests of the parallel worktree projects)
   await pick(".proj-architect", "agent-1"); await pick(".proj-reviewer", "agent-3");
   for (const d of ["agent-2", "agent-4"]) await click(`.proj-dev-check[data-agent="${d}"]`);
   await pick(".proj-profile", profile);
   await click(".proj-start");
+  await waitFor(async () => (await exists(".proj-approve-plan")) && (await disabled(".proj-approve-plan")) === false, 120); await click(".proj-approve-plan"); await sleep(600);   // the plan waits for the person's approval
   await waitFor(async () => (await status()) === "Running", 30);
   return idle(300);
 };
