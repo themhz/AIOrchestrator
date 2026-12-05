@@ -87,7 +87,7 @@ public sealed record TaskInput(string Title, string Description, TaskPriority Pr
 
 public sealed class TaskBoard
 {
-    public const int MaxDevelopers = 20, MaxPlanText = 30_000;
+    public const int MaxDevelopers = 20, MaxPlanText = 200_000;   // the Architect's whole plan is kept (prompts get a shorter part of it)
     public const int MaxTasks = 500, MaxTitle = 120, MaxDescription = 5_000, MaxCriteria = 20, MaxCriterion = 500, MaxDependencies = 50;
     public const int MaxResult = 20_000, MaxFeedback = 5_000, MaxNote = 1_000, DefaultReviewRounds = 3, MaxReviewRoundsLimit = 5;
 

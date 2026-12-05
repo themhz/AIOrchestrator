@@ -25,7 +25,7 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
 // The team: the Architect answers "PLAN #n", the Developer writes task-N.txt into the folder it runs in, the Reviewer answers with <review> (task reviews) or
 // <final> (the final review). The Project Manager answers with <pm>.
 (ProjectDirector Dir, TaskBoard Board, string Folder) Team(Func<string, string>? review = null, Func<string, string>? final = null, Func<string, string>? pm = null, TaskBoard? board = null, string? folder = null,
-                                                       ProjectMemoryStore? memory = null, string requirements = "Build the shop")
+                                                       ProjectMemoryStore? memory = null, string requirements = "Build the shop", Func<int, string>? plan = null)
 {
     folder ??= NewFolder();
     if (board is null)
@@ -36,7 +36,7 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
     var plans = calls.Count(c => c.Agent == "Architect");
     var agents = new Dictionary<string, Agent>
     {
-        ["agent-1"] = new Fake("Architect", (_, _) => "PLAN #" + ++plans, calls, Enter, Leave, SandboxMode.ReadOnly),
+        ["agent-1"] = new Fake("Architect", (_, _) => (plan ?? (n => "PLAN #" + n))(++plans), calls, Enter, Leave, SandboxMode.ReadOnly),
         ["agent-2"] = new Fake("DevOne", (ws, p) =>
         {
             var id = System.Text.RegularExpressions.Regex.Match(p, @"[Tt]ask (task-\d+)").Groups[1].Value;
@@ -47,7 +47,7 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
             calls, Enter, Leave, SandboxMode.WorkspaceWrite),
     };
     var manager = new PmFake(pm ?? (_ => twoTasks), calls);
-    return (new ProjectDirector(board, agents, requirements, folder, "flow", _ => { }, manager, memoryStore: memory), board, folder);
+    return (new ProjectDirector(board, agents, requirements, folder, "flow", _ => { }, manager, memoryStore: memory) { MemoryRetryDelay = TimeSpan.FromMilliseconds(5) }, board, folder);
 }
 Task<ProjectResult> Run(ProjectDirector dir) => dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("flow", "Build the shop"), new AgentSessions(), null, CancellationToken.None);
 void Reset() { calls.Clear(); active = maxActive = 0; }
@@ -212,7 +212,9 @@ try
         Check(board.ApprovalBlocker is null && runner.Validate() is null, "after the approval both are free");
     }
 
-    ProjectMemoryEntry? Last(ProjectMemory m, string key) => m.Entries.LastOrDefault(e => e.Key == key);
+    // a task's entries are keyed by its identity (done:task-1@<created>): "done:task-1" finds the latest of task-1
+    bool Is(ProjectMemoryEntry e, string key) => e.Key == key || e.Key.StartsWith(key + "@", StringComparison.Ordinal);
+    ProjectMemoryEntry? Last(ProjectMemory m, string key) => m.Entries.LastOrDefault(e => Is(e, key));
 
     Console.WriteLine("16. a full waterfall project fills the project memory");
     {
@@ -239,7 +241,7 @@ try
         var (dir2, _, _) = Team(final: _ => "{\"approved\": false, \"feedback\": \"still missing\"}", board: board, folder: folder, memory: store, requirements: "Build the shop\n\nAdd a cart");
         board.ResumeProject(); await Run(dir2);
         var m = store.Load("flow", folder);
-        Check(m.Revisions.Count == 2 && m.Revisions[1].Reason == "Requirements changed" && m.Blueprint.Select(i => i.Id).SequenceEqual(["R1", "R2"]), "exactly one new revision, R1 kept and R2 added");
+        Check(m.Revisions.Count == 2 && m.Revisions[1].Reason == "Requirements changed: 0 edited, 1 added, 0 removed" && m.Blueprint.Select(i => i.Id).SequenceEqual(["R1", "R2"]), "exactly one new revision, R1 kept and R2 added");
         Check(m.Entries.Count(e => e.Key.StartsWith("final:")) == 2, "each final review's problems are a known issue");
     }
 
@@ -279,7 +281,7 @@ try
         var (dir4, _, _) = Team(final: _ => "{\"approved\": false, \"feedback\": \"not yet\"}", board: board3, folder: folder3, memory: lossy);
         board3.ResumeProject(); await Run(dir4);
         var caught = lossy.Load("flow", folder3);
-        Check(caught.Entries.Count(e => e.Key == "done:task-1") == 1 && caught.Entries.Count(e => e.Key == "done:task-2") == 1, "crash between board and store: the next run records them, exactly once");
+        Check(caught.Entries.Count(e => Is(e, "done:task-1")) == 1 && caught.Entries.Count(e => Is(e, "done:task-2")) == 1, "crash between board and store: the next run records them, exactly once");
     }
 
     Console.WriteLine("19. reset and start again with the same plan text: the old plan and issues are Outdated, the new plan is Proposed");
@@ -301,22 +303,77 @@ try
         Check(m.Entries.Where(e => e.Key.StartsWith("final:")).All(e => e.Status == MemoryStatus.Outdated), "the previous project's final-review problems are Outdated");
     }
 
-    Console.WriteLine("20. the project memory never stops the work: a failed write or a refused sync is reported, the project goes on");
+    Console.WriteLine("20. the project memory is saved before the next phase runs: a failed write is retried, and stops the project only when it keeps failing");
     {
         Reset();
-        var failing = new FailingStore(Path.Combine(temp, "memory20"));
-        var (dir, board, _) = Team(memory: failing);
-        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var failing = new FlakyStore(Path.Combine(temp, "memory20")) { Always = true };
+        var (dir, board, folder) = Team(memory: failing);
+        board.BeginProject();
         var r = await Run(dir);
-        Check(r.Status == ProjectStatus.Completed && dir.MemoryProblem is { } why && why.Contains("disk full"), "a store that cannot be written: the project is Completed, the problem is reported: " + dir.MemoryProblem);
+        Check(r.Status == ProjectStatus.Stopped && board.Project.Status == ProjectStatus.Stopped && r.Message!.Contains("disk full") && Names().Count == 0,
+              "a store that cannot be written: the project stops before any agent runs, saying why: " + r.Message);
+        failing.Always = false;                                       // the person frees the disk and continues
+        var (dir1, _, _) = Team(board: board, folder: folder, memory: failing);
+        board.ResumeProject();
+        Check((await Run(dir1)).Status == ProjectStatus.AwaitingApproval && Last(failing.Load("flow", folder), "plan") is { Status: MemoryStatus.Proposed }, "continued: it goes on, and the memory has the plan");
+
+        Reset();
+        var flaky = new FlakyStore(Path.Combine(temp, "memory20c")) { Failures = 2 };
+        var (dir2, board2, folder2) = Team(memory: flaky);
+        board2.BeginProject();
+        var r2 = await Run(dir2);
+        Check(r2.Status == ProjectStatus.AwaitingApproval && dir2.MemoryProblem is { } later && later.Contains("later") && Last(flaky.Load("flow", folder2), "plan") is not null,
+              "two failed writes, then one that works: the project goes on and the report says it was saved later: " + dir2.MemoryProblem);
+
+        Reset();
+        var midway = new FlakyStore(Path.Combine(temp, "memory20d"));
+        var (dir3, board3, folder3) = Team(memory: midway);
+        board3.BeginProject(); await Run(dir3); board3.ApprovePlan();
+        dir3.MemorySaved = () => midway.Always = true;               // the disk fills up right after the run's first save: while the tasks run
+        var r3 = await Run(dir3);
+        Check(r3.Status == ProjectStatus.Stopped && board3.Tasks.All(t => t.State == TaskState.Completed) && calls.Count(c => c.Prompt.Contains("Final review")) == 0,
+              "the tasks finish, but the final review does not start while the memory is behind: " + r3.Message);
+        midway.Always = false;
+        var (dir4, _, _) = Team(board: board3, folder: folder3, memory: midway);
+        board3.ResumeProject();
+        var r4 = await Run(dir4);
+        var m4 = midway.Load("flow", folder3);
+        Check(r4.Status == ProjectStatus.Completed && Last(m4, "done:task-1") is { Status: MemoryStatus.Verified } && Last(m4, "done:task-2") is { Status: MemoryStatus.Verified },
+              "continued: the memory catches up from the board, then the final review runs");
 
         Reset();
         var store = new ProjectMemoryStore(Path.Combine(temp, "memory20b"));
         var huge = string.Join(NL, Enumerable.Range(1, ProjectMemory.MaxRequirements + 1).Select(i => "- r" + i));
-        var (dir2, board2, _) = Team(memory: store, requirements: huge);
-        board2.BeginProject();
-        var r2 = await Run(dir2);
-        Check(r2.Status == ProjectStatus.AwaitingApproval && dir2.MemoryProblem is { } why2 && why2.Contains("requirements", StringComparison.OrdinalIgnoreCase), "Requirements the memory cannot hold: the project runs anyway, the problem is reported: " + dir2.MemoryProblem);
+        var (dir5, board5, _) = Team(memory: store, requirements: huge);
+        board5.BeginProject();
+        var r5 = await Run(dir5);
+        Check(r5.Status == ProjectStatus.AwaitingApproval && dir5.MemoryProblem is { } why5 && why5.Contains("requirements", StringComparison.OrdinalIgnoreCase), "Requirements the memory cannot hold: the project runs anyway, the problem is reported: " + dir5.MemoryProblem);
+    }
+
+    Console.WriteLine("21. the Architect's whole plan is kept; the Project Manager gets the profile's part of it");
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory21"));
+        var longPlan = string.Concat(Enumerable.Repeat("component and interface ", 1_000)) + "LAST LINE";   // ~24,000 characters (Balanced: 8,000 in the prompt)
+        var (dir, board, folder) = Team(memory: store, plan: _ => longPlan);
+        board.BeginProject();
+        await Run(dir);
+        var pmPrompt = calls.First(c => c.Agent == "Project Manager").Prompt;
+        Check(board.Project.Plan == longPlan, "the board keeps the whole plan");
+        Check(Last(store.Load("flow", folder), "plan") is { Text: var kept } && kept == longPlan, "the memory keeps the whole plan");
+        Check(!pmPrompt.Contains("LAST LINE") && pmPrompt.Contains("… (cut)") && pmPrompt.Length < 12_000, "the Project Manager's prompt has the shortened plan, as before");
+    }
+
+    Console.WriteLine("22. the memory follows every save of the board, also while the tasks run");
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory22"));
+        var (dir, board, folder) = Team(memory: store);
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var seen = new List<bool>();
+        dir.MemorySaved = () => { lock (seen) seen.Add(Last(store.Load("flow", folder), "done:task-1") is not null); };
+        await Run(dir);
+        Check(seen.Count >= 3 && seen.Contains(true) && seen.IndexOf(true) < seen.Count - 1, "task-1's completion is in the memory before the run ends (" + seen.Count + " saves)");
     }
 }
 finally
@@ -329,10 +386,16 @@ return failures == 0 ? 0 : 1;
 
 record Call(string Agent, string Workspace, string Task, string Prompt, SandboxMode Sandbox);
 
-// A store that cannot be written (disk full, a locked file).
-sealed class FailingStore(string root) : ProjectMemoryStore(root)
+// A store that cannot be written (disk full, a locked file): always, or for its next <Failures> writes.
+sealed class FlakyStore(string root) : ProjectMemoryStore(root)
 {
-    public override void Save(ProjectMemory memory) => throw new IOException("disk full");
+    public bool Always { get; set; }
+    public int Failures { get; set; }
+    public override void Save(ProjectMemory memory)
+    {
+        if (Always || Failures-- > 0) throw new IOException("disk full");
+        base.Save(memory);
+    }
 }
 
 // A store whose writes can be lost: what a crash between the board's save and the store's save leaves behind.

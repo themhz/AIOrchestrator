@@ -143,6 +143,7 @@ public partial class Home : IDisposable
         pendingWaypoints = [];
         baselinePending = true;
         projOpen = live.Kind == "project";
+        if (projOpen) LoadProjectMemory();   // the project's memory as it is now (it then follows every save of the run)
         taskOpen = live.Kind is "tasks" or "plan";
         (wfMessage, wfMessageIsError) = (running ? "This execution kept running on the server while no page showed it: here it is again." : null, false);
     }

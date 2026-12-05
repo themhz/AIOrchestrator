@@ -50,17 +50,22 @@ build each agent's context from it.
     - one per paragraph;
     - one per Markdown heading line.
   - The text is kept verbatim: only the bullet marker and outer whitespace are removed.
-  - Re-syncing compares the items' normalised text with the active requirements. Unchanged items keep their ID, new ones are added
-    with new IDs, and missing ones are removed.
+  - Re-syncing keeps an ID only when the match is reliable (Phase 1.1):
+    1. the same normalised text, wherever it moved;
+    2. the same words (case and punctuation aside), when no other old or new item has them;
+    3. an edit: the old and new item are each other's clear best match - content-word Jaccard ≥ 0.6 (filler words such as
+       "the", "must", "can" do not count), at least 2 content words shared, and every other candidate on either side at least 0.1
+       less similar.
+    Anything else is a new ID (the old one is removed): never a guess. The revision's reason counts what was edited, added and removed.
   - A sync makes a revision **only when something changed**.
   - Requirements are essential (A3): an item over the size limit is **refused** with the line it starts on, never cut.
 - **G5 Memory observed from the board.**
   - `Observe(board)` is idempotent: it turns board and project facts into entries (rules below).
-  - The project director calls it at every save.
+  - The project director calls it at every save of the board, also the task runner's and the Project Manager's saves (Phase 1.1).
   - Old projects are migrated by the same sweep: the first `Observe` of a project without a store records what the board already shows.
 - **G6 Persistence.**
   - The store lives in its own file: `tasks\<workflow>\project\<board key>.json`. The subfolder keeps it out of the board-file listing.
-  - It is written atomically (`AtomicFile`) and redacted (`ExecutionStore.Clean`), and is never in the workspace.
+  - It is written atomically (`AtomicFile`) and redacted (`Redaction.Redact`, which never cuts), and is never in the workspace.
   - It is deleted with its workflow.
   - A damaged file is refused and **never overwritten**. The project shows the error and cannot run until the file is fixed or deleted.
 - **G7 Read-only view.**
@@ -76,10 +81,11 @@ build each agent's context from it.
 | `Project.Plan` present, no plan entry with this text | Architecture, `Proposed` (`Verified` if the phase is Execution or later), key `plan`. Older `plan` entries become `Outdated` |
 | Phase is Execution or later and the current plan entry is `Proposed` | it becomes `Verified` (approved by the person) |
 | `Project.Plan` null, `PlanFeedback` set, current plan entry `Proposed` | it becomes `Outdated` (rejected) |
-| Task Completed, no `done:<id>` entry | Task, `Verified`, "task-N completed (approved by the Reviewer): title" |
-| `done:<id>` entry whose task is no longer Completed (or was deleted) | it becomes `Outdated` |
-| Task Blocked, no open `blocked:<id>` entry | Knowledge, `Verified`, "task-N is Blocked: note" |
-| `blocked:<id>` entry whose task is no longer Blocked | it becomes `Outdated` |
+| Task Completed, no open `done:<id>@<created>` entry | Task, `Verified`, "task-N completed (approved by the Reviewer): title" |
+| `done:` entry whose task (same id AND creation time) is no longer Completed, was deleted, or is another task with the same number | it becomes `Outdated` |
+| Task Blocked, no open `blocked:<id>@<created>` entry | Knowledge, `Verified`, "task-N is Blocked: note" |
+| `blocked:` entry whose task is no longer Blocked (same identity rule) | it becomes `Outdated` |
+| `Project.Plan` null and the project is Idle or back at the Architect (a reset, a new start) | the plan entry and the `final:` entries become `Outdated` |
 | Project Completed, no `completed:<CompletedAt>` entry | ProjectState, `Verified`, "Project completed" |
 | Project NeedsAttention with `FinalFeedback` | Knowledge, `Verified`, key `final:<hash>`, "Final review found problems: …" |
 
@@ -89,17 +95,20 @@ Sources:
 
 ## Limits (validated on commit and on load)
 
+Nothing authoritative is ever cut: over a limit, the text or item is refused. Only the panel and the prompts shorten texts.
+
 | What | Limit | Over the limit |
 |---|---|---|
-| Item text | 4,000 chars | refused (essential items are never cut) |
-| Requirement items | 300 | refused |
+| Requirement text | 50,000 chars (`WorkflowFile.MaxRequirements`) | refused, naming its line |
+| Other item text | 4,000 chars | refused |
+| Requirement items | 2,000 | refused (reported; the run goes on) |
 | Revisions | 2,000 | refused |
-| Changes per revision | 500 | refused |
-| Revision reason | 500 chars | cut |
-| Entry text | 2,000 chars | cut with "… (cut)" (entries are not essential) |
-| Entries | 2,000 | oldest `Outdated` entries are pruned first; if there are none, refused |
-| Files per item or entry | 50 | refused |
-| Store file | 4 MB | refused |
+| Changes per revision | 4,000 | refused |
+| Revision reason | 500 chars | refused |
+| Entry text | 200,000 chars (`TaskBoard.MaxPlanText`: the whole plan) | refused |
+| Entries | 10,000 | refused; nothing is ever pruned |
+| Files / refs per item or entry | 50 | refused |
+| Store file | 16,000,000 bytes | refused |
 
 Other checks:
 - File paths must be relative, without `..`, and not rooted.
@@ -108,13 +117,16 @@ Other checks:
 ## Wiring (Phase 1 only)
 
 - **`ProjectDirector.RunAsync` start**
-  - Sync the requirements, as author `user`.
-  - Then `Observe` the board. That covers migration and Continue.
-  - A refused sync (a requirement over the limit) or a damaged store ends the run as Failed with the reason.
-  - Nothing else is changed.
-- **Every director save** (phase change and End) calls `Observe` after saving the board.
+  - Load the store, sync the requirements (author `user`), then `Observe` the board. That covers migration and Continue.
+  - A damaged store ends the run as Failed. A refused sync is reported (`MemoryProblem`) and the run goes on.
+- **Every save of the board** (the director's, the task runner's, the Project Manager's) calls `Observe` and saves the store after it.
+- **Before every phase** the memory must be saved (`MemoryReady`): a failed write is tried 3 times (250 ms, then 500 ms apart); if it
+  still fails, the project **Stops** before the next agent runs, saying why. Nothing is lost: Continue brings the memory up to date
+  from the board. (In Phase 1 no agent reads the memory; Phase 3, which gives tasks memory context, will gate each task as well.)
 - **UI**
-  - The Project panel loads the store when it is shown and after each run.
+  - The Project panel loads the store when it is shown, when a page takes over a running project, after every save of the memory
+    during a run, and after each run. It observes the board for display only (never saved).
+  - Long texts are shortened in the panel only; an entry can show all of its text.
   - Start Project is blocked while the store is damaged, and shows the error.
 
 ## Non-goals (Phase 1)
@@ -134,7 +146,7 @@ Other checks:
 ## Decided by Claude (may be changed)
 
 - **Replay-only blueprint**, no separate snapshot: there is one truth, and integrity is checked on load.
-- **An edited requirement is a remove plus an add**, not an update. There is no fuzzy matching, so it stays deterministic. The display is ordered by ID.
+- **An edited requirement keeps its ID only when the match is reliable** (see G4; this replaced the first design's "remove plus add").
 - **Separate file per project, in a subfolder**, rather than inside the board JSON. The board stays small, and a damaged store never takes the board down.
 - **Memory is observed from board facts** rather than written at each code path, so one idempotent sweep also performs the migration.
 
@@ -142,7 +154,7 @@ Other checks:
 
 - **New unit project `ProjectMemory.Tests`:**
   - replay and integrity (bad replay refused, IDs never reused);
-  - limits (essential refused, entries cut and pruned);
+  - limits (everything over a limit refused, nothing cut or pruned);
   - redaction;
   - splitter cases: bullets, numbers, paragraphs, headings, CRLF;
   - sync (unchanged, added, removed, no-op makes no revision);
@@ -153,7 +165,7 @@ Other checks:
   exactly one revision.
 - **e2e45:** the Project panel shows R-IDs and Verified task entries after a waterfall run, and they persist after a page reload.
 
-## Amendments at approval (bind this phase; they override the text above where they differ)
+## Amendments at approval (history: the text above shows the rules as they are now)
 
 - **P1. Stable requirement IDs across edits and reordering.**
   - Reordering: matching is by normalised text, so order never changes an ID.
@@ -186,13 +198,27 @@ Other checks:
   - Store file limit: 16,000,000 bytes.
 - **P6.** All logic is deterministic C#: the split, the matching, `Observe`, and the validation.
 
-## After the final review (implemented)
+## After the final review (history)
 
-- **The memory never stops the work.** A store write that fails is reported (`ProjectDirector.MemoryProblem`, shown in the run's report)
-  and retried at the next save; the board stays the authority. This covers a locked file, a full disk, the file or entry limits, and
-  Requirements the memory cannot hold. Only a damaged file stops a run.
+- **The memory never stopped the work** (replaced in Phase 1.1: a write that keeps failing now stops the project before its next
+  phase). A refusal of the content (Requirements the memory cannot hold, a full memory) is still only reported.
 - **Starting a project again** (Plan cleared after a reset, or back at the Architect) makes the previous plan and its final-review problems
   `Outdated`, even though the reset itself is never observed.
 - **Requirements are split as written, then redacted item by item**, so a credential rule can never merge two requirements.
 - **The panel observes the board for display** (not saved), so edits made outside a project run show at once.
 - **A revision may hold up to 4,000 changes** (2 × 2,000 requirements), so any accepted Requirements text can be captured in one revision.
+
+## Phase 1.1 — integrity pass (implemented)
+
+- **Reliable requirement IDs.** Matching in three tiers (G4); an ambiguous or weak match gets a new ID, never a guessed one.
+- **Task identity.** Task entries are keyed by the task's id and creation time (`done:task-1@<ticks>`), so a number used again (a board
+  made again, a lost write) never keeps a stale `Verified`. Entries of the first version (`done:task-1`) are replaced on the next observe.
+- **Loaded files are not trusted.** Every text is redacted again. Only facts the app derives from the board (`plan`, `done:`, `blocked:`,
+  `final:`, `completed:`, source `app`) can be `Verified`; any other `Verified` entry, and any `Verified` blueprint item (no evidence is
+  recorded before Phase 2), is read as `Assumed`. `ProjectMemory.LoadCorrections` lists each correction; the run reports it and the panel
+  shows it. `Remember`, `SetStatus` and `Commit` refuse such a `Verified` in the first place.
+- **Writes before dependent work.** The memory follows every board save, and no phase starts while it is unsaved (see Wiring).
+- **Live memory.** A page that takes over a running project shows its memory at once, and every page follows each save of it.
+- **The whole plan is kept.** The board and the memory keep the Architect's whole plan (up to 200,000 characters; a longer one fails the
+  run rather than being cut). The prompts get the same shortened part as before (the profile's `PlanChars`), so no prompt changed.
+- **Cosmetic.** A removal is stored without a status (`BlueprintChange.Status` is optional; Add / Update default to `Assumed`).

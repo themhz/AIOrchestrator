@@ -26,6 +26,10 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     public const int MaxFinalRounds = 2;
 
     public string? MemoryProblem { get; private set; }
+    public const int MemoryAttempts = 3;                                               // tries to save the memory before the next phase may start
+    public TimeSpan MemoryRetryDelay { get; init; } = TimeSpan.FromMilliseconds(250);  // waited after the 1st failed try, twice that after the 2nd
+    public Action? MemorySaved { get; set; }                                           // after every save of the memory (the page shows it again)
+    public const int PromptPlanChars = 30_000;                                         // the most of the plan a prompt ever gets (the board keeps all of it)
 
     public WorktreeManager Manager { get; } = new(workspace, workflow);
 
@@ -49,7 +53,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         ArchitectPrompt(requirements, developerNames) + $" Keep the plan concise: at most {words} words, as short lists - the Project Manager needs the structure, not prose.";
 
     // The Architect's prompt for the project's mode; after the person sent a plan back, with their feedback and the rejected plan.
-    public static string ArchitectPrompt(string requirements, IEnumerable<string> developerNames, int words, ProjectMode mode, string? rejectedPlan = null, string? feedback = null, int planChars = TaskBoard.MaxPlanText)
+    public static string ArchitectPrompt(string requirements, IEnumerable<string> developerNames, int words, ProjectMode mode, string? rejectedPlan = null, string? feedback = null, int planChars = PromptPlanChars)
     {
         var prompt = mode == ProjectMode.Parallel ? ArchitectPrompt(requirements, developerNames, words)
             : $"Requirements:\n{requirements.Trim()}\n\nYou are the Architect of this project. The developers ({string.Join(", ", developerNames)}) will build it one task at a time, by one developer at a time, directly in the project folder, in the order of the plan, and a Project Manager will turn your plan into tasks that the person approves before any work starts. " +
@@ -103,6 +107,8 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         var p = board.Project;
         ProjectMemory? memory = null;   // loaded below, after the checks (see Save)
         var unsaved = false;            // the memory changed but could not be saved yet
+        string? writeFailure = null;    // the last failed write, until a write succeeds
+        var memoryGate = new object();  // (the task runner saves the board from its tasks)
         if (p.Status != ProjectStatus.Running) throw new InvalidOperationException("The project is not started.");
         if (Validate() is { } invalid) throw new InvalidOperationException(invalid);
         // every run is recorded and added to the tokens and cost of its phase (and task)
@@ -118,26 +124,39 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return await End(ProjectStatus.Stopped, "Stopped by the user."); }
             catch (Exception) { models = null; } // no list: every agent keeps its own effort (nothing is guessed)
         }
-        // the project memory (when kept): the board is saved first, then what it shows is observed into the memory (idempotent, so a lost write
-        // between the two is caught up by the next save or run)
-        // The memory never stops the work: a write that fails (a locked file, a full disk, the memory's own limits) is reported in MemoryProblem
-        // and tried again at the next save; the board stays the authority, and the next Observe catches up. Only a damaged file stops a run.
-        void Keep(Action write)
+        // The project memory (when kept): the board is saved first, then what it shows is observed into the memory - at EVERY save of the board,
+        // also the task runner's and the Project Manager's. Observing is idempotent, so a write lost between the two is caught up by the next one.
+        // The memory must be in step before the next phase starts (MemoryReady): a failed write is tried again, and when it keeps failing the
+        // project STOPS (nothing is lost - the board is saved, and Continue rebuilds the memory from it). Only a damaged file fails the run.
+        // A refusal of the content (more requirements than the memory holds, a full memory) is reported in MemoryProblem; the work goes on.
+        void SaveMemory()
         {
-            try { write(); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { MemoryProblem = "The project memory could not be updated: " + ex.Message; }
+            var saved = false;
+            lock (memoryGate)
+            {
+                if (memory is null) return;
+                try { if (memory.Observe(board)) unsaved = true; }
+                catch (InvalidOperationException ex) { MemoryProblem = "The project memory could not record everything: " + ex.Message; unsaved = true; }   // (what it did record is saved)
+                if (!unsaved) return;
+                try
+                {
+                    memoryStore!.Save(memory);
+                    unsaved = false;
+                    saved = true;
+                    if (writeFailure is not null) (MemoryProblem, writeFailure) = ($"The project memory could not be saved at first ({writeFailure}); it was saved on a later try.", null);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+                {
+                    writeFailure = ex.Message;
+                    MemoryProblem = "The project memory could not be saved: " + ex.Message;
+                }
+            }
+            if (saved) MemorySaved?.Invoke();
         }
-        void SaveMemory(ProjectMemory m) => Keep(() =>
-        {
-            if (!(m.Observe(board) | unsaved)) return;
-            unsaved = true;
-            memoryStore!.Save(m);
-            unsaved = false;
-        });
+        void SaveAll(TaskBoard b) { save(b); SaveMemory(); }
         async Task Save()
         {
-            save(board);
-            if (memory is not null) SaveMemory(memory);
+            SaveAll(board);
             if (cb.Changed is not null) await cb.Changed();
         }
         async Task<ProjectResult> End(ProjectStatus status, string? message)
@@ -147,22 +166,35 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             await Save();
             return new ProjectResult(status, message);
         }
-        if (memoryStore is not null)
+        // null = the memory is loaded and saved (or none is kept): the next phase may start. Otherwise the run has ended, and this is its result.
+        async Task<ProjectResult?> MemoryReady()
         {
-            // every (re)start: the Requirements as they are now (a revision only when they changed), then what the board already shows
-            // (this is also how a project of the previous version gets its memory). A damaged memory file is never replaced: the run stops.
-            ProjectMemory? loaded = null;
-            try { loaded = memoryStore.Load(workflow, board.Workspace); }
-            catch (InvalidDataException ex) { return await End(ProjectStatus.Failed, ex.Message); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { MemoryProblem = "The project memory could not be read: " + ex.Message; }
-            if (loaded is not null)
+            if (memoryStore is null) return null;
+            for (var attempt = 1; ; attempt++)
             {
-                if (loaded.SyncRequirements(requirements, "user") is { } refused) MemoryProblem = "The Requirements could not be recorded in the project memory: " + refused;
-                else unsaved = true;
-                SaveMemory(loaded);
-                memory = loaded;
+                if (memory is null)
+                {
+                    // the first time in a run: the Requirements as they are now (a revision only when they changed), then what the board already
+                    // shows (this is also how a project of the previous version gets its memory). A damaged file is never replaced: the run fails.
+                    try
+                    {
+                        var loaded = memoryStore.Load(workflow, board.Workspace);
+                        if (loaded.SyncRequirements(requirements, "user") is { } refused) MemoryProblem = "The Requirements could not be recorded in the project memory: " + refused;
+                        if (loaded.LoadCorrections.Count > 0) MemoryProblem = "The project memory file was corrected when it was read: " + string.Join(" ", loaded.LoadCorrections);
+                        (memory, unsaved) = (loaded, true);
+                    }
+                    catch (InvalidDataException ex) { return await End(ProjectStatus.Failed, ex.Message); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { writeFailure = ex.Message; MemoryProblem = "The project memory could not be read: " + ex.Message; }
+                }
+                SaveMemory();
+                lock (memoryGate) if (memory is not null && !unsaved) return null;
+                if (attempt == MemoryAttempts)
+                    return await End(ProjectStatus.Stopped, $"{MemoryProblem} The project stopped before its next step, so that nothing runs ahead of its memory. The board is saved and nothing is lost: fix the problem and continue (the memory is brought up to date from the board).");
+                try { await Task.Delay(MemoryRetryDelay * attempt, ct); }
+                catch (OperationCanceledException) { return await End(ProjectStatus.Stopped, "Stopped by the user."); }
             }
         }
+        if (await MemoryReady() is { } notReady) return notReady;
         var devs = p.DeveloperIds.Select(id => (id, agents[id].Name, agents[id].Instructions)).ToList();
         var devSet = p.DeveloperIds.ToHashSet();
 
@@ -171,6 +203,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             if (ct.IsCancellationRequested) return await End(ProjectStatus.Stopped, "Stopped by the user.");
             try { if (pause is not null) await pause.WaitAsync(ct); }      // Pause / budget between the phases
             catch (OperationCanceledException) { return await End(ProjectStatus.Stopped, "Stopped by the user."); }
+            if (await MemoryReady() is { } behind) return behind;          // no phase starts ahead of the project memory
 
             switch (p.Phase)
             {
@@ -185,7 +218,10 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         if (cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
                         if (error is not null) return await End(ProjectStatus.Failed, $"The Architect failed: {error}");
                         if (string.IsNullOrWhiteSpace(plan)) return await End(ProjectStatus.Failed, "The Architect returned no plan.");
-                        p.Plan = Cut(ExecutionStore.Clean(plan.Trim()), Math.Min(TaskBoard.MaxPlanText, limits.PlanChars)); // the plan the Project Manager gets: concise
+                        // the whole plan is kept (on the board and in the memory); the prompts get the profile's part of it
+                        var whole = Redaction.Redact(plan.Trim());
+                        if (whole.Length > TaskBoard.MaxPlanText) return await End(ProjectStatus.Failed, $"The Architect's plan is longer than {TaskBoard.MaxPlanText:N0} characters: it is never cut. Ask for a shorter plan (fewer words) and start again.");
+                        p.Plan = whole;
                     }
                     p.Phase = ProjectPhase.Planning;
                     await Save();
@@ -195,7 +231,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 {
                     var corrective = p.FinalRounds > 0;   // after a rejected final review: only the tasks that fix what it found
                     var (id, architectName) = (p.ArchitectId!, agents[p.ArchitectId!].Name);
-                    var run = await ProjectManager.RunPlanAsync(steps, board, requirements, architectName, p.Plan, devs, devSet, corrective ? p.FinalFeedback : null, workspace, ct, save, projectManager, project: true, propose: true);
+                    var run = await ProjectManager.RunPlanAsync(steps, board, requirements, architectName, Cut(p.Plan, Math.Min(PromptPlanChars, limits.PlanChars)), devs, devSet, corrective ? p.FinalFeedback : null, workspace, ct, SaveAll, projectManager, project: true, propose: true);
                     if (run.Cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
                     if (run.Error is not null) return await End(ProjectStatus.Failed, run.Error);
                     if (corrective && run.Outcome!.Created.Count == 0)
@@ -225,7 +261,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         var waterfall = board.EffectiveMode == ProjectMode.Waterfall;
                         // Parallel: always in worktrees, nothing touches the user's branch before the approval. Waterfall: one task at a time in the folder itself.
                         board.SetIsolation(!waterfall, board.ParallelTasks);
-                        var runner = new TaskRunner(board, agents, requirements, workspace, save, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall));
+                        var runner = new TaskRunner(board, agents, requirements, workspace, SaveAll, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall));
                         if (runner.Validate() is { } cannot)
                         {
                             var blocked = board.Tasks.Count(t => t.State == TaskState.Blocked);

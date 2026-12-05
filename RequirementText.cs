@@ -46,12 +46,22 @@ public static partial class RequirementText
     // What two texts are compared by: whitespace collapsed, ends trimmed (case and words as written).
     public static string Normalize(string text) => Spaces().Replace(text ?? "", " ").Trim();
 
-    // How alike two texts are: the Jaccard index of their lower-case word sets (0..1).
-    public static double Similarity(string a, string b)
+    // Words that every requirement shares ("the app must ..."): they say nothing about WHICH requirement it is, so they do not count as alike.
+    private static readonly HashSet<string> Filler = ["a", "an", "the", "and", "or", "of", "to", "in", "on", "for", "with", "by", "be", "is", "are", "can", "could",
+        "must", "should", "shall", "will", "may", "it", "its", "as", "at", "from", "that", "this", "these", "those", "all", "any", "each", "has", "have"];
+
+    // The words of a text, lower-case, in order: two texts with the same words differ only in case, punctuation, spacing or bullet style.
+    public static string WordKey(string text) => string.Join(' ', Word().Matches((text ?? "").ToLowerInvariant()).Select(m => m.Value));
+
+    // The words that tell one requirement from another (lower-case, without the filler words).
+    public static HashSet<string> ContentWords(string text) => Word().Matches((text ?? "").ToLowerInvariant()).Select(m => m.Value).Where(w => !Filler.Contains(w)).ToHashSet();
+
+    // How alike two texts are: the Jaccard index of their content-word sets (0..1), and how many content words they share.
+    public static (double Similarity, int Shared) Compare(string a, string b)
     {
-        var x = Word().Matches(a.ToLowerInvariant()).Select(m => m.Value).ToHashSet();
-        var y = Word().Matches(b.ToLowerInvariant()).Select(m => m.Value).ToHashSet();
-        if (x.Count == 0 && y.Count == 0) return 1;
-        return (double)x.Intersect(y).Count() / x.Union(y).Count();
+        var (x, y) = (ContentWords(a), ContentWords(b));
+        if (x.Count == 0 || y.Count == 0) return (0, 0);
+        var shared = x.Intersect(y).Count();
+        return ((double)shared / x.Union(y).Count(), shared);
     }
 }

@@ -120,11 +120,15 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   Parallel final review asks for wait for your approval too (rejecting them ends as Needs attention). A plan waiting for approval survives a restart.
 - **Project memory** (both modes): the app keeps one record per project in its own data folder (never in the workspace, never written by an agent).
   The **Blueprint** is versioned: every change is a numbered revision that is never rewritten. The requirements are read from the Requirements text,
-  one per bullet, paragraph or heading, and keep stable IDs (R1, R2 …) across edits and reordering. Extracted requirements are *Assumed* until they
-  are confirmed, and the original text is kept with each revision. The **memory** records what the board shows: the plan (Proposed, then Verified
+  one per bullet, paragraph or heading, and keep stable IDs (R1, R2 …) across reordering and clear edits; an edit that could match more than one
+  requirement, or shares only boilerplate words, gets a new ID instead of a guessed one. Extracted requirements are *Assumed* until they are
+  confirmed, and the original text is kept with each revision. The **memory** records what the board shows: the whole plan (Proposed, then Verified
   once you approve it, Outdated when it is rejected or replaced), completed tasks, blocked tasks and final-review problems, and the project's
-  completion. The Project panel shows both under **Blueprint and memory** (read-only). A damaged memory file is never overwritten: the project
-  waits until it is fixed or deleted. No prompt uses it yet, so token use is unchanged.
+  completion. Nothing in it is ever cut. Only these facts can be *Verified*: a hand-edited memory file is redacted again and its other "Verified"
+  claims are read as Assumed. The memory is saved with every save of the board, and no phase starts before it is saved: if it cannot be written
+  (a full disk, a locked file) the project stops before its next step and Continue picks it up. The Project panel shows both under **Blueprint
+  and memory** (read-only, also while the project runs). A damaged memory file is never overwritten: the project waits until it is fixed or
+  deleted. No prompt uses it yet, so token use is unchanged.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
   merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->

@@ -1,6 +1,7 @@
 // The project memory in the Project panel (fake Codex, NO Git): after a waterfall project the "Blueprint and memory" section shows the requirements
 // captured from the Requirements text (R1, R2: extracted, Assumed) and the approved plan and completed tasks (Verified); it is read back after a
-// reload, and its file lives in the app data, never in the project folder. No AI requests.
+// reload, and its file lives in the app data, never in the project folder. A page that shows a running project shows its memory as it grows, also
+// after a reload. No AI requests.
 const target = await (await fetch("http://localhost:9333/json")).json();
 const ws = new WebSocket(target.find(t => t.type === "page").webSocketDebuggerUrl);
 await new Promise(r => (ws.onopen = r));
@@ -51,6 +52,14 @@ fs.mkdirSync(WDIR, { recursive: true });
 await send("Page.enable");
 await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 1700, deviceScaleFactor: 1, mobile: false });
 
+// the "Blueprint and memory" section as shown: its summary, the requirements and the entries of two layers (status class | text)
+const memory = async () => {
+  if (!(await exists("details.proj-memory"))) return null;
+  await ev(`document.querySelector('details.proj-memory').open = true`); await sleep(300);
+  return ev(`(()=>{const d=document.querySelector('details.proj-memory');const layer=l=>[...d.querySelectorAll('.proj-layer[data-layer="'+l+'"] .proj-entry')].map(e=>e.querySelector('.proj-entry-status')?.className+'|'+e.innerText);
+    return {summary:d.querySelector('summary').innerText, reqs:[...d.querySelectorAll('.proj-req')].map(r=>r.innerText), task:layer('Task'), arch:layer('Architecture')}})()`);
+};
+
 const SHOP = folder("shop");
 console.log("-- 1: a waterfall project fills the project memory, shown read-only in the Project panel");
 {
@@ -70,12 +79,6 @@ console.log("-- 1: a waterfall project fills the project memory, shown read-only
   await click(".proj-approve-plan");
   check("the project is Completed", await waitFor(async () => (await status()) === "Completed", 180), await status());
 
-  const memory = async () => {
-    if (!(await exists("details.proj-memory"))) return null;
-    await ev(`document.querySelector('details.proj-memory').open = true`); await sleep(300);
-    return ev(`(()=>{const d=document.querySelector('details.proj-memory');const layer=l=>[...d.querySelectorAll('.proj-layer[data-layer="'+l+'"] .proj-entry')].map(e=>e.querySelector('.proj-entry-status')?.className+'|'+e.innerText);
-      return {summary:d.querySelector('summary').innerText, reqs:[...d.querySelectorAll('.proj-req')].map(r=>r.innerText), task:layer('Task'), arch:layer('Architecture')}})()`);
-  };
   const shown = await memory();
   check("the panel has a Blueprint and memory section", shown !== null);
   check("its summary counts the requirements", /2 requirements/.test(shown?.summary ?? ""), shown?.summary);
@@ -101,6 +104,38 @@ console.log("-- 1: a waterfall project fills the project memory, shown read-only
   await click(".proj-open"); await sleep(1200);
   const moved = await memory();
   check("a task moved back to Pending is shown Outdated at once; the other stays Verified", moved?.task.filter(t => /status-outdated/.test(t)).length === 1 && moved.task.filter(t => /status-verified/.test(t)).length === 1, JSON.stringify(moved?.task));
+}
+
+console.log("-- 2: a page that shows a running project shows its memory as it grows, also after a reload");
+{
+  const LIVE = folder("live");
+  wf("live", LIVE, [Rq,
+    { id: "agent-1", type: "agent", x: 460, y: 100, slot: 1, name: "Architect", instructions: "ARCH\nSTUBFINAL PLAN: first the list, then the export" },
+    { id: "agent-2", type: "agent", x: 40, y: 700, slot: 2, name: "Quick", instructions: "QUICK\nSTUBFINAL implemented", sandbox: "workspace-write" },
+    { id: "agent-4", type: "agent", x: 460, y: 700, slot: 3, name: "Slow", instructions: "SLOW\nSTUBFINAL implemented\nSTUBHANG 30", sandbox: "workspace-write" },
+    { id: "agent-3", type: "agent", x: 900, y: 100, slot: 4, name: "Reviewer", instructions: 'REV\nSTUBFINAL {"approved": true}', sandbox: "workspace-write" }],
+    [], "- Users see the list\n- Users export the list");
+  fs.writeFileSync(PMFILE, JSON.stringify({ tasks: [
+    { key: "a", title: "Build the list", description: "d", priority: "Medium", acceptanceCriteria: ["lists"], dependsOn: [], agent: "agent-2" },
+    { key: "b", title: "Build the export", description: "d", priority: "Medium", acceptanceCriteria: ["exports"], dependsOn: [], agent: "agent-4" }] }));
+  fs.rmSync(LOG, { force: true });
+  await fresh(); await loadFile("live");
+  await click(".proj-open"); await sleep(1200);
+  await pick(".proj-architect", "agent-1"); await pick(".proj-reviewer", "agent-3");
+  await click('.proj-dev-check[data-agent="agent-2"]'); await click('.proj-dev-check[data-agent="agent-4"]'); await sleep(400);
+  await click(".proj-start");
+  check("(the plan waits for approval)", await waitFor(async () => (await disabled(".proj-approve-plan")) === false, 60), await status());
+  await click(".proj-approve-plan");
+  check("(task-1 is done and the slow task-2 runs)", await waitFor(() => boardOf("live").tasks.find(t => t.id === "task-1")?.state === "Completed" && names().includes("SLOW"), 60), JSON.stringify(boardOf("live").tasks.map(t => t.state)));
+  // (read without opening the section: its content is in the page either way)
+  const task1Shown = () => ev(`[...document.querySelectorAll('details.proj-memory .proj-layer[data-layer="Task"] .proj-entry')].some(e => e.querySelector('.status-verified') && e.textContent.includes('task-1'))`);
+  const growing = await waitFor(task1Shown, 10);
+  check("while the project runs, the page shows task-1's completion in the memory", growing && (await exists(".proj-running")), JSON.stringify((await memory())?.task));
+  await send("Page.reload"); await sleep(4000);
+  check("(after a reload the page takes the running project over)", await waitFor(() => exists(".proj-running"), 20));
+  const adopted = await memory();
+  check("... and shows its current memory at once: R1, R2, the approved plan and task-1", adopted?.reqs.length === 2 && adopted.arch.some(a => /status-verified/.test(a)) && adopted.task.some(t => /status-verified/.test(t) && /task-1/.test(t)), JSON.stringify(adopted));
+  check("(the project completes)", await waitFor(async () => (await status()) === "Completed", 120), await status());
 }
 
 ws.close();

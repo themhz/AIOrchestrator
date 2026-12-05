@@ -7,8 +7,12 @@
 //  - The MEMORY is what is known about the project, in five layers. An entry's text never changes; only its status does (Verified, Assumed,
 //    Proposed, Outdated), recorded with who changed it. Entries are never deleted.
 //
-// Everything is validated here (the only way in) and redacted with the app's credential rules. Essential texts - the blueprint's items,
-// requirements above all - are never cut: one that is too long is refused. Entry texts are notes and may be cut.
+// Everything is validated here (the only way in) and redacted with the app's credential rules. Nothing authoritative is ever cut: a text
+// that is too long is refused (display and prompts may shorten it; the record never does).
+// VERIFIED is a claim only the app's own checks make. In this version the app verifies only facts it derives from the board (the approved
+// plan, completed and blocked tasks, the final review's findings, the completion), so only those entries can be Verified; a blueprint item
+// cannot be Verified yet (no evidence is recorded). A stored file is not trusted: on load every other Verified is read as Assumed and every
+// text is redacted again (LoadCorrections says what was corrected).
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -35,8 +39,8 @@ public sealed class BlueprintChange
     public BlueprintKind Kind { get; init; }
     public string Id { get; init; } = "";
     public string? Text { get; init; }
-    public bool Essential { get; init; }
-    public MemoryStatus Status { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Essential { get; init; }
+    public MemoryStatus? Status { get; init; }                     // Add / Update: Assumed when not given; a removal has none
     public IReadOnlyList<string> Files { get; init; } = [];
     public IReadOnlyList<string> Refs { get; init; } = [];
 }
@@ -75,7 +79,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
     public const int MaxRevisions = 2000;
     public const int MaxChanges = 2 * MaxRequirements;   // one revision can replace every requirement (all removed, all added)
     public const int MaxReason = 500;
-    public const int MaxEntryText = 2000;
+    public const int MaxEntryText = TaskBoard.MaxPlanText;   // an entry can hold the whole plan: never cut
     public const int MaxEntries = 10000;
     public const int MaxFiles = 50;
     private const int MaxRefs = 50;
@@ -105,6 +109,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
 
     public IReadOnlyList<BlueprintRevision> Revisions { get { lock (gate) return [.. revisions]; } }
     public IReadOnlyList<ProjectMemoryEntry> Entries { get { lock (gate) return [.. entries]; } }
+    public IReadOnlyList<string> LoadCorrections { get; private set; } = [];   // what Parse corrected in the file (unsupported Verified, unredacted text)
 
     // The current blueprint: the active items, by kind and then by number.
     public IReadOnlyList<BlueprintItem> Blueprint { get { lock (gate) return [.. active.Values.OrderBy(i => i.Kind).ThenBy(i => Number(i.Id))]; } }
@@ -130,7 +135,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         lock (gate)
         {
             if (revisions.Count >= MaxRevisions) return $"The blueprint has {MaxRevisions} revisions: no more can be added.";
-            var (revision, error) = Prepare(revisions.Count + 1, DateTime.UtcNow, author, reason, changes, sourceText, active, used);
+            var (revision, error) = Prepare(revisions.Count + 1, DateTime.UtcNow, author, reason, changes, sourceText, active, used, null);
             if (error is not null) return error;
             Apply(revision!);
             return null;
@@ -143,19 +148,21 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         foreach (var c in revision.Changes)
         {
             if (c.Op == ChangeOp.Remove) { active.Remove(c.Id); continue; }
-            active[c.Id] = new BlueprintItem { Id = c.Id, Kind = c.Kind, Text = c.Text!, Essential = c.Essential, Status = c.Status, Files = c.Files, Refs = c.Refs };
+            active[c.Id] = new BlueprintItem { Id = c.Id, Kind = c.Kind, Text = c.Text!, Essential = c.Essential, Status = c.Status ?? MemoryStatus.Assumed, Files = c.Files, Refs = c.Refs };
             used.Add(c.Id);
         }
     }
 
-    // Validates a revision against the current state (without changing it) and returns it with every text redacted.
+    // Validates a revision against the current state (without changing it) and returns it with every text redacted. <corrections> is given
+    // when the revision is read from a file: an unsupported Verified is then read as Assumed (and noted) instead of refused.
     private static (BlueprintRevision? Revision, string? Error) Prepare(int number, DateTime at, string author, string reason, IReadOnlyList<BlueprintChange>? changes,
-                                                                        string? sourceText, IReadOnlyDictionary<string, BlueprintItem> current, IReadOnlySet<string> usedIds)
+                                                                        string? sourceText, IReadOnlyDictionary<string, BlueprintItem> current, IReadOnlySet<string> usedIds, List<string>? corrections)
     {
         if (author is null || !Author().IsMatch(author)) return (null, $"Unknown author '{author}'.");
         var why = Redaction.Redact(reason ?? "").Trim();
         if (why.Length == 0) return (null, "A revision needs a reason.");
-        if (why.Length > MaxReason) why = why[..MaxReason] + CutMark;
+        // (a file of the first version may hold a reason cut with the cut mark)
+        if (why.Length > MaxReason + (corrections is null ? 0 : CutMark.Length)) return (null, $"The reason is longer than {MaxReason} characters (it is never cut).");
         string? source = null;
         if (sourceText is not null)
         {
@@ -173,7 +180,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             var c = changes[i];
             string Err(string m) => $"Change {i + 1} ({c?.Id}): {m}";
             if (c is null) return (null, $"Change {i + 1} is empty.");
-            if (!Enum.IsDefined(c.Op) || !Enum.IsDefined(c.Kind) || !Enum.IsDefined(c.Status)) return (null, Err("unknown operation, kind or status."));
+            if (!Enum.IsDefined(c.Op) || !Enum.IsDefined(c.Kind) || (c.Status is { } s && !Enum.IsDefined(s))) return (null, Err("unknown operation, kind or status."));
             if (c.Id is null || !ItemId().IsMatch(c.Id) || c.Id[0] != Prefix[c.Kind]) return (null, Err($"the ID of a {c.Kind} must look like {Prefix[c.Kind]}1."));
             if (c.Op == ChangeOp.Add && ids.Contains(c.Id)) return (null, Err("this ID was already used (IDs are never reused)."));
             if (c.Op != ChangeOp.Add && (!state.TryGetValue(c.Id, out var kind) || kind != c.Kind)) return (null, Err("there is no such item."));
@@ -190,9 +197,16 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             if (FilesProblem(c.Files) is { } bad) return (null, Err(bad));
             if (c.Refs is null || c.Refs.Count > MaxRefs) return (null, Err($"at most {MaxRefs} refs."));
             if (c.Refs.FirstOrDefault(r => r is null || !(TaskId().IsMatch(r) || ids.Contains(r) || r == c.Id)) is { } unknown) return (null, Err($"unknown ref '{unknown}'."));
+            var status = c.Status ?? MemoryStatus.Assumed;
+            if (status == MemoryStatus.Verified)
+            {
+                if (corrections is null) return (null, Err("an item is Verified only by evidence the app records, and none is recorded yet: add it as Assumed or Proposed."));
+                corrections.Add($"{c.Id} was Verified in the file without recorded evidence: it is read as Assumed.");
+                status = MemoryStatus.Assumed;
+            }
             state[c.Id] = c.Kind;
             ids.Add(c.Id);
-            clean.Add(new BlueprintChange { Op = c.Op, Kind = c.Kind, Id = c.Id, Text = text, Essential = c.Essential, Status = c.Status, Files = [.. c.Files], Refs = [.. c.Refs] });
+            clean.Add(new BlueprintChange { Op = c.Op, Kind = c.Kind, Id = c.Id, Text = text, Essential = c.Essential, Status = status, Files = [.. c.Files], Refs = [.. c.Refs] });
         }
         if (state.Values.Count(k => k == BlueprintKind.Requirement) > MaxRequirements) return (null, $"The blueprint may hold at most {MaxRequirements} requirements.");
         return (new BlueprintRevision { Number = number, At = at, Author = author, Reason = why, SourceText = source, Changes = clean }, null);
@@ -211,11 +225,18 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
 
     // ---- requirements: captured from the Requirements text (deterministic), with stable IDs ----
 
-    public const double SameRequirement = 0.5;   // word-set similarity from which an edited line is the same requirement (an update keeps its ID)
+    // An edited line keeps its requirement's ID only when the match is reliable; anything unclear gets a new ID (the old one is removed), never a guess.
+    public const double SameRequirement = 0.6;   // content-word similarity from which an edited line can be the same requirement
+    public const int MinSharedWords = 2;         // ... sharing at least this many content words
+    public const double ClearMargin = 0.1;       // ... and clearly closer to it than to any other old or new line
 
-    // Brings the blueprint's requirements in line with the Requirements text: unchanged items (whitespace, bullet style and order do not count)
-    // keep their IDs, edited ones are paired with their old item by word similarity and keep its ID, the rest are added or removed. One revision,
-    // only when something changed. Extracted requirements are Assumed: the split is the app's reading, not a confirmed meaning. null = done.
+    // Brings the blueprint's requirements in line with the Requirements text, with stable IDs. One revision, only when something changed:
+    //  1. the same text (whitespace and bullet style aside) is the same requirement, wherever it moved;
+    //  2. the same words (case and punctuation aside) are the same requirement when no other old or new line has those words;
+    //  3. an edited line is the same requirement when the two are each other's clear best match: similarity >= SameRequirement, at least
+    //     MinSharedWords content words in common, and every other candidate on either side at least ClearMargin less similar;
+    //  everything else is added (a new ID) or removed. The revision's reason counts what was edited, added and removed.
+    // Extracted requirements are Assumed: the split is the app's reading, not a confirmed meaning. null = done.
     public string? SyncRequirements(string requirementsText, string author)
     {
         lock (gate)
@@ -225,45 +246,53 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             var parts = RequirementText.Split(requirementsText ?? "").Select(p => (Text: Redaction.Redact(p.Text).Trim(), p.Line)).Where(p => p.Text.Length > 0).ToList();
             if (parts.FirstOrDefault(p => p.Text.Length > MaxRequirementText) is { Text: not null } longOne)
                 return $"Requirement starting on line {longOne.Line} is longer than {MaxRequirementText} characters: split it.";
-            var wanted = parts.DistinctBy(p => RequirementText.Normalize(p.Text)).ToList();
+            var wanted = parts.DistinctBy(p => RequirementText.Normalize(p.Text)).Select(p => p.Text).ToList();
             var current = active.Values.Where(i => i.Kind == BlueprintKind.Requirement).OrderBy(i => Number(i.Id)).ToList();
 
-            var keptOld = new HashSet<string>();
-            var unmatched = new List<(string Text, int Position)>();
-            for (var i = 0; i < wanted.Count; i++)
+            var leftOld = current.ToList();
+            var leftNew = Enumerable.Range(0, wanted.Count).ToList();
+            var updates = new List<(BlueprintItem Old, string Text)>();
+            // 1. the same text
+            foreach (var n in leftNew.ToList())
+                if (leftOld.FirstOrDefault(o => RequirementText.Normalize(o.Text) == RequirementText.Normalize(wanted[n])) is { } same) { leftOld.Remove(same); leftNew.Remove(n); }
+            // 2. the same words, when they are unique on both sides
+            foreach (var n in leftNew.ToList())
             {
-                var norm = RequirementText.Normalize(wanted[i].Text);
-                if (current.FirstOrDefault(o => !keptOld.Contains(o.Id) && RequirementText.Normalize(o.Text) == norm) is { } same) keptOld.Add(same.Id);
-                else unmatched.Add((wanted[i].Text, i));
+                var words = RequirementText.WordKey(wanted[n]);
+                if (words.Length == 0 || leftNew.Count(x => RequirementText.WordKey(wanted[x]) == words) != 1) continue;
+                if (leftOld.Where(o => RequirementText.WordKey(o.Text) == words).ToList() is not [var old]) continue;
+                updates.Add((old, wanted[n])); leftOld.Remove(old); leftNew.Remove(n);
             }
-            var leftOld = current.Where(o => !keptOld.Contains(o.Id)).ToList();
-            // edited lines: the most similar pairs first (ties: the lower ID, then the earlier line)
-            var pairs = (from o in leftOld from n in unmatched let sim = RequirementText.Similarity(o.Text, n.Text) where sim >= SameRequirement
-                         orderby sim descending, Number(o.Id), n.Position select (o, n)).ToList();
-            var changes = new List<BlueprintChange>();
-            var (pairedOld, pairedNew) = (new HashSet<string>(), new HashSet<int>());
-            foreach (var (o, n) in pairs)
-            {
-                if (pairedOld.Contains(o.Id) || pairedNew.Contains(n.Position)) continue;
-                pairedOld.Add(o.Id);
-                pairedNew.Add(n.Position);
-                changes.Add(new BlueprintChange { Op = ChangeOp.Update, Kind = BlueprintKind.Requirement, Id = o.Id, Text = n.Text, Essential = true, Status = MemoryStatus.Assumed, Files = o.Files, Refs = o.Refs });
-            }
+            // 3. edits: each other's clear best match
+            var score = leftOld.ToDictionary(o => o.Id, o => leftNew.ToDictionary(n => n, n => RequirementText.Compare(o.Text, wanted[n])));
+            bool Clear(double best, IEnumerable<double> others) => others.All(x => x <= best - ClearMargin);
+            foreach (var o in leftOld.ToList())
+                foreach (var n in leftNew.ToList())
+                {
+                    var (sim, shared) = score[o.Id][n];
+                    if (sim < SameRequirement || shared < MinSharedWords) continue;
+                    if (!Clear(sim, leftNew.Where(x => x != n).Select(x => score[o.Id][x].Similarity))) continue;
+                    if (!Clear(sim, leftOld.Where(x => x.Id != o.Id).Select(x => score[x.Id][n].Similarity))) continue;
+                    updates.Add((o, wanted[n])); leftOld.Remove(o); leftNew.Remove(n);
+                    break;
+                }
+
+            var changes = updates.Select(u => new BlueprintChange { Op = ChangeOp.Update, Kind = BlueprintKind.Requirement, Id = u.Old.Id, Text = u.Text, Essential = true, Status = MemoryStatus.Assumed, Files = u.Old.Files, Refs = u.Old.Refs }).ToList();
             var next = Number(NextIdLocked(BlueprintKind.Requirement, used));
-            foreach (var n in unmatched.Where(n => !pairedNew.Contains(n.Position)))
-                changes.Add(new BlueprintChange { Op = ChangeOp.Add, Kind = BlueprintKind.Requirement, Id = "R" + next++, Text = n.Text, Essential = true, Status = MemoryStatus.Assumed });
-            foreach (var o in leftOld.Where(o => !pairedOld.Contains(o.Id)))
+            foreach (var n in leftNew)
+                changes.Add(new BlueprintChange { Op = ChangeOp.Add, Kind = BlueprintKind.Requirement, Id = "R" + next++, Text = wanted[n], Essential = true, Status = MemoryStatus.Assumed });
+            foreach (var o in leftOld)
                 changes.Add(new BlueprintChange { Op = ChangeOp.Remove, Kind = BlueprintKind.Requirement, Id = o.Id });
             if (changes.Count == 0) return null;
             var first = !used.Any(id => id[0] == 'R');
+            var reason = first ? "Requirements captured" : $"Requirements changed: {updates.Count} edited, {leftNew.Count} added, {leftOld.Count} removed";
             if (revisions.Count >= MaxRevisions) return $"The blueprint has {MaxRevisions} revisions: no more can be added.";
-            var (revision, error) = Prepare(revisions.Count + 1, DateTime.UtcNow, author, first ? "Requirements captured" : "Requirements changed", changes, source, active, used);
+            var (revision, error) = Prepare(revisions.Count + 1, DateTime.UtcNow, author, reason, changes, source, active, used, null);
             if (error is not null) return error;
             Apply(revision!);
             return null;
         }
     }
-
 
     // ---- what the board shows, recorded (deterministic and idempotent: the key of an entry says what it stands for) ----
 
@@ -307,15 +336,18 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             else if (plan is not null && plan.Status != MemoryStatus.Outdated && (restarted || p.PlanFeedback is not null && plan.Status == MemoryStatus.Proposed))
                 Mark(plan, MemoryStatus.Outdated, "user");   // sent back, or the project was reset (and maybe started again)
 
-            var tasks = board.Tasks.ToDictionary(t => t.Id);
+            // a task is known by its identity (its id AND when it was created): a number used again - a board made again, a lost write - is
+            // another task, so the entries of the earlier one become Outdated instead of standing for the new one
             foreach (var (state, prefix) in new[] { (TaskState.Completed, "done:"), (TaskState.Blocked, "blocked:") })
             {
-                foreach (var t in tasks.Values.Where(t => t.State == state))
-                    if (Latest(prefix + t.Id) is not { Status: not MemoryStatus.Outdated })
+                var holding = board.Tasks.Where(t => t.State == state).ToList();
+                foreach (var t in holding)
+                    if (Latest(prefix + TaskKey(t)) is not { Status: not MemoryStatus.Outdated })
                         Add(state == TaskState.Completed ? MemoryLayer.Task : MemoryLayer.Knowledge, MemoryStatus.Verified,
-                            state == TaskState.Completed ? $"{t.Id} completed (approved by the Reviewer): {t.Title}" : $"{t.Id} is Blocked: {t.Note ?? "no reason given."}", prefix + t.Id, t.Id);
-                foreach (var e in entries.Where(e => e.Key.StartsWith(prefix, StringComparison.Ordinal) && e.Status != MemoryStatus.Outdated).ToList())
-                    if (!tasks.TryGetValue(e.Key[prefix.Length..], out var t) || t.State != state) Mark(e, MemoryStatus.Outdated, "app");
+                            state == TaskState.Completed ? $"{t.Id} completed (approved by the Reviewer): {t.Title}" : $"{t.Id} is Blocked: {t.Note ?? "no reason given."}", prefix + TaskKey(t), t.Id);
+                var current = holding.Select(t => prefix + TaskKey(t)).ToHashSet();
+                foreach (var e in entries.Where(e => e.Key.StartsWith(prefix, StringComparison.Ordinal) && e.Status != MemoryStatus.Outdated && !current.Contains(e.Key)).ToList())
+                    Mark(e, MemoryStatus.Outdated, "app");
             }
 
             if (p.Status == ProjectStatus.NeedsAttention && !string.IsNullOrWhiteSpace(p.FinalFeedback))
@@ -334,12 +366,16 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         }
     }
 
-    // The text as an entry stores it (redacted, trimmed, cut), to compare with what is stored.
-    private static string StoredText(string text)
-    {
-        var clean = Redaction.Redact(text).Trim();
-        return clean.Length > MaxEntryText ? clean[..MaxEntryText] + CutMark : clean;
-    }
+    // A task's identity in the entry keys: its id and its creation time.
+    private static string TaskKey(TaskItem t) => $"{t.Id}@{t.CreatedAt.Ticks}";
+
+    // The text as an entry stores it (redacted and trimmed; never cut), to compare with what is stored.
+    private static string StoredText(string text) => Redaction.Redact(text).Trim();
+
+    // Only what the app derives from the board can be Verified (see the top of this file).
+    private static readonly string[] DerivedKeys = ["done:", "blocked:", "final:", "completed:"];
+    private static bool Derived(string? source, string? key) =>
+        source == "app" && key is not null && (key == "plan" || DerivedKeys.Any(k => key.StartsWith(k, StringComparison.Ordinal)));
 
     // ---- the memory: entries are added and change status; nothing is deleted ----
 
@@ -349,7 +385,11 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         lock (gate)
         {
             var now = DateTime.UtcNow;
+            var tooLong = $"An entry's text is longer than {MaxEntryText} characters (it is never cut).";
+            if ((text ?? "").Length > MaxEntryText) return tooLong;   // (before the redaction, which is slow on huge texts)
             var clean = StoredText(text ?? "");
+            if (clean.Length > MaxEntryText) return tooLong;
+            if (status == MemoryStatus.Verified && !Derived(source, key)) return "Only a fact the app derives from the board can be Verified.";
             var entry = new ProjectMemoryEntry { Id = "E" + nextEntry, Layer = layer, Status = status, Text = clean, Source = source, TaskId = taskId, Refs = [.. refs ?? []], Files = [.. files ?? []],
                                           Key = key, CreatedAt = now, UpdatedAt = now };
             if (EntryProblem(entry, used) is { } error) return error;
@@ -367,6 +407,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             if (entries.Find(e => e.Id == entryId) is not { } entry) return $"There is no entry {entryId}.";
             if (!Enum.IsDefined(status)) return "Unknown status.";
             if (by is null || !Author().IsMatch(by)) return $"Unknown author '{by}'.";
+            if (status == MemoryStatus.Verified && !Derived(entry.Source, entry.Key)) return "Only a fact the app derives from the board can be Verified.";
             (entry.Status, entry.StatusBy, entry.UpdatedAt) = (status, by, DateTime.UtcNow);
             return null;
         }
@@ -378,7 +419,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         if (e.Source is null || !Author().IsMatch(e.Source)) return $"Unknown source '{e.Source}'.";
         if (e.StatusBy is not null && !Author().IsMatch(e.StatusBy)) return $"Unknown author '{e.StatusBy}'.";
         if (e.Key is null || !Key().IsMatch(e.Key)) return "An entry needs a key (printable, without spaces, at most 200 characters).";
-        if (string.IsNullOrWhiteSpace(e.Text) || e.Text.Length > MaxEntryText + CutMark.Length) return "An entry needs a text of at most " + MaxEntryText + " characters.";
+        if (string.IsNullOrWhiteSpace(e.Text) || e.Text.Length > MaxEntryText) return "An entry needs a text of at most " + MaxEntryText + " characters.";
         if (e.TaskId is not null && !TaskId().IsMatch(e.TaskId)) return $"Unknown task '{e.TaskId}'.";
         if (e.Refs is null || e.Refs.Count > MaxRefs || e.Refs.Any(r => r is null || !(TaskId().IsMatch(r) || usedIds.Contains(r)))) return "An entry refers to an unknown ID.";
         return FilesProblem(e.Files);
@@ -419,13 +460,14 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         if (file.Version != 1) throw Bad($"unsupported version {file.Version}.");
         if (file.Workflow != workflow || !string.Equals(file.Workspace, workspace, StringComparison.OrdinalIgnoreCase)) throw Bad("it belongs to another workflow or workspace.");
         var memory = new ProjectMemory(workflow, workspace);
+        var corrections = new List<string>();
         var stored = file.Revisions ?? [];
         if (stored.Count > MaxRevisions) throw Bad($"more than {MaxRevisions} revisions.");
         for (var i = 0; i < stored.Count; i++)
         {
             var r = stored[i] ?? throw Bad($"revision {i + 1} is empty.");
             if (r.Number != i + 1) throw Bad($"revision {i + 1} is numbered {r.Number}: the history is not in order.");
-            var (revision, error) = Prepare(r.Number, r.At, r.Author, r.Reason, r.Changes, r.SourceText, memory.active, memory.used);
+            var (revision, error) = Prepare(r.Number, r.At, r.Author, r.Reason, r.Changes, r.SourceText, memory.active, memory.used, corrections);
             if (error is not null) throw Bad($"revision {r.Number} does not apply: {error}");
             memory.Apply(revision!);
         }
@@ -438,10 +480,23 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             if (e is null || EntryId().Match(e.Id ?? "") is not { Success: true } m || !seen.Add(e.Id!)) throw Bad($"an entry has an invalid or repeated id ({e?.Id}).");
             if (EntryProblem(e, memory.used) is { } error) throw Bad($"entry {e.Id}: {error}");
             highest = Math.Max(highest, int.Parse(m.Groups[1].Value));
-            memory.entries.Add(e);
+            var entry = e;
+            if (Redaction.Redact(e.Text) is var redacted && redacted != e.Text)
+            {
+                entry = new ProjectMemoryEntry { Id = e.Id, Layer = e.Layer, Status = e.Status, Text = redacted, Source = e.Source, TaskId = e.TaskId, Refs = e.Refs, Files = e.Files,
+                                                 Key = e.Key, CreatedAt = e.CreatedAt, UpdatedAt = e.UpdatedAt, StatusBy = e.StatusBy };
+                corrections.Add($"{e.Id} held text that looks like a credential: it is redacted.");
+            }
+            if (entry.Status == MemoryStatus.Verified && !Derived(entry.Source, entry.Key))
+            {
+                (entry.Status, entry.StatusBy, entry.UpdatedAt) = (MemoryStatus.Assumed, "app", DateTime.UtcNow);
+                corrections.Add($"{e.Id} was Verified in the file, but it is not a fact the app derives from the board: it is read as Assumed.");
+            }
+            memory.entries.Add(entry);
         }
         if (file.NextEntry <= highest || file.NextEntry < 1) throw Bad("the entry counter is behind its entries.");
         memory.nextEntry = file.NextEntry;
+        memory.LoadCorrections = corrections;
         return memory;
     }
 }

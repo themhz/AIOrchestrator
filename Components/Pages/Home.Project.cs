@@ -61,6 +61,12 @@ public partial class Home
 
     private ProjectDirector NewDirector() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save, memoryStore: ProjectMemoryStore.Default);
 
+    // The panel shows long memory texts shortened (the memory itself keeps them whole; an entry can show all of it).
+    private const int MemoryExcerptChars = 400;
+    private static string MemoryExcerpt(string text) => text.Length <= MemoryExcerptChars ? text : text[..MemoryExcerptChars].TrimEnd() + " …";
+
+    // Shows the memory as stored, then the board as it is now (for the view only, never saved). Called when the panel opens, when a page
+    // takes over a running project, after every save of the memory during a run, and after the run.
     private void LoadProjectMemory()
     {
         if (board is null || wfName is null) { (projMemory, projMemoryError) = (null, null); return; }
@@ -188,6 +194,8 @@ public partial class Home
             TaskStore.Save(board);
             ProjectResult result;
             var director = NewDirector();
+            var shown = rs;   // every page that shows this run sees the memory as it grows
+            director.MemorySaved = () => { foreach (var page in shown.Viewers()) _ = page.InvokeAsync(() => { page.LoadProjectMemory(); page.StateHasChanged(); }); };
             try { result = await director.RunAsync(cb, ctx.Recorder, ctx.Sessions, pause, ct); }
             catch (Exception ex) when (board is { Project.Status: ProjectStatus.Running })
             {

@@ -55,12 +55,14 @@ try
               "a 50,000-char requirement is kept whole");
     }
 
-    Console.WriteLine("4. entries: text cut, status changes recorded");
+    Console.WriteLine("4. entries: text never cut, status changes recorded");
     {
         var m = new ProjectMemory("wf", null);
         Check(m.Remember(MemoryLayer.Knowledge, MemoryStatus.Assumed, new string('k', 2500), "app", "k1") is null, "a long entry is remembered");
         var e = m.Entries[0];
-        Check(e.Id == "E1" && e.Text.EndsWith("… (cut)") && e.Text.Length < 2100, "its text is cut to the limit");
+        Check(e.Id == "E1" && e.Text.Length == 2500, "its text is kept whole");
+        Check(m.Remember(MemoryLayer.Knowledge, MemoryStatus.Assumed, new string('k', ProjectMemory.MaxEntryText + 1), "app", "k9") is { } tooLong && tooLong.Contains("never cut") && m.Entries.Count == 1,
+              "an entry over the limit is refused, not cut");
         Check(m.SetStatus("E1", MemoryStatus.Outdated, "user") is null && m.Entries[0].Status == MemoryStatus.Outdated && m.Entries[0].StatusBy == "user", "a status change records who made it");
         Check(m.SetStatus("E9", MemoryStatus.Verified, "user") is not null, "an unknown entry is refused");
         Check(m.Remember(MemoryLayer.Task, MemoryStatus.Verified, "x", "someone", "k2") is not null && m.Remember(MemoryLayer.Task, MemoryStatus.Verified, " ", "app", "k2") is not null && m.Remember(MemoryLayer.Task, MemoryStatus.Verified, "x", "app", "") is not null,
@@ -69,9 +71,9 @@ try
 
         Console.WriteLine("5. entries are never pruned");
         var full = new ProjectMemory("wf", null);
-        for (var i = 0; i < ProjectMemory.MaxEntries; i++) full.Remember(MemoryLayer.Task, i == 0 ? MemoryStatus.Outdated : MemoryStatus.Verified, "e" + i, "app", "k" + i);
+        for (var i = 0; i < ProjectMemory.MaxEntries; i++) full.Remember(MemoryLayer.Task, i == 0 ? MemoryStatus.Outdated : MemoryStatus.Assumed, "e" + i, "app", "k" + i);
         Check(full.Entries.Count == ProjectMemory.MaxEntries, $"{ProjectMemory.MaxEntries} entries");
-        Check(full.Remember(MemoryLayer.Task, MemoryStatus.Verified, "one more", "app", "more") is { } why && why.Contains("full") && full.Entries.Count == ProjectMemory.MaxEntries && full.Entries[0].Id == "E1",
+        Check(full.Remember(MemoryLayer.Task, MemoryStatus.Assumed, "one more", "app", "more") is { } why && why.Contains("full") && full.Entries.Count == ProjectMemory.MaxEntries && full.Entries[0].Id == "E1",
               "the next one is refused and nothing is deleted");
     }
 
@@ -95,7 +97,7 @@ try
         var back = ProjectMemory.Parse(json, "wf", "C:\\ws");
         Check(back.ToJson() == json, "Parse(ToJson()) writes the same JSON");
         Check(back.NextId(Req) == "R3" && back.Blueprint.Single().Id == "R1" && back.Entries.Single().StatusBy == "user", "IDs, blueprint and entries are read back");
-        back.Remember(MemoryLayer.Task, MemoryStatus.Verified, "next", "app", "n");
+        back.Remember(MemoryLayer.Task, MemoryStatus.Assumed, "next", "app", "n");
         Check(back.Entries.Last().Id == "E2", "entry ids go on after a reload");
 
         void Damaged(string what, Action<JsonObject> spoil)
@@ -135,7 +137,7 @@ try
         Check(m.Revisions.Count == 1, "the same text again makes no revision");
         m.SyncRequirements(Shop.Replace("- Admins manage products", "- Admins manage products and prices"), "user");
         var edit = m.Revisions.Last();
-        Check(m.Revisions.Count == 2 && edit.Reason == "Requirements changed" && edit.Changes.Count == 1 && edit.Changes[0] is { Op: ChangeOp.Update, Id: "R3" },
+        Check(m.Revisions.Count == 2 && edit.Reason == "Requirements changed: 1 edited, 0 added, 0 removed" && edit.Changes.Count == 1 && edit.Changes[0] is { Op: ChangeOp.Update, Id: "R3" },
               "edit keeps ID: one Update of R3, no Add: " + string.Join(", ", edit.Changes.Select(c => c.Op + " " + c.Id)));
 
         Console.WriteLine("10. reorder, rewrite, whitespace and bullet style");
@@ -177,7 +179,9 @@ try
         b.Add(new TaskInput("Checkout", "", TaskPriority.Medium, ["pays"], [], "agent-2", TaskState.Pending), agents, out _);
         return b;
     }
-    ProjectMemoryEntry? ByKey(ProjectMemory m, string key) => m.Entries.LastOrDefault(e => e.Key == key);
+    // a task's entries are keyed by its identity (done:task-1@<created>): "done:task-1" finds the latest of task-1
+    bool Is(ProjectMemoryEntry e, string key) => e.Key == key || e.Key.StartsWith(key + "@", StringComparison.Ordinal);
+    ProjectMemoryEntry? ByKey(ProjectMemory m, string key) => m.Entries.LastOrDefault(e => Is(e, key));
 
     Console.WriteLine("12. plan lifecycle");
     {
@@ -232,7 +236,7 @@ try
         Check(ByKey(m, "done:task-1") is { Status: MemoryStatus.Outdated }, "un-completed task: its entry is Outdated");
         b.Get("task-1")!.State = TaskState.Completed;
         m.Observe(b);
-        Check(m.Entries.Count(e => e.Key == "done:task-1") == 2 && ByKey(m, "done:task-1") is { Status: MemoryStatus.Verified }, "completed again: a new Verified entry (the old one stays Outdated)");
+        Check(m.Entries.Count(e => Is(e, "done:task-1")) == 2 && ByKey(m, "done:task-1") is { Status: MemoryStatus.Verified }, "completed again: a new Verified entry (the old one stays Outdated)");
         b.Delete("task-1", out _);
         Check(m.Observe(b) && ByKey(m, "done:task-1") is { Status: MemoryStatus.Outdated }, "a deleted task's entry is Outdated");
         (b.Get("task-2")!.State, b.Get("task-2")!.Note) = (TaskState.Blocked, "sent back 3 times");
@@ -265,6 +269,82 @@ try
         var m = new ProjectMemory("wf", null);
         m.SyncRequirements("- The CLI accepts --token" + NL + "- Users log in", "user");
         Check(m.Blueprint.Count == 2 && m.Blueprint[1].Text == "Users log in", "two bullets stay two requirements: " + Texts(m));
+    }
+
+    Console.WriteLine("18. an ID is kept only when the match is reliable");
+    {
+        string Ops(BlueprintRevision r) => string.Join(", ", r.Changes.Select(c => c.Op + " " + c.Id));
+        var m = new ProjectMemory("wf", null);
+        m.SyncRequirements("- The app must support login" + NL + "- The app must support export", "user");
+        m.SyncRequirements("- The app must support login" + NL + "- The app must support search", "user");
+        Check(Ops(m.Revisions.Last()) == "Add R3, Remove R2", "export -> search shares only boilerplate: a new requirement, not an edit of R2: " + Ops(m.Revisions.Last()));
+
+        var tie = new ProjectMemory("wf", null);
+        tie.SyncRequirements("- Admins can export the monthly sales report as PDF" + NL + "- Admins can export the monthly sales report as CSV", "user");
+        tie.SyncRequirements("- Admins can export the monthly sales report as XLSX", "user");
+        Check(Ops(tie.Revisions.Last()) == "Add R3, Remove R1, Remove R2", "a line as close to R1 as to R2 is ambiguous: a new ID, never a guess: " + Ops(tie.Revisions.Last()));
+
+        var clear = new ProjectMemory("wf", null);
+        clear.SyncRequirements("- Users can create orders from the cart" + NL + "- Users can delete saved addresses", "user");
+        clear.SyncRequirements("- Users can create orders from the cart page", "user");
+        Check(Ops(clear.Revisions.Last()) == "Update R1, Remove R2" && clear.Revisions.Last().Reason == "Requirements changed: 1 edited, 0 added, 1 removed",
+              "a clear edit keeps its ID, and the revision says what was edited: " + Ops(clear.Revisions.Last()) + " / " + clear.Revisions.Last().Reason);
+
+        var moved = new ProjectMemory("wf", null);
+        moved.SyncRequirements("- Users can register" + NL + "- Admins log in", "user");
+        moved.SyncRequirements("- ADMINS LOG IN." + NL + "- Users can register", "user");
+        Check(Ops(moved.Revisions.Last()) == "Update R2", "the same words moved (case and punctuation aside) keep their ID: " + Ops(moved.Revisions.Last()));
+    }
+
+    Console.WriteLine("19. a task's entries belong to that task, not to its number");
+    {
+        var (b, m) = (NewBoard(), new ProjectMemory("wf", null));
+        (b.Get("task-1")!.State, b.Get("task-1")!.CreatedAt) = (TaskState.Completed, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        m.Observe(b);
+        var again = NewBoard();                                   // the board was deleted and made again: task-1 is another task
+        (again.Get("task-1")!.State, again.Get("task-1")!.CreatedAt, again.Get("task-1")!.Title) = (TaskState.Completed, new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc), "Login");
+        m.Observe(again);
+        var entries = m.Entries.Where(e => Is(e, "done:task-1")).ToList();
+        Check(entries.Count == 2 && entries[0].Status == MemoryStatus.Outdated && entries[1] is { Status: MemoryStatus.Verified } && entries[1].Text.EndsWith("Login"),
+              "a reused task number: the old task's entry is Outdated, the new task gets its own: " + string.Join(" | ", entries.Select(e => e.Status + " " + e.Text)));
+        var legacy = new ProjectMemory("wf", null);
+        legacy.Remember(MemoryLayer.Task, MemoryStatus.Verified, "task-1 completed (approved by the Reviewer): Catalog page", "app", "done:task-1", "task-1");
+        legacy.Observe(b);
+        Check(legacy.Entries[0].Status == MemoryStatus.Outdated && legacy.Entries.Count(e => e.Status == MemoryStatus.Verified && Is(e, "done:task-1")) == 1,
+              "an entry of the previous version (no task identity) is replaced by one with it");
+    }
+
+    Console.WriteLine("20. a loaded file is validated: no unsupported Verified, no unredacted credential");
+    {
+        var secret = "sk-" + new string('c', 40);
+        var m = new ProjectMemory("wf", null);
+        m.SyncRequirements("- a", "user");
+        m.Remember(MemoryLayer.Knowledge, MemoryStatus.Assumed, "a note", "app", "note1");
+        m.Remember(MemoryLayer.Task, MemoryStatus.Verified, "task-1 completed", "app", "done:task-1@1", "task-1");
+        Check(m.Remember(MemoryLayer.Knowledge, MemoryStatus.Verified, "a claim", "app", "note2") is not null && m.SetStatus("E1", MemoryStatus.Verified, "user") is not null,
+              "only what the app derives from the board can be Verified (Remember and SetStatus refuse the rest)");
+        Check(m.Commit("user", "x", [new() { Op = ChangeOp.Add, Kind = Req, Id = "R2", Text = "b", Status = MemoryStatus.Verified }]) is not null, "a Verified blueprint item is refused (no evidence is recorded yet)");
+        var node = JsonNode.Parse(m.ToJson())!.AsObject();
+        node["revisions"]![0]!["changes"]![0]!["status"] = "Verified";
+        node["entries"]![0]!["status"] = "Verified";
+        node["entries"]![0]!["text"] = "use " + secret;
+        var back = ProjectMemory.Parse(node.ToJsonString(), "wf", null);
+        Check(back.Blueprint.Single().Status == MemoryStatus.Assumed, "a requirement made Verified by hand is read as Assumed");
+        Check(back.Entries[0] is { Status: MemoryStatus.Assumed, StatusBy: "app" } && back.Entries[1].Status == MemoryStatus.Verified, "a hand-made Verified note is read as Assumed; the app's own fact stays Verified");
+        Check(!back.ToJson().Contains(secret), "a credential written into the file is redacted on load");
+        Check(back.LoadCorrections.Count == 3, "each correction is reported: " + string.Join(" / ", back.LoadCorrections));
+
+        Console.WriteLine("21. nothing authoritative is cut");
+        var b = NewBoard();
+        (b.Project.Status, b.Project.Phase, b.Project.Plan) = (ProjectStatus.AwaitingApproval, ProjectPhase.PlanApproval, string.Concat(Enumerable.Repeat("step ", 6_000)) + "END");
+        var pm = new ProjectMemory("wf", null);
+        pm.Observe(b);
+        Check(ByKey(pm, "plan") is { } plan && plan.Text.Length == 30_003 && plan.Text.EndsWith("END"), "a 30,000-character plan is kept whole");
+        Check(pm.Commit("user", new string('r', ProjectMemory.MaxReason + 1), [Add(Req, "R1", "x")]) is { } why && why.Contains("reason"), "an over-long reason is refused, not cut");
+        pm.Commit("user", "add", [Add(Req, "R1", "x")]);
+        pm.Commit("user", "drop", [Rem(Req, "R1")]);
+        var removal = JsonNode.Parse(pm.ToJson())!["revisions"]![1]!["changes"]![0]!.AsObject();
+        Check(!removal.ContainsKey("status") && !removal.ContainsKey("text"), "a removal is stored without a status or text: " + removal.ToJsonString());
     }
 
     Console.WriteLine("15. the store: save and load");

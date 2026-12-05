@@ -459,3 +459,5 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .status-proposed { color: #0969da; }
 .status-outdated { color: #6e7781; text-decoration: line-through; }
 .proj-memory-error { margin: 8px 0; }
+.proj-memory .proj-entry-more summary { font-weight: normal; font-size: 0.8em; color: #57606a; }
+.proj-entry-full { white-space: pre-wrap; max-height: 20em; overflow: auto; margin: 2px 0; font-size: 0.85em; }
