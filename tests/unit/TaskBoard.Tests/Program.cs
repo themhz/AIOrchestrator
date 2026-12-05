@@ -25,7 +25,7 @@ try
         var t = Add(b, In("Build the API", [], "agent-2", TaskState.InReview, TaskPriority.Critical, "Details", ["returns 200", "has tests"]));
         Check(t.Id == "task-1" && t.Title == "Build the API" && t.Description == "Details" && t.Priority == TaskPriority.Critical, "a task has an id, title, description and priority");
         Check(t.AcceptanceCriteria.SequenceEqual(["returns 200", "has tests"]) && t.AssignedAgentId == "agent-2" && t.State == TaskState.InReview, "acceptance criteria, assigned agent and status are kept");
-        Check(Enum.GetValues<TaskState>().Select(TaskBoard.StateLabel).SequenceEqual(["Pending", "In Progress", "In Review", "Completed", "Blocked"]), "the five statuses exist");
+        Check(Enum.GetValues<TaskState>().Select(TaskBoard.StateLabel).SequenceEqual(["Pending", "In Progress", "In Review", "Completed", "Blocked", "Proposed"]), "the five statuses exist, and Proposed (a plan waiting for approval)");
         Check(Enum.GetValues<TaskPriority>().Length == 4, "four priorities");
         Check(b.Add(In("  "), null, out _) is not null, "an empty title is refused");
         Check(b.Add(In(new string('x', 121)), null, out _) is not null && b.Add(In(new string('x', 120)), null, out _) is null, "the title is limited to 120 characters");
@@ -200,6 +200,87 @@ try
         Check(plainFailures > 0, $"(the conflict is real: {plainFailures} of 300 plain replaces failed during {reads} reads)");
         Check(storeFailures == 0, "every save of the store succeeded meanwhile: the replace is tried again for a moment");
         Check(TaskStore.Load("busy", WsA).Get("task-1")!.State == TaskState.Pending && !Directory.EnumerateFiles(Path.Combine(root, "busy"), "*.tmp").Any(), "the last save is on disk and no temporary file is left behind");
+    }
+
+    Console.WriteLine("10. proposed tasks, the project mode and the plan approval");
+    {
+        // a board whose project produced a plan of <n> tasks that wait for the person (as the Project Manager leaves them: Proposed)
+        TaskBoard Proposing(int n = 2, ProjectMode mode = ProjectMode.Waterfall)
+        {
+            var b = new TaskBoard("wf", WsA);
+            b.SetMode(mode);
+            if (mode == ProjectMode.Parallel) b.BeginProject("main", "0123456789abcdef"); else b.BeginProject();
+            b.Project.Plan = "THE PLAN";
+            for (var i = 1; i <= n; i++) Add(b, In("Step " + i, i > 1 ? ["task-" + (i - 1)] : [], "agent-2"));
+            var json = JsonNode.Parse(b.ToJson())!;
+            foreach (var t in json["tasks"]!.AsArray()) t!["state"] = "Proposed";
+            return TaskBoard.Parse(json.ToJsonString(), "wf", WsA);
+        }
+
+        var b = new TaskBoard("wf", WsA);
+        Check(b.EffectiveMode == ProjectMode.Waterfall && b.Project.Mode is null, "an idle project defaults to Waterfall");
+        var legacy = TaskBoard.Parse("""{"version":1,"workflow":"wf","workspace":"C:\\Projects\\Alpha","nextNumber":1,"maxReviewRounds":3,"parallelTasks":3,"project":{"status":"Stopped","phase":"Execution"},"tasks":[]}""", "wf", WsA);
+        Check(legacy.EffectiveMode == ProjectMode.Parallel, "legacy board keeps Parallel (a started project without a mode)");
+        Check(legacy.SetMode(ProjectMode.Waterfall) is not null && legacy.EffectiveMode == ProjectMode.Parallel, "the mode cannot change once a project has started");
+
+        Add(b, In("Open"));
+        Check(b.BeginProject() is { } open && open.Contains("1 open task"), "a project does not start over open tasks");
+        b.SetState("task-1", TaskState.Completed);
+        Check(b.BeginProject() is null && b.Project.Mode == ProjectMode.Waterfall && b.Project.Status == ProjectStatus.Running && b.Project.Phase == ProjectPhase.Architect, "waterfall starts without Git");
+        var p = new TaskBoard("wf", WsA);
+        Check(p.SetMode(ProjectMode.Parallel) is null && p.BeginProject() is not null && p.BeginProject("main", "0123456789abcdef") is null && p.Project.Mode == ProjectMode.Parallel, "parallel still needs branch and commit");
+
+        Check(b.Add(In("Sneaky", state: TaskState.Proposed), null, out _) is not null, "a task cannot be created as Proposed by hand");
+        Check(b.Update("task-1", In("Open", state: TaskState.Proposed), null) is not null, "a task cannot be edited into Proposed by hand");
+
+        var w = Proposing();
+        Check(w.Proposed.Count == 2 && w.Tasks.All(t => t.State == TaskState.Proposed), "the proposal is on the board as Proposed");
+        Check(w.SetState("task-2", TaskState.Pending) is not null && w.Get("task-2")!.State == TaskState.Proposed, "a proposed task cannot be moved by hand");
+        Check(w.Update("task-2", In("Changed", agent: "agent-2"), null) is not null && w.Get("task-2")!.Title == "Step 2", "a proposed task cannot be edited by hand");
+        Check(w.ApprovePlan() is not null && w.RejectPlan("x") is not null, "nothing to approve or reject before the plan waits");
+        Check(new TaskBoard("wf", WsA).AwaitApproval("none") is not null, "no approval without proposed tasks");
+        Check(w.AwaitApproval("2 tasks") is null && w.Project.Status == ProjectStatus.AwaitingApproval && w.Project.Phase == ProjectPhase.PlanApproval && w.Project.Message == "2 tasks", "awaiting approval");
+        Add(w, In("By hand"));
+        var round = TaskBoard.Parse(w.ToJson(), "wf", WsA);
+        Check(round.Project.Status == ProjectStatus.AwaitingApproval && round.Project.Mode == ProjectMode.Waterfall && round.Proposed.Count == 2, "the waiting proposal survives a save and a load");
+        Check(w.ApprovePlan() is null && w.Tasks.Where(t => t.Title.StartsWith("Step")).All(t => t.State == TaskState.Pending) && w.Proposed.Count == 0
+              && w.Project.Phase == ProjectPhase.Execution && w.Project.Status == ProjectStatus.Running && w.Project.Message is null, "approve: Pending, Execution, Running (a task made by hand meanwhile does not get in the way)");
+
+        var r = Proposing();
+        r.AwaitApproval("2 tasks");
+        Check(r.RejectPlan("  ") is not null && r.Proposed.Count == 2, "feedback is required to send a plan back");
+        Check(r.RejectPlan("too big") is null && r.Proposed.Count == 0 && r.Count == 0 && r.Project.Plan is null && r.Project.RejectedPlan == "THE PLAN" && r.Project.PlanFeedback == "too big"
+              && r.Project.Phase == ProjectPhase.Architect && r.Project.Status == ProjectStatus.Running && r.Project.PlanRejections == 1, "reject: proposal gone, back to the Architect with the feedback and the rejected plan");
+        var rt = TaskBoard.Parse(r.ToJson(), "wf", WsA);
+        Check(rt.Project.PlanFeedback == "too big" && rt.Project.RejectedPlan == "THE PLAN" && rt.Project.PlanRejections == 1, "the feedback, the rejected plan and the count are saved");
+
+        var many = Proposing(1);
+        for (var i = 1; i <= TaskBoard.MaxPlanRejections; i++)
+        {
+            many.Project.Plan = "plan " + i;
+            Add(many, In("Again " + i, agent: "agent-2"));
+            var j = JsonNode.Parse(many.ToJson())!; foreach (var t in j["tasks"]!.AsArray()) t!["state"] = "Proposed"; many = TaskBoard.Parse(j.ToJsonString(), "wf", WsA);
+            many.AwaitApproval("plan " + i);
+            many.RejectPlan("no " + i);
+        }
+        Check(many.Project.Status == ProjectStatus.Running && many.Project.PlanRejections == TaskBoard.MaxPlanRejections, $"the Architect re-plans after each of {TaskBoard.MaxPlanRejections} rejections");
+        many.Project.Plan = "plan 4"; Add(many, In("Last", agent: "agent-2"));
+        var last = JsonNode.Parse(many.ToJson())!; foreach (var t in last["tasks"]!.AsArray()) t!["state"] = "Proposed"; many = TaskBoard.Parse(last.ToJsonString(), "wf", WsA);
+        many.AwaitApproval("plan 4");
+        Check(many.RejectPlan("still no") is null && many.Project.Status == ProjectStatus.NeedsAttention && many.Project.Message!.Contains("4 times") && many.Proposed.Count == 0, "the 4th rejection ends as Needs attention");
+
+        var corrective = Proposing(1, ProjectMode.Parallel);
+        corrective.Project.FinalRounds = 1;
+        corrective.AwaitApproval("1 task");
+        Check(corrective.RejectPlan("not these") is null && corrective.Project.Status == ProjectStatus.NeedsAttention && corrective.Project.Message!.Contains("not these") && corrective.Proposed.Count == 0,
+              "rejecting the corrections of a final review ends as Needs attention (the Architect is not asked again)");
+
+        var reset = Proposing();
+        reset.AwaitApproval("2 tasks");
+        reset.ResetProject();
+        Check(reset.Count == 0 && reset.Project.Status == ProjectStatus.Idle && reset.Project.Mode == ProjectMode.Waterfall, "a reset removes the proposal and keeps the mode");
+        var bad = JsonNode.Parse(Proposing().ToJson())!; bad["project"]!["mode"] = "Sideways";
+        Check(Throws(() => TaskBoard.Parse(bad.ToJsonString(), "wf", WsA)) is InvalidDataException, "an unknown mode in a file is refused");
     }
 }
 finally

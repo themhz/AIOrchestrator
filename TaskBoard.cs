@@ -12,15 +12,19 @@ using System.Text.RegularExpressions;
 //   <folder>\<workflow name>\<ws-hash | no-workspace>.json
 // so the board of one workflow never shows up in another workflow, and changing the workspace of a workflow gives another board.
 
-public enum TaskState { Pending, InProgress, InReview, Completed, Blocked }
+// Proposed = planned by the Project Manager in a project and waiting for the person's approval: not on the board's columns, never run, never moved by hand.
+public enum TaskState { Pending, InProgress, InReview, Completed, Blocked, Proposed }
 public enum TaskPriority { Low, Medium, High, Critical }
 // Worktree isolation (see GitWorktrees.cs): where a task is on its way into the integration branch.
 public enum TaskIntegration { None, Approved, Merged, Conflict }
 
 // The autonomous development team mode (see ProjectDirector.cs): where the project is, and the team that was chosen for it. Saved with the board, so a stopped or
 // failed project can be continued and nothing that was done (the Architect's plan, the planning, the completed tasks) is done twice.
-public enum ProjectPhase { None, Architect, Planning, Execution, FinalReview, Done }
-public enum ProjectStatus { Idle, Running, Stopped, Failed, NeedsAttention, Completed }
+// (the phases are in their order: PlanApproval comes after the planning and before the execution)
+public enum ProjectPhase { None, Architect, Planning, PlanApproval, Execution, FinalReview, Done }
+public enum ProjectStatus { Idle, Running, Stopped, Failed, NeedsAttention, Completed, AwaitingApproval }
+// Waterfall: one task at a time, in the plan's order, directly in the Project Workspace (no Git). Parallel: Git worktrees, an integration branch and a merge approval.
+public enum ProjectMode { Parallel, Waterfall }
 
 public sealed class ProjectInfo
 {
@@ -42,6 +46,10 @@ public sealed class ProjectInfo
     public string? ExecutionId { get; set; }                       // the history record of the project's execution: a restart of the application goes on with it
     public ExecutionProfile Profile { get; set; } = ExecutionProfile.Balanced;          // the token economy of the project (see ExecutionProfiles.cs)
     public Dictionary<string, TaskCost> PhaseCosts { get; set; } = [];                  // tokens and estimated cost per phase (architect, plan, implement, review, final-review)
+    public ProjectMode? Mode { get; set; }                         // null = not chosen (see TaskBoard.EffectiveMode)
+    public string? PlanFeedback { get; set; }                      // why the person sent the latest plan back (given to the Architect)
+    public string? RejectedPlan { get; set; }                      // the plan that was sent back (given to the Architect with the feedback)
+    public int PlanRejections { get; set; }                        // how many times the person sent a plan back
 }
 
 public sealed class TaskItem
@@ -93,6 +101,7 @@ public sealed class TaskBoard
 
     // Worktree isolation (optional, off by default; sequential execution in the workspace is the default). See GitWorktrees.cs.
     public const int MaxParallelTasks = 3;
+    public const int MaxPlanRejections = 3;                             // the Architect re-plans after at most this many rejections; the next one needs a person
     public bool UseWorktrees { get; private set; }
     public int ParallelTasks { get; private set; } = MaxParallelTasks;      // how many independent tasks may run at once (worktree mode only)
     public string? ExecutionId { get; set; }                               // the task execution of this board (manual runs and planning, or a project): a restart goes on with it
@@ -189,6 +198,7 @@ public sealed class TaskBoard
     {
         created = null;
         if (tasks.Count >= MaxTasks) return $"A board holds at most {MaxTasks} tasks.";
+        if (input.State == TaskState.Proposed) return ProposedByHand;
         input = Sanitize(input);
         if (CheckAgainstBoard(null, input, knownAgents) is { } error) return error; // a new task has no dependents yet: no cycle is possible
         var now = DateTime.UtcNow;
@@ -201,6 +211,7 @@ public sealed class TaskBoard
     public string? Update(string id, TaskInput input, IReadOnlySet<string>? knownAgents)
     {
         if (Get(id) is not { } task) return $"{id} does not exist.";
+        if (task.State == TaskState.Proposed || input.State == TaskState.Proposed) return task.State == TaskState.Proposed ? AwaitsApproval : ProposedByHand;
         input = Sanitize(input);
         if (CheckAgainstBoard(id, input, knownAgents) is { } error) return error;
         var restarted = task.State != input.State && input.State == TaskState.Pending;
@@ -214,6 +225,8 @@ public sealed class TaskBoard
     {
         if (Get(id) is not { } task) return $"{id} does not exist.";
         if (!Enum.IsDefined(state)) return "Unknown status.";
+        if (task.State == TaskState.Proposed) return AwaitsApproval;
+        if (state == TaskState.Proposed) return ProposedByHand;
         if (task.State != state)
         {
             (task.State, task.UpdatedAt) = (state, DateTime.UtcNow);
@@ -221,6 +234,8 @@ public sealed class TaskBoard
         }
         return null;
     }
+
+    private const string ProposedByHand = "Only a project's plan proposes tasks.", AwaitsApproval = "It is part of a plan that waits for your approval in Project.";
 
     // Deletes a task; the other tasks stop depending on it (<unlinked> = how many did).
     public string? Delete(string id, out int unlinked)
@@ -289,15 +304,76 @@ public sealed class TaskBoard
         return null;
     }
 
-    // A new project: it starts at the Architect. Only from Idle (a project that is running, stopped or finished is continued or reset, never started twice).
-    public string? BeginProject(string targetBranch, string targetCommit)
+    // The mode a project runs in: the chosen one, else Waterfall for a project that has not started and Parallel for one that did (a board saved before
+    // there was a choice: its project ran in worktrees).
+    public ProjectMode EffectiveMode => Project.Mode ?? (Project.Status == ProjectStatus.Idle ? ProjectMode.Waterfall : ProjectMode.Parallel);
+
+    public string? SetMode(ProjectMode mode)
+    {
+        if (!Enum.IsDefined(mode)) return "Unknown mode.";
+        if (Project.Status != ProjectStatus.Idle) return "The mode can only change before a project starts (reset it first).";
+        Project.Mode = mode;
+        return null;
+    }
+
+    // A new project: it starts at the Architect. Only from Idle (a project that is running, stopped or finished is continued or reset, never started twice), and
+    // only on a board without open tasks, so that what runs is exactly the plan the person approves. Parallel needs the user's branch and commit; Waterfall no Git.
+    public string? BeginProject(string? targetBranch = null, string? targetCommit = null)
     {
         if (Project.Status != ProjectStatus.Idle) return "A project is already in progress or finished: continue it, or reset it first.";
-        if (!BaseBranchPattern.IsMatch(targetBranch) || !CommitPattern.IsMatch(targetCommit)) return "Invalid branch or commit.";
+        var open = tasks.Count(t => t.State != TaskState.Completed);
+        if (open > 0) return $"The board has {open} open task(s): finish or delete them on the Task Board first.";
+        var mode = EffectiveMode;
+        if (mode == ProjectMode.Parallel && (targetBranch is null || targetCommit is null || !BaseBranchPattern.IsMatch(targetBranch) || !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
+        if (mode == ProjectMode.Waterfall && (targetBranch is not null && !BaseBranchPattern.IsMatch(targetBranch) || targetCommit is not null && !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile };
+        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Mode = mode };
         (Project.ArchitectId, Project.DeveloperIds) = team;
         return null;
+    }
+
+    // ---- the plan approval: the Project Manager's tasks wait as Proposed until the person approves them (then Pending) or sends the plan back ----
+
+    public IReadOnlyList<TaskItem> Proposed => tasks.Where(t => t.State == TaskState.Proposed).ToList();
+
+    public string? AwaitApproval(string message)
+    {
+        if (!tasks.Any(t => t.State == TaskState.Proposed)) return "There is no proposed task to approve.";
+        (Project.Phase, Project.Status, Project.Message) = (ProjectPhase.PlanApproval, ProjectStatus.AwaitingApproval, Cut(message, MaxNote));
+        return null;
+    }
+
+    public string? ApprovePlan()
+    {
+        if (Project.Status != ProjectStatus.AwaitingApproval) return "No plan is waiting for your approval.";
+        var now = DateTime.UtcNow;
+        foreach (var t in tasks.Where(t => t.State == TaskState.Proposed)) (t.State, t.UpdatedAt) = (TaskState.Pending, now);
+        (Project.Phase, Project.Status, Project.PlanFeedback, Project.Message) = (ProjectPhase.Execution, ProjectStatus.Running, null, null);
+        return null;
+    }
+
+    // Sends the plan back: the proposal is removed and the Architect plans again with the feedback - at most MaxPlanRejections times. The corrections of a final
+    // review that are sent back are not planned again: the project waits for the person.
+    public string? RejectPlan(string feedback)
+    {
+        if (Project.Status != ProjectStatus.AwaitingApproval) return "No plan is waiting for your approval.";
+        var why = ExecutionStore.Clean(feedback?.Trim());
+        if (string.IsNullOrEmpty(why)) return "Say what should change in the plan.";
+        why = Cut(why, MaxFeedback);
+        RemoveProposed();
+        Project.PlanRejections++;
+        if (Project.FinalRounds > 0)
+            (Project.Status, Project.Message) = (ProjectStatus.NeedsAttention, Cut($"You rejected the corrections of the final review: {why}", MaxNote));
+        else if (Project.PlanRejections > MaxPlanRejections)
+            (Project.Status, Project.Message, Project.Phase, Project.Plan) = (ProjectStatus.NeedsAttention, $"The plan was rejected {Project.PlanRejections} times: reset the project to start over.", ProjectPhase.Architect, null);
+        else
+            (Project.RejectedPlan, Project.Plan, Project.PlanFeedback, Project.Phase, Project.Status, Project.Message) = (Project.Plan, null, why, ProjectPhase.Architect, ProjectStatus.Running, null);
+        return null;
+    }
+
+    private void RemoveProposed()
+    {
+        foreach (var t in tasks.Where(t => t.State == TaskState.Proposed).ToList()) Delete(t.Id, out _);
     }
 
     // A stopped, failed or "needs attention" project goes on from where it was (nothing that is done is done again).
@@ -311,8 +387,9 @@ public sealed class TaskBoard
     // Back to "no project": the team stays selected, the tasks stay on the board.
     public void ResetProject()
     {
+        RemoveProposed();
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Profile = Project.Profile };
+        Project = new ProjectInfo { Profile = Project.Profile, Mode = Project.Mode };
         (Project.ArchitectId, Project.DeveloperIds) = team;
     }
 
@@ -580,6 +657,8 @@ public sealed class TaskBoard
             || (project.Message?.Length ?? 0) > MaxNote + 20 || (project.ArchitectId is not null && !AgentIdPattern.IsMatch(project.ArchitectId)) || (project.TargetBranch is not null && !BaseBranchPattern.IsMatch(project.TargetBranch))
             || (project.TargetCommit is not null && !CommitPattern.IsMatch(project.TargetCommit)) || (project.ExecutionId is not null && ExecutionStore.ValidateId(project.ExecutionId) is not null) || (project.IntegratedCommit is not null && !CommitPattern.IsMatch(project.IntegratedCommit)))
             throw Bad("the project data is invalid.");
+        if ((project.Mode is { } mode && !Enum.IsDefined(mode)) || project.PlanRejections is < 0 or > 10 || (project.PlanFeedback?.Length ?? 0) > MaxFeedback + 20 || (project.RejectedPlan?.Length ?? 0) > MaxPlanText + 20)
+            throw Bad("the project's plan approval data is invalid.");
         project.DeveloperIds ??= [];
         project.PhaseCosts ??= [];
         if (!Enum.IsDefined(project.Profile) || project.PhaseCosts.Count > ProjectPhaseNames.Length || project.PhaseCosts.Any(kv => !ProjectPhaseNames.Contains(kv.Key) || kv.Value is null || !kv.Value.Valid))
