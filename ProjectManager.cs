@@ -87,7 +87,7 @@ public static class ProjectManager
     // usage) and, when it answered, the validated, all-or-nothing application of its plan to the board. <agentList> is what it may assign to, <agentIds> what is
     // accepted (the same set). The step is recorded as Failed when the plan was refused.
     public static async Task<PlanRun> RunPlanAsync(AgentStepRunner steps, TaskBoard board, string requirements, string? sourceName, string? source,
-        IEnumerable<(string Id, string Name, string Instructions)> agentList, IReadOnlySet<string> agentIds, string? feedback, string? where, CancellationToken ct, Action<TaskBoard>? save = null, Agent? manager = null, bool project = false)
+        IEnumerable<(string Id, string Name, string Instructions)> agentList, IReadOnlySet<string> agentIds, string? feedback, string? where, CancellationToken ct, Action<TaskBoard>? save = null, Agent? manager = null, bool project = false, bool propose = false)
     {
         Outcome? outcome = null;
         var prompt = BuildPrompt(requirements, sourceName, source, agentList, board.ReviewerAgentId, board.Tasks, feedback, project);
@@ -95,10 +95,10 @@ public static class ProjectManager
         {
             try
             {
-                outcome = Apply(board, ParsePlan(answer), agentIds, dropReviewOnly: project);
+                outcome = Apply(board, ParsePlan(answer), agentIds, dropReviewOnly: project, initialState: propose ? TaskState.Proposed : TaskState.Pending);
                 if (!outcome.Ok) return (null, "The plan was not applied: " + string.Join(" ", outcome.Errors));
                 if (outcome.Created.Count > 0) save?.Invoke(board);
-                return ($"{outcome.Created.Count} task(s) created, {outcome.Skipped.Count} duplicate(s) skipped", null);
+                return ($"{outcome.Created.Count} task(s) {(propose ? "proposed" : "created")}, {outcome.Skipped.Count} duplicate(s) skipped", null);
             }
             catch (InvalidDataException ex) { return (null, "The plan was not applied: " + ex.Message); }
         });
@@ -173,8 +173,10 @@ public static class ProjectManager
     // Every error is reported (at most 10 shown); duplicates are not errors, they are skipped.
     // dropReviewOnly (autonomous projects): tasks that only review / inspect / sign off other work are left out - the reviews and the final review do that - and the
     // tasks that depended on them depend on what they depended on instead.
-    public static Outcome Apply(TaskBoard board, IReadOnlyList<PlannedTask> plan, IReadOnlySet<string> agentIds, bool dropReviewOnly = false)
+    // initialState: Pending (the backlog) or Proposed (a project's plan that waits for the person's approval; see TaskBoard.ApprovePlan).
+    public static Outcome Apply(TaskBoard board, IReadOnlyList<PlannedTask> plan, IReadOnlySet<string> agentIds, bool dropReviewOnly = false, TaskState initialState = TaskState.Pending)
     {
+        if (initialState is not (TaskState.Pending or TaskState.Proposed)) throw new ArgumentException("A plan's tasks are Pending or Proposed.", nameof(initialState));
         var outcome = new Outcome();
         void Err(string message) { if (outcome.Errors.Count < 10) outcome.Errors.Add(message); }
         if (plan.Count == 0) { Err("The Project Manager proposed no tasks."); return outcome; }
@@ -216,7 +218,7 @@ public static class ProjectManager
 
         // 2. duplicates: a title that already exists on the board, or an earlier task of this plan, is not added again
         var existingByTitle = new Dictionary<string, string>();
-        foreach (var t in board.Tasks) existingByTitle.TryAdd(Normalize(t.Title), t.Id);
+        foreach (var t in board.Tasks.Where(t => t.State != TaskState.Proposed)) existingByTitle.TryAdd(Normalize(t.Title), t.Id);   // (a proposal is about to be replaced)
         var canonical = new Dictionary<string, string>();   // plan key -> the task that stands for it (an existing id, or the key of the first plan task with that title)
         var firstOfTitle = new Dictionary<string, string>();
         foreach (var p in plan.Where(p => !dropped.ContainsKey(p.Key)))
@@ -278,6 +280,7 @@ public static class ProjectManager
                     var input = shaped[p.Key].Input with { Dependencies = [.. deps[p.Key].Select(d => ids.TryGetValue(d, out var id) ? id : d)] };
                     if (board.Add(input, agentIds, out var task) is { } addError) return $"'{p.Key}': {addError}";
                     task!.ByProjectManager = true;
+                    task.State = initialState;
                     ids[p.Key] = task.Id;
                     created.Add(task);
                     pending.Remove(p);

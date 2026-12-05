@@ -230,6 +230,20 @@ Console.WriteLine("7. failures, bad answers, Stop, safety limits");
         await new TaskRunner(b2, agents3, "R", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
         Check(calls.Count == 1 && calls[0].StartsWith("Reviewer") && b2.Get("task-1")!.State == TaskState.Completed, "the next run only reviews it");
     }
+
+Console.WriteLine("9. a project's plan is proposed for approval, not added to the backlog");
+{
+    var b = NewBoard();
+    var o = ProjectManager.Apply(b, ProjectManager.ParsePlan(P(T("a", "One"), T("b", "Two", dependsOn: ["a"]))), AGENTS, initialState: TaskState.Proposed);
+    Check(o.Ok && b.Count == 2 && b.Tasks.All(t => t.State == TaskState.Proposed && t.ByProjectManager) && b.Get("task-2")!.Dependencies.SequenceEqual(["task-1"]), "a proposed plan is validated the same way and kept as Proposed");
+    var bad = ProjectManager.Apply(b, ProjectManager.ParsePlan(P(T("x", "Ghost", "agent-9"))), AGENTS, initialState: TaskState.Proposed);
+    Check(!bad.Ok && b.Count == 2, "a bad proposal adds nothing");
+    Check(Throws(() => ProjectManager.Apply(b, ProjectManager.ParsePlan(P(T("c", "Three"))), AGENTS, initialState: TaskState.Completed)) is ArgumentException, "only Pending or Proposed");
+    var again = ProjectManager.Apply(b, ProjectManager.ParsePlan(P(T("a", "One"))), AGENTS, initialState: TaskState.Proposed);
+    Check(again.Ok && again.Created.Count == 1 && again.Skipped.Count == 0, "a title that is only proposed does not count as an existing task (the proposal is about to be replaced)");
+    var normal = NewBoard();
+    Check(ProjectManager.Apply(normal, ProjectManager.ParsePlan(P(T("a", "One"))), AGENTS).Created.Single().State == TaskState.Pending, "without it the tasks are Pending as before");
+}
     // the safety limit on agent runs
     {
         var b = NewBoard();
