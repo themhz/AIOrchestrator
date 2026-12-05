@@ -45,7 +45,7 @@ public partial class Home
 
     private async Task LoadPreviewAsync()
     {
-        if (board is not { Project: { Status: ProjectStatus.Completed, IntegratedCommit: null } } || workspace is null || wfName is null) { (projPreview, projPreviewError) = (null, null); return; }
+        if (board is not { Project: { Status: ProjectStatus.Completed, IntegratedCommit: null } } || board.EffectiveMode != ProjectMode.Parallel || workspace is null || wfName is null) { (projPreview, projPreviewError) = (null, null); return; }
         try
         {
             var preview = await NewDirector().PreviewAsync(CancellationToken.None);

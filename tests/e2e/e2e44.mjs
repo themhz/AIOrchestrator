@@ -71,5 +71,65 @@ console.log("-- 1: the Task Board shows the loaded workflow's board, also while 
   check("the run stopped", await waitFor(async () => !(await exists(".canvas.running")), 60));
 }
 
+console.log("-- 2: a waterfall project: the plan waits for approval, a rejection goes back to the Architect, then one task at a time in the folder");
+{
+  const SHOP = folder("shop");
+  wf("shop", SHOP, [Rq,
+    { id: "agent-1", type: "agent", x: 460, y: 100, slot: 1, name: "Architect", instructions: "ARCH\nSTUBFINAL PLAN: the catalog first, then the cart" },
+    { id: "agent-2", type: "agent", x: 460, y: 700, slot: 2, name: "Developer", instructions: "DEV\nSTUBMSG working on it\nSTUBFILE add src/a.js\nSTUBCMD 3 0 npm test\nSTUBFINAL implemented", sandbox: "workspace-write" },
+    { id: "agent-3", type: "agent", x: 900, y: 100, slot: 3, name: "Reviewer", instructions: 'REV\nSTUBFINAL {"approved": true}', sandbox: "workspace-write" }]);
+  fs.writeFileSync(PMFILE, JSON.stringify({ tasks: [
+    { key: "a", title: "Build the catalog", description: "d", priority: "Low", acceptanceCriteria: ["lists products"], dependsOn: [], agent: "agent-2" },
+    { key: "b", title: "Build the cart", description: "d", priority: "Critical", acceptanceCriteria: ["adds products"], dependsOn: [], agent: "agent-2" }] }));
+  fs.rmSync(LOG, { force: true }); fs.rmSync(EXECLOG, { force: true });
+  await fresh(); await loadFile("shop");
+  await click(".proj-open"); await sleep(1200);
+  check("a new project is a Waterfall by default, and the intro says so", (await ev(`document.querySelector('.proj-mode')?.value`)) === "Waterfall" && /one at a time/.test((await txt(".proj-intro")) ?? ""), await ev(`document.querySelector('.proj-mode')?.value`));
+  await pick(".proj-architect", "agent-1"); await pick(".proj-reviewer", "agent-3"); await click('.proj-dev-check[data-agent="agent-2"]'); await sleep(400);
+  check("no Git repository is needed: Start Project is enabled", (await disabled(".proj-start")) === false && !fs.existsSync(path.join(SHOP, ".git")), await txt(".proj-hint"));
+  await click(".proj-start");
+  check("the plan waits for approval", await waitFor(() => exists(".proj-plan-approval"), 60) && (await status()) === "Awaiting your approval", await status());
+  check("the plan and its two proposed tasks are shown", (await ev(`document.querySelectorAll('.proj-proposed-task').length`)) === 2 && /the catalog first/.test((await txt(".proj-plan-text")) ?? ""));
+  check("the phase tracker shows Plan approval as the current step", (await phases()).some(p => p === "Plan approval:current"), JSON.stringify(await phases()));
+  check("no Developer has started", !names().includes("DEV") && names().filter(n => n === "ARCH").length === 1, JSON.stringify(names()));
+  await click(".proj-close"); await sleep(300);
+  await click(".task-open"); await sleep(800);
+  check("the Task Board's columns hold nothing yet, and it says a plan waits for approval", (await ev(`document.querySelectorAll('.task-card').length`)) === 0 && /waiting for your approval/.test((await txt(".task-proposed-notice")) ?? ""));
+  check("the board file keeps them as Proposed", boardOf("shop").tasks.every(t => t.state === "Proposed"));
+  await click(".task-close"); await sleep(300);
+  await click(".proj-open"); await sleep(800);
+
+  await click(".proj-reject-plan");
+  check("sending it back needs feedback", (await disabled(".proj-reject-send")) === true);
+  await type(".proj-reject-feedback", "smaller tasks please");
+  await click(".proj-reject-send");
+  check("the Architect planned again with the feedback", await waitFor(async () => names().filter(n => n === "ARCH").length === 2 && (await exists(".proj-plan-approval")), 60)
+        && calls().filter(c => c.startsWith("ARCH")).at(-1).includes("smaller tasks please"));
+  check("the new proposal replaced the old one", (await ev(`document.querySelectorAll('.proj-proposed-task').length`)) === 2 && boardOf("shop").tasks.filter(t => t.state === "Proposed").length === 2 && boardOf("shop").tasks.length === 2);
+
+  await click(".proj-approve-plan");
+  let most = 0, sawLog = false, logRows = 0, logText = "";
+  const watching = waitFor(async () => {
+    const b = boardOf("shop");
+    most = Math.max(most, b.tasks.filter(t => t.state === "InProgress" || t.state === "InReview").length);
+    const rows = await ev(`document.querySelectorAll('#node-agent-2 .live-recent-ev').length`);
+    if (rows > 0 && !sawLog) { logRows = rows; logText = await txt("#node-agent-2 .live-recent"); sawLog = /npm test/.test(logText) && /src\/a\.js/.test(logText); }
+    return (await status()) === "Completed";
+  }, 180);
+  check("the project is Completed", await watching, await status());
+  check("never more than one task at a time", most === 1, String(most));
+  check("while the Developer worked, its node showed its last events (at most 5 lines): the command and the file change", sawLog && logRows <= 5, `${logRows} rows: ${logText}`);
+  const order = names().filter(n => n === "DEV" || n === "REV");
+  check("each task was built and then reviewed before the next; the final review last", JSON.stringify(order) === JSON.stringify(["DEV", "REV", "DEV", "REV", "REV"]), JSON.stringify(order));
+  const devCalls = calls().filter(c => c.startsWith("DEV"));
+  check("the plan's order: the catalog (Low) before the cart (Critical)", /Build the catalog/.test(devCalls[0]) && /Build the cart/.test(devCalls[1]));
+  const ex = execs();
+  check("the Developer worked in the folder itself; the final review was read-only there", ex.filter(x => x.agent === "DEV").every(x => cdOf(x).toLowerCase() === SHOP.toLowerCase() && sandboxOf(x) === "workspace-write")
+        && sandboxOf(ex.filter(x => x.agent === "REV").at(-1)) === "read-only" && cdOf(ex.filter(x => x.agent === "REV").at(-1)).toLowerCase() === SHOP.toLowerCase());
+  check("no Git: no repository, no worktrees, and no merge approval step", !fs.existsSync(path.join(SHOP, ".git")) && !fs.existsSync(SHOP + ".aio-worktrees") && !(await exists(".proj-phase-approval")) && !(await exists(".proj-approval")));
+  check("every task is Completed on the board", boardOf("shop").tasks.every(t => t.state === "Completed"));
+  check("the panel says where the finished work is", /work is in the Project Workspace/.test((await txt(".proj-done")) ?? ""), await txt(".proj-done"));
+}
+
 ws.close();
 process.exit(process.exitCode ?? 0);

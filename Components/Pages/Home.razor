@@ -761,7 +761,11 @@
                     }
                     <p class="cost-note">Tokens as reported by Codex; credits and USD are ESTIMATES from the public price list (* = some runs could not be priced).</p>
                 }
-                @if (pj.Status == ProjectStatus.Completed)
+                @if (pj.Status == ProjectStatus.Completed && board.EffectiveMode == ProjectMode.Waterfall)
+                {
+                    <p class="proj-await proj-done">The project is complete: the work is in the Project Workspace <b>@board.Workspace</b>.</p>
+                }
+                else if (pj.Status == ProjectStatus.Completed)
                 {
                     <div class="proj-approval">
                         @if (pj.IntegratedCommit is not null)
