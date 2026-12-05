@@ -36,8 +36,9 @@ public partial class Home
 
     private void LoadBoard()
     {
-        // while a run works on the board (also one started on another page) the live board is the truth, never a copy read from disk
-        if (AdoptIfLive() || running) return;
+        // while a run works on the board (also one started on another page) the live board is the truth, never a copy read from disk -
+        // but only the board of THIS workflow and workspace (a canvas Run has no board of its own: then the board is read as usual)
+        if (AdoptIfLive() || running && board is { } live && BoardOfThisDesign(live)) return;
         (board, taskError) = (null, null);
         if (wfName is null) return;
         try
@@ -49,6 +50,9 @@ public partial class Home
             taskError = ex.Message; // a damaged file is never overwritten: the user fixes or removes it
         }
     }
+
+    private bool BoardOfThisDesign(TaskBoard b) =>
+        b.Workflow == wfName && string.Equals(b.Workspace is null ? null : ProjectWorkspace.Normalize(b.Workspace), workspace is null ? null : ProjectWorkspace.Normalize(workspace), StringComparison.OrdinalIgnoreCase);
 
     // The Project Workspace stored in the saved workflow file (the board is found again only through it).
     private string? SavedWorkspace()

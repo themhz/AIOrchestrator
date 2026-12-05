@@ -151,6 +151,7 @@ public partial class Home
         (initialMemory, runMemory, memError) = (new SharedMemory(), null, null);
         CloseAgentMemory();
         CloseTasks();
+        if (!running) (board, taskError) = (null, null);   // another design: the previous workflow's board is never shown for it (it is read again when opened)
         (projOpen, projNotice, projGit, projPreview) = (false, null, null, null);
         taskGit = null;
         (budgetSetting, budgetSteps, budgetRecorder, budgetError, pauseReason) = (new BudgetSetting(null), null, null, null, null);
