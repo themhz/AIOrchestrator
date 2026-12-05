@@ -185,3 +185,14 @@ Other checks:
   - The only new way for a run to stop is a damaged store file, which is refused and never overwritten.
   - Store file limit: 16,000,000 bytes.
 - **P6.** All logic is deterministic C#: the split, the matching, `Observe`, and the validation.
+
+## After the final review (implemented)
+
+- **The memory never stops the work.** A store write that fails is reported (`ProjectDirector.MemoryProblem`, shown in the run's report)
+  and retried at the next save; the board stays the authority. This covers a locked file, a full disk, the file or entry limits, and
+  Requirements the memory cannot hold. Only a damaged file stops a run.
+- **Starting a project again** (Plan cleared after a reset, or back at the Architect) makes the previous plan and its final-review problems
+  `Outdated`, even though the reset itself is never observed.
+- **Requirements are split as written, then redacted item by item**, so a credential rule can never merge two requirements.
+- **The panel observes the board for display** (not saved), so edits made outside a project run show at once.
+- **A revision may hold up to 4,000 changes** (2 × 2,000 requirements), so any accepted Requirements text can be captured in one revision.

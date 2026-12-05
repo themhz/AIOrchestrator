@@ -4,6 +4,7 @@
 // Run: dotnet run --project tests/unit/Waterfall.Tests
 using System.Text.Json;
 
+const string NL = "\n";
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
 
@@ -280,6 +281,43 @@ try
         var caught = lossy.Load("flow", folder3);
         Check(caught.Entries.Count(e => e.Key == "done:task-1") == 1 && caught.Entries.Count(e => e.Key == "done:task-2") == 1, "crash between board and store: the next run records them, exactly once");
     }
+
+    Console.WriteLine("19. reset and start again with the same plan text: the old plan and issues are Outdated, the new plan is Proposed");
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory19"));
+        var (dir, board, folder) = Team(final: _ => "{\"approved\": false, \"feedback\": \"checkout is missing\"}", memory: store);
+        board.BeginProject(); await Run(dir); board.ApprovePlan(); await Run(dir);
+        board.ResetProject();
+        foreach (var t in board.Tasks.ToList()) board.Delete(t.Id, out _);   // the person clears the finished board for the new project
+        Reset();                                                      // the fake Architect answers "PLAN #1" again
+        var (dir2, _, _) = Team(board: board, folder: folder, memory: store);
+        board.BeginProject();
+        var r = await Run(dir2);
+        var m = store.Load("flow", folder);
+        var plans = m.Entries.Where(e => e.Key == "plan").ToList();
+        Check(r.Status == ProjectStatus.AwaitingApproval && plans.Count == 2 && plans[0].Status == MemoryStatus.Outdated && plans[1] is { Status: MemoryStatus.Proposed, Text: "PLAN #1" },
+              $"the previous project's plan is Outdated; the new one (same text) waits as Proposed: {r.Status} {r.Message} " + string.Join(", ", plans.Select(p => p.Status + "=" + p.Text)));
+        Check(m.Entries.Where(e => e.Key.StartsWith("final:")).All(e => e.Status == MemoryStatus.Outdated), "the previous project's final-review problems are Outdated");
+    }
+
+    Console.WriteLine("20. the project memory never stops the work: a failed write or a refused sync is reported, the project goes on");
+    {
+        Reset();
+        var failing = new FailingStore(Path.Combine(temp, "memory20"));
+        var (dir, board, _) = Team(memory: failing);
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Completed && dir.MemoryProblem is { } why && why.Contains("disk full"), "a store that cannot be written: the project is Completed, the problem is reported: " + dir.MemoryProblem);
+
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory20b"));
+        var huge = string.Join(NL, Enumerable.Range(1, ProjectMemory.MaxRequirements + 1).Select(i => "- r" + i));
+        var (dir2, board2, _) = Team(memory: store, requirements: huge);
+        board2.BeginProject();
+        var r2 = await Run(dir2);
+        Check(r2.Status == ProjectStatus.AwaitingApproval && dir2.MemoryProblem is { } why2 && why2.Contains("requirements", StringComparison.OrdinalIgnoreCase), "Requirements the memory cannot hold: the project runs anyway, the problem is reported: " + dir2.MemoryProblem);
+    }
 }
 finally
 {
@@ -290,6 +328,12 @@ Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
 
 record Call(string Agent, string Workspace, string Task, string Prompt, SandboxMode Sandbox);
+
+// A store that cannot be written (disk full, a locked file).
+sealed class FailingStore(string root) : ProjectMemoryStore(root)
+{
+    public override void Save(ProjectMemory memory) => throw new IOException("disk full");
+}
 
 // A store whose writes can be lost: what a crash between the board's save and the store's save leaves behind.
 sealed class LossyStore(string root) : ProjectMemoryStore(root)

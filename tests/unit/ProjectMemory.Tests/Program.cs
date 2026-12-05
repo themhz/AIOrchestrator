@@ -8,6 +8,7 @@ var temp = Path.Combine(Path.GetTempPath(), "aio-memory-" + Guid.NewGuid().ToStr
 Environment.SetEnvironmentVariable("AIORCHESTRATOR_TASKS", Path.Combine(temp, "tasks"));   // before anything touches TaskStore
 Directory.CreateDirectory(temp);
 
+const string NL = "\n";
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
 
@@ -204,6 +205,20 @@ try
         b3.ResetProject();
         m3.Observe(b3);
         Check(ByKey(m3, "plan") is { Status: MemoryStatus.Outdated }, "a reset project's plan is Outdated");
+
+        // the real flow: Reset saves an Idle board that nobody observes; Start then makes it Running at the Architect with no plan
+        var (b4, m4) = (NewBoard(), new ProjectMemory("wf", null));
+        foreach (var t in b4.Tasks) t.State = TaskState.Completed;
+        (b4.Project.Status, b4.Project.Phase, b4.Project.Plan, b4.Project.FinalFeedback) = (ProjectStatus.NeedsAttention, ProjectPhase.FinalReview, "PLAN S", "checkout is missing");
+        m4.Observe(b4);
+        b4.ResetProject();
+        b4.BeginProject();
+        m4.Observe(b4);
+        Check(ByKey(m4, "plan") is { Status: MemoryStatus.Outdated } && m4.Entries.Single(e => e.Key.StartsWith("final:")).Status == MemoryStatus.Outdated,
+              "reset then Start (never observed while Idle): the old plan and the old final-review problems are Outdated");
+        (b4.Project.Phase, b4.Project.Plan) = (ProjectPhase.Planning, "PLAN S");
+        m4.Observe(b4);
+        Check(ByKey(m4, "plan") is { Status: MemoryStatus.Proposed, Text: "PLAN S" } && m4.Entries.Count(e => e.Key == "plan") == 2, "the same plan text in the new project is a new Proposed entry");
     }
 
     Console.WriteLine("13. tasks");
@@ -243,6 +258,13 @@ try
         (b.Project.Status, b.Project.Phase, b.Project.CompletedAt, b.Project.FinalFeedback) = (ProjectStatus.Completed, ProjectPhase.Done, new DateTime(2026, 12, 5, 10, 0, 0, DateTimeKind.Utc), null);
         m.Observe(b); m.Observe(b);
         Check(m.Entries.Count(e => e.Layer == MemoryLayer.ProjectState && e.Text == "Project completed") == 1, "a completed project is one ProjectState entry");
+    }
+
+    Console.WriteLine("14b. redaction never changes where one requirement ends and the next begins");
+    {
+        var m = new ProjectMemory("wf", null);
+        m.SyncRequirements("- The CLI accepts --token" + NL + "- Users log in", "user");
+        Check(m.Blueprint.Count == 2 && m.Blueprint[1].Text == "Users log in", "two bullets stay two requirements: " + Texts(m));
     }
 
     Console.WriteLine("15. the store: save and load");

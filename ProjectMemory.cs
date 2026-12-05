@@ -73,7 +73,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
     public const int MaxItemText = 4000;
     public const int MaxRequirements = 2000;
     public const int MaxRevisions = 2000;
-    public const int MaxChanges = 500;
+    public const int MaxChanges = 2 * MaxRequirements;   // one revision can replace every requirement (all removed, all added)
     public const int MaxReason = 500;
     public const int MaxEntryText = 2000;
     public const int MaxEntries = 10000;
@@ -221,7 +221,8 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         lock (gate)
         {
             var source = Redaction.Redact(requirementsText ?? "");
-            var parts = RequirementText.Split(source);
+            // split the text as written, then redact each item: a credential rule must never move where one requirement ends and the next begins
+            var parts = RequirementText.Split(requirementsText ?? "").Select(p => (Text: Redaction.Redact(p.Text).Trim(), p.Line)).Where(p => p.Text.Length > 0).ToList();
             if (parts.FirstOrDefault(p => p.Text.Length > MaxRequirementText) is { Text: not null } longOne)
                 return $"Requirement starting on line {longOne.Line} is longer than {MaxRequirementText} characters: split it.";
             var wanted = parts.DistinctBy(p => RequirementText.Normalize(p.Text)).ToList();
@@ -291,6 +292,9 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             var p = board.Project;
             var plan = Latest("plan");
             var executing = p.Phase is ProjectPhase.Execution or ProjectPhase.FinalReview or ProjectPhase.Done;
+            // no plan, and the project is reset (Idle) or back at the Architect: what the previous plan led to no longer stands. The reset itself is
+            // never observed (it is saved while nothing runs), so a project started again is recognised by this too.
+            var restarted = p.Plan is null && (p.Status == ProjectStatus.Idle || p.Phase == ProjectPhase.Architect);
             if (p.Plan is { } planText && !string.IsNullOrWhiteSpace(planText))
             {
                 if (plan is null || plan.Status == MemoryStatus.Outdated || plan.Text != StoredText(planText))
@@ -300,8 +304,8 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
                 }
                 else if (executing && plan.Status == MemoryStatus.Proposed) Mark(plan, MemoryStatus.Verified, "user");
             }
-            else if (plan is not null && plan.Status != MemoryStatus.Outdated && (p.Status == ProjectStatus.Idle || p.PlanFeedback is not null && plan.Status == MemoryStatus.Proposed))
-                Mark(plan, MemoryStatus.Outdated, "user");   // sent back, or the project was reset
+            else if (plan is not null && plan.Status != MemoryStatus.Outdated && (restarted || p.PlanFeedback is not null && plan.Status == MemoryStatus.Proposed))
+                Mark(plan, MemoryStatus.Outdated, "user");   // sent back, or the project was reset (and maybe started again)
 
             var tasks = board.Tasks.ToDictionary(t => t.Id);
             foreach (var (state, prefix) in new[] { (TaskState.Completed, "done:"), (TaskState.Blocked, "blocked:") })
@@ -319,9 +323,10 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
                 var key = "final:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(p.FinalFeedback)))[..12].ToLowerInvariant();
                 if (Latest(key) is null) Add(MemoryLayer.Knowledge, MemoryStatus.Verified, "Final review found problems: " + p.FinalFeedback, key);
             }
+            if (p.Status == ProjectStatus.Completed || restarted)
+                foreach (var e in entries.Where(e => e.Key.StartsWith("final:", StringComparison.Ordinal) && e.Status != MemoryStatus.Outdated).ToList()) Mark(e, MemoryStatus.Outdated, "app");
             if (p.Status == ProjectStatus.Completed)
             {
-                foreach (var e in entries.Where(e => e.Key.StartsWith("final:", StringComparison.Ordinal) && e.Status != MemoryStatus.Outdated).ToList()) Mark(e, MemoryStatus.Outdated, "app");
                 if (p.CompletedAt is { } at && Latest("completed:" + at.ToUniversalTime().ToString("O")) is null)
                     Add(MemoryLayer.ProjectState, MemoryStatus.Verified, "Project completed", "completed:" + at.ToUniversalTime().ToString("O"));
             }

@@ -91,6 +91,16 @@ console.log("-- 1: a waterfall project fills the project memory, shown read-only
   const stores = fs.existsSync(path.join(TDIR, "shop", "project")) ? fs.readdirSync(path.join(TDIR, "shop", "project")).filter(f => f.endsWith(".json")) : [];
   const inWorkspace = fs.readdirSync(SHOP, { recursive: true }).filter(f => String(f).endsWith(".json"));
   check("its file is in the app's data, not in the project folder", stores.length === 1 && inWorkspace.length === 0, JSON.stringify({ stores, inWorkspace }));
+
+  // the person moves task-1 back to Pending outside any project run: the panel must not keep calling it Verified
+  const shopDir = path.join(TDIR, "shop"), boardFile = path.join(shopDir, fs.readdirSync(shopDir).find(f => f.endsWith(".json")));
+  const b = JSON.parse(fs.readFileSync(boardFile, "utf8"));
+  b.tasks.find(t => t.id === "task-1").state = "Pending";
+  fs.writeFileSync(boardFile, JSON.stringify(b));
+  await fresh(); await loadFile("shop");
+  await click(".proj-open"); await sleep(1200);
+  const moved = await memory();
+  check("a task moved back to Pending is shown Outdated at once; the other stays Verified", moved?.task.filter(t => /status-outdated/.test(t)).length === 1 && moved.task.filter(t => /status-verified/.test(t)).length === 1, JSON.stringify(moved?.task));
 }
 
 ws.close();

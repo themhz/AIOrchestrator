@@ -25,6 +25,8 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
 {
     public const int MaxFinalRounds = 2;
 
+    public string? MemoryProblem { get; private set; }
+
     public WorktreeManager Manager { get; } = new(workspace, workflow);
 
     // Why the project cannot be run, or null.
@@ -100,6 +102,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     {
         var p = board.Project;
         ProjectMemory? memory = null;   // loaded below, after the checks (see Save)
+        var unsaved = false;            // the memory changed but could not be saved yet
         if (p.Status != ProjectStatus.Running) throw new InvalidOperationException("The project is not started.");
         if (Validate() is { } invalid) throw new InvalidOperationException(invalid);
         // every run is recorded and added to the tokens and cost of its phase (and task)
@@ -117,10 +120,24 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         }
         // the project memory (when kept): the board is saved first, then what it shows is observed into the memory (idempotent, so a lost write
         // between the two is caught up by the next save or run)
+        // The memory never stops the work: a write that fails (a locked file, a full disk, the memory's own limits) is reported in MemoryProblem
+        // and tried again at the next save; the board stays the authority, and the next Observe catches up. Only a damaged file stops a run.
+        void Keep(Action write)
+        {
+            try { write(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { MemoryProblem = "The project memory could not be updated: " + ex.Message; }
+        }
+        void SaveMemory(ProjectMemory m) => Keep(() =>
+        {
+            if (!(m.Observe(board) | unsaved)) return;
+            unsaved = true;
+            memoryStore!.Save(m);
+            unsaved = false;
+        });
         async Task Save()
         {
             save(board);
-            if (memory is not null && memory.Observe(board)) memoryStore!.Save(memory);
+            if (memory is not null) SaveMemory(memory);
             if (cb.Changed is not null) await cb.Changed();
         }
         async Task<ProjectResult> End(ProjectStatus status, string? message)
@@ -134,13 +151,17 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         {
             // every (re)start: the Requirements as they are now (a revision only when they changed), then what the board already shows
             // (this is also how a project of the previous version gets its memory). A damaged memory file is never replaced: the run stops.
-            ProjectMemory loaded;
+            ProjectMemory? loaded = null;
             try { loaded = memoryStore.Load(workflow, board.Workspace); }
             catch (InvalidDataException ex) { return await End(ProjectStatus.Failed, ex.Message); }
-            if (loaded.SyncRequirements(requirements, "user") is { } refused) return await End(ProjectStatus.Failed, "The Requirements could not be recorded in the project memory: " + refused);
-            loaded.Observe(board);
-            memoryStore.Save(loaded);
-            memory = loaded;
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { MemoryProblem = "The project memory could not be read: " + ex.Message; }
+            if (loaded is not null)
+            {
+                if (loaded.SyncRequirements(requirements, "user") is { } refused) MemoryProblem = "The Requirements could not be recorded in the project memory: " + refused;
+                else unsaved = true;
+                SaveMemory(loaded);
+                memory = loaded;
+            }
         }
         var devs = p.DeveloperIds.Select(id => (id, agents[id].Name, agents[id].Instructions)).ToList();
         var devSet = p.DeveloperIds.ToHashSet();

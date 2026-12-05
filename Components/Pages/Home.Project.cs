@@ -65,7 +65,9 @@ public partial class Home
     {
         if (board is null || wfName is null) { (projMemory, projMemoryError) = (null, null); return; }
         try { (projMemory, projMemoryError) = (ProjectMemoryStore.Default.Load(wfName, board.Workspace), null); }
-        catch (Exception ex) when (ex is InvalidDataException or IOException or ArgumentException) { (projMemory, projMemoryError) = (null, ex.Message); }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or ArgumentException) { (projMemory, projMemoryError) = (null, ex.Message); return; }
+        try { projMemory.Observe(board); }   // for the view only (not saved): the board as it is now, also after edits made outside a project run
+        catch (InvalidOperationException) { }   // a full memory: what is stored is shown as it is
     }
 
     // ---- the team -----------------------------------------------------------------------------------------------------------------------
@@ -185,7 +187,8 @@ public partial class Home
             board!.Project.ExecutionId = ctx.Recorder.Id;   // so that a restart of the application goes on with THIS execution and history record
             TaskStore.Save(board);
             ProjectResult result;
-            try { result = await NewDirector().RunAsync(cb, ctx.Recorder, ctx.Sessions, pause, ct); }
+            var director = NewDirector();
+            try { result = await director.RunAsync(cb, ctx.Recorder, ctx.Sessions, pause, ct); }
             catch (Exception ex) when (board is { Project.Status: ProjectStatus.Running })
             {
                 (board.Project.Status, board.Project.Message) = (ProjectStatus.Failed, ex.Message); // never left "Running" when nothing runs
@@ -193,6 +196,7 @@ public partial class Home
                 throw;
             }
             var report = new List<string> { $"Project {result.Status}." + (result.Message is null ? "" : " " + result.Message) };
+            if (director.MemoryProblem is { } memoryProblem) report.Add(memoryProblem);   // the work went on; the memory catches up at the next save or run
             return new ExecutionOutcome(report, result.Status is ProjectStatus.Failed or ProjectStatus.NeedsAttention ? result.Message : null);
         });
         foreach (var page in rs.Viewers())   // on every page that shows the run (also one opened after it started)
