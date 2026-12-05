@@ -3,7 +3,10 @@ using System.Text;
 // The autonomous development team ("Start Project"): ONE driver over the components that already exist, in five phases:
 //   Architect       the chosen Architect writes the plan (read-only)                                       -> AgentStepRunner
 //   Planning        the Project Manager turns requirements + plan into validated tasks for the Developers  -> ProjectManager.RunPlanAsync
-//   Execution       the tasks run in parallel Git worktrees, are reviewed, corrected and merged            -> TaskRunner (worktree isolation)
+//   PlanApproval    the tasks wait as Proposed: the run ends (AwaitingApproval) until the person approves them (-> Pending, Execution) or
+//                   sends the plan back with feedback (-> the Architect plans again)                       -> TaskBoard.ApprovePlan / RejectPlan
+//   Execution       Parallel: the tasks run in parallel Git worktrees, are reviewed, corrected and merged  -> TaskRunner (worktree isolation)
+//                   Waterfall: one task at a time in the plan's order, in the folder itself (no Git); a Blocked task stops the project
 //   Final review    the Reviewer checks the INTEGRATED application against the requirements (read-only)    -> AgentStepRunner
 //   Completed       all tasks are done and the final review succeeded
 // and then WAITS for a person: the work lives on the integration branch, and only an explicit approval (ApproveAsync) merges it into the user's own
@@ -43,6 +46,19 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     public static string ArchitectPrompt(string requirements, IEnumerable<string> developerNames, int words) =>
         ArchitectPrompt(requirements, developerNames) + $" Keep the plan concise: at most {words} words, as short lists - the Project Manager needs the structure, not prose.";
 
+    // The Architect's prompt for the project's mode; after the person sent a plan back, with their feedback and the rejected plan.
+    public static string ArchitectPrompt(string requirements, IEnumerable<string> developerNames, int words, ProjectMode mode, string? rejectedPlan = null, string? feedback = null, int planChars = TaskBoard.MaxPlanText)
+    {
+        var prompt = mode == ProjectMode.Parallel ? ArchitectPrompt(requirements, developerNames, words)
+            : $"Requirements:\n{requirements.Trim()}\n\nYou are the Architect of this project. The developers ({string.Join(", ", developerNames)}) will build it one task at a time, by one developer at a time, directly in the project folder, in the order of the plan, and a Project Manager will turn your plan into tasks that the person approves before any work starts. " +
+              "Write the technical plan: the components and what each is responsible for, the interfaces and data between them, the order of the work, the technologies, and the risks. " +
+              "Do not write the code and do not change any file: your answer is the plan." +
+              $" Keep the plan concise: at most {words} words, as short lists - the Project Manager needs the structure, not prose.";
+        if (!string.IsNullOrWhiteSpace(feedback))
+            prompt += $"\n\nThe person rejected your previous plan with this feedback: {feedback.Trim()}\nWrite a new plan that takes it into account.\nPrevious plan:\n{Cut(rejectedPlan, planChars)}";
+        return prompt;
+    }
+
     public static string ArchitectPrompt(string requirements, IEnumerable<string> developerNames) =>
         $"Requirements:\n{requirements.Trim()}\n\nYou are the Architect of this project. A team of developers ({string.Join(", ", developerNames)}) will build it in parallel, each task in a Git worktree of its own, and a Project Manager will turn your plan into tasks. " +
         "Write the technical plan: the components and what each is responsible for, the interfaces and data between them, the order of the work and what can be done in parallel, the technologies, and the risks. " +
@@ -63,6 +79,14 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         sb.Append($"\nKeep the feedback short and concrete: at most {limits.SummaryWords * 2} words.");
         return sb.ToString();
     }
+
+    // The final review of a waterfall project: the work is in the project folder itself (no branch, no Git diff).
+    public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, PromptLimits limits) =>
+        $"Requirements:\n{requirements.Trim()}\n\nFinal review of the application. You are in a READ-ONLY view of the project folder, which contains the work of every completed task. " +
+        "Check it against EVERY requirement above: is everything that was asked there, does it fit together, is anything missing or broken? You cannot change any file.\n\n" +
+        "Tasks (all Completed):\n" + string.Join("\n", tasks.Select(t => $"- {t.Id}: {t.Title}")) +
+        "\n\nAnswer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what is missing or wrong, as concrete problems (required when not approved)\"}" +
+        $"\nKeep the feedback short and concrete: at most {limits.SummaryWords * 2} words.";
 
     public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, string branch, string changes) =>
         $"Requirements:\n{requirements.Trim()}\n\nFinal review of the integrated application. You are in a READ-ONLY checkout of the branch {branch}, which contains the work of every completed task merged together. " +
@@ -115,7 +139,8 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     {
                         var id = p.ArchitectId!;
                         var architect = ExecutionProfiles.ForRole(agents[id].AsReadOnly(), profile, "architect", models);
-                        var (plan, error, cancelled) = await steps.RunAsync(id, architect, ArchitectPrompt(requirements, devs.Select(d => d.Name), limits.PlanWords), new StepInfo(null, "architect"), workspace, id, ct);
+                        var prompt = ArchitectPrompt(requirements, devs.Select(d => d.Name), limits.PlanWords, board.EffectiveMode, p.RejectedPlan, p.PlanFeedback, limits.PlanChars);
+                        var (plan, error, cancelled) = await steps.RunAsync(id, architect, prompt, new StepInfo(null, "architect"), workspace, id, ct);
                         if (cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
                         if (error is not null) return await End(ProjectStatus.Failed, $"The Architect failed: {error}");
                         if (string.IsNullOrWhiteSpace(plan)) return await End(ProjectStatus.Failed, "The Architect returned no plan.");
@@ -129,23 +154,30 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 {
                     var corrective = p.FinalRounds > 0;   // after a rejected final review: only the tasks that fix what it found
                     var (id, architectName) = (p.ArchitectId!, agents[p.ArchitectId!].Name);
-                    var run = await ProjectManager.RunPlanAsync(steps, board, requirements, architectName, p.Plan, devs, devSet, corrective ? p.FinalFeedback : null, workspace, ct, save, projectManager, project: true);
+                    var run = await ProjectManager.RunPlanAsync(steps, board, requirements, architectName, p.Plan, devs, devSet, corrective ? p.FinalFeedback : null, workspace, ct, save, projectManager, project: true, propose: true);
                     if (run.Cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
                     if (run.Error is not null) return await End(ProjectStatus.Failed, run.Error);
                     if (corrective && run.Outcome!.Created.Count == 0)
                         return await End(ProjectStatus.NeedsAttention, $"The final review found problems, but the Project Manager planned no new task for them (they may already be tasks). Feedback: {Cut(p.FinalFeedback, 600)}");
-                    if (board.Count == 0) return await End(ProjectStatus.Failed, "The Project Manager planned no tasks.");
+                    var proposed = board.Proposed.Count;
+                    if (proposed == 0) return await End(ProjectStatus.Failed, "The Project Manager planned no tasks.");
                     p.PlanningDone = true;
-                    p.Phase = ProjectPhase.Execution;
+                    // the plan waits for the person: nothing reaches the backlog before the approval (TaskBoard.ApprovePlan / RejectPlan)
+                    var waiting = $"The plan has {proposed} task(s): approve it or send it back.";
+                    board.AwaitApproval(waiting);
                     await Save();
-                    break;
+                    return new ProjectResult(ProjectStatus.AwaitingApproval, waiting);
                 }
+                case ProjectPhase.PlanApproval:
+                    return await End(ProjectStatus.Failed, "The plan is waiting for approval.");
                 case ProjectPhase.Execution:
                 {
                     if (board.Tasks.Any(t => t.State != TaskState.Completed))
                     {
-                        board.SetIsolation(true, board.ParallelTasks);   // a project always works in worktrees: nothing touches the user's branch before the approval
-                        var runner = new TaskRunner(board, agents, requirements, workspace, save, Manager, new TaskRunOptions(profile, models));
+                        var waterfall = board.EffectiveMode == ProjectMode.Waterfall;
+                        // Parallel: always in worktrees, nothing touches the user's branch before the approval. Waterfall: one task at a time in the folder itself.
+                        board.SetIsolation(!waterfall, board.ParallelTasks);
+                        var runner = new TaskRunner(board, agents, requirements, workspace, save, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall));
                         if (runner.Validate() is { } cannot)
                         {
                             var blocked = board.Tasks.Count(t => t.State == TaskState.Blocked);
@@ -154,6 +186,8 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         var summary = await runner.RunAsync(cb.Report ?? ((_, _, _) => Task.CompletedTask), cb.Changed ?? (() => Task.CompletedTask), recorder, sessions, pause, cb.ToolActivity, cb.AgentActivity, ct);
                         if (summary.Error is not null) return await End(ProjectStatus.Failed, summary.Error);
                         if (summary.Stopped is not null) return await End(ProjectStatus.Stopped, summary.Stopped);
+                        if (summary.Halted is { } haltedId && board.Get(haltedId) is { } halted)
+                            return await End(ProjectStatus.NeedsAttention, $"{haltedId} is Blocked: {halted.Note} Last feedback: {Cut(halted.ReviewFeedback, 600)}. Fix it on the Task Board (or move it back to Pending) and continue.");
                         if (board.Tasks.Any(t => t.State != TaskState.Completed))
                         {
                             var open = board.Tasks.Where(t => t.State != TaskState.Completed).Take(8).Select(t => $"{t.Id} ({TaskBoard.StateLabel(t.State)})");
@@ -163,6 +197,19 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     p.Phase = ProjectPhase.FinalReview;
                     await Save();
                     break;
+                }
+                case ProjectPhase.FinalReview when board.EffectiveMode == ProjectMode.Waterfall:
+                {
+                    // the work is in the folder itself: the Reviewer looks at it read-only; problems need a person (a waterfall adds no tasks after the approval)
+                    var reviewerId = board.ReviewerAgentId!;
+                    var info = new StepInfo(null, "final-review", null, output => (ReviewDecision.TryParse(output, out var d, out _) ? (d!.Approved ? "final review: approved" : "final review: problems found") : "final review: no valid decision", null));
+                    var (output, error, cancelled) = await steps.RunAsync(reviewerId, ExecutionProfiles.ForRole(agents[reviewerId].AsReadOnly(), profile, "final-review", models), FinalPrompt(requirements, board.Tasks, limits), info, workspace, reviewerId + "/final", ct);
+                    if (cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
+                    if (error is not null) return await End(ProjectStatus.Failed, $"The final review failed: {error}");
+                    if (!ReviewDecision.TryParse(output!, out var decision, out var problem)) return await End(ProjectStatus.Failed, $"The final review did not answer with a valid decision ({problem}).");
+                    if (decision!.Approved) { p.FinalFeedback = null; return await End(ProjectStatus.Completed, null); }
+                    p.FinalFeedback = Cut(string.IsNullOrWhiteSpace(decision.Feedback) ? "The final review gave no feedback." : decision.Feedback.Trim(), TaskBoard.MaxFeedback);
+                    return await End(ProjectStatus.NeedsAttention, $"The final review found problems: {Cut(p.FinalFeedback, 600)}");
                 }
                 case ProjectPhase.FinalReview:
                 {

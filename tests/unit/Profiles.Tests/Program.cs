@@ -101,6 +101,7 @@ Console.WriteLine("4. tokens and cost per task and per phase");
     board.AddStepUsage(S("task-1", "implement", 100, 1.5));
     Check(t!.Cost is { Runs: 1, Input: 100, Cached: 10, Output: 5, Credits: 1.5 } && board.Project.PhaseCosts.Count == 0, "a task run counts for its task; with no project running, no phase is counted");
     board.SetTeam("agent-1", ["agent-2"], "agent-3", new HashSet<string> { "agent-1", "agent-2", "agent-3" });
+    board.SetState("task-1", TaskState.Completed);   // (a project only starts on a board without open tasks)
     board.BeginProject("main", "0123456789abcdef");
     board.AddStepUsage(S("task-1", "review", 50, 0.5)); board.AddStepUsage(S(null, "architect", 300, 3)); board.AddStepUsage(S(null, "architect", 200, null)); board.AddStepUsage(S(null, "architect", 1, 1, type: "integration"));
     Check(t.Cost is { Runs: 2, Input: 150, Credits: 2.0 }, "the review of the task adds to the task");

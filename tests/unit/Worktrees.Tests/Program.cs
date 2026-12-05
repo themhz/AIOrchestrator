@@ -388,6 +388,7 @@ try
     {
         var board = new TaskBoard("flow", repo);
         board.SetTeam("agent-1", ["agent-2", "agent-4"], "agent-3", all4);
+        board.SetMode(ProjectMode.Parallel);   // (these are the tests of the worktree projects)
         board.SetIsolation(true, parallel);
         var finals = 0;
         Agent Dev(string name) => new Fake(name, devWork ?? Write, 100, false, calls, () => { }, () => { }, SandboxMode.WorkspaceWrite, () => hangDevs);
@@ -410,7 +411,15 @@ try
     {
         if (resume) { if (board.ResumeProject() is { } e) throw new InvalidOperationException(e); }
         else { var info = await GitCli.InspectAsync(dir.Manager.Workspace); if (board.BeginProject(info.Branch!, info.Head!) is { } e) throw new InvalidOperationException(e); }
-        return await dir.RunAsync(new StepCallbacks(), recorder ?? new ExecutionRecorder("flow", "req"), new AgentSessions(), pause, ct);
+        recorder ??= new ExecutionRecorder("flow", "req");
+        var result = await dir.RunAsync(new StepCallbacks(), recorder, new AgentSessions(), pause, ct);
+        // every plan waits for the person's approval (also the corrections of a final review): these tests approve it at once and go on
+        while (result.Status == ProjectStatus.AwaitingApproval)
+        {
+            if (board.ApprovePlan() is { } notApproved) throw new InvalidOperationException(notApproved);
+            result = await dir.RunAsync(new StepCallbacks(), recorder, new AgentSessions(), pause, ct);
+        }
+        return result;
     }
     void ResetProjectState() { calls.Clear(); active = maxActive = 0; architectFails = hangDevs = false; lift = true; finalAnswers.Clear(); pmAnswers.Clear(); pmCalls = 0; }
     var threeTasks = PlanJson(("a", "Build the model", "agent-2", []), ("b", "Build the views", "agent-4", []), ("c", "Wire it together", "agent-2", ["a", "b"]));
