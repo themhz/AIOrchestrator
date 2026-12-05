@@ -169,7 +169,14 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     return new ProjectResult(ProjectStatus.AwaitingApproval, waiting);
                 }
                 case ProjectPhase.PlanApproval:
-                    return await End(ProjectStatus.Failed, "The plan is waiting for approval.");
+                {
+                    // reached only when the run ended between the proposal and the wait: the proposal waits again; without one the Project Manager plans again
+                    if (board.Proposed.Count == 0) { p.Phase = ProjectPhase.Planning; await Save(); break; }
+                    var waiting = $"The plan has {board.Proposed.Count} task(s): approve it or send it back.";
+                    board.AwaitApproval(waiting);
+                    await Save();
+                    return new ProjectResult(ProjectStatus.AwaitingApproval, waiting);
+                }
                 case ProjectPhase.Execution:
                 {
                     if (board.Tasks.Any(t => t.State != TaskState.Completed))

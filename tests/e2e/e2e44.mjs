@@ -96,6 +96,7 @@ console.log("-- 2: a waterfall project: the plan waits for approval, a rejection
   await click(".task-open"); await sleep(800);
   check("the Task Board's columns hold nothing yet, and it says a plan waits for approval", (await ev(`document.querySelectorAll('.task-card').length`)) === 0 && /waiting for your approval/.test((await txt(".task-proposed-notice")) ?? ""));
   check("the board file keeps them as Proposed", boardOf("shop").tasks.every(t => t.state === "Proposed"));
+  check("Generate tasks and Run tasks wait for the approval", (await disabled(".task-plan")) === true && (await disabled(".task-run")) === true && /waits for your approval/.test((await txt(".task-run-hint")) ?? ""), await txt(".task-run-hint"));
   await click(".task-close"); await sleep(300);
   await click(".proj-open"); await sleep(800);
 

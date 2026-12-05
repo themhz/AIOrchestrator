@@ -48,7 +48,10 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
         if (workspace is null && used.FirstOrDefault(id => agents.TryGetValue(id, out var a) && a.Sandbox == SandboxMode.WorkspaceWrite) is { } writer)
             return $"'{agents[writer].Name}' uses Workspace-write: choose a Project Workspace first.";
         if (board.Tasks.FirstOrDefault(t => t.AssignedAgentId == reviewer) is { } clash) return $"{clash.Id} is assigned to the reviewer {reviewerAgent.Name}: a reviewer cannot also do tasks.";
-        if (!board.Tasks.Any(t => t.State != TaskState.Completed && t.State != TaskState.Blocked)) return "There is nothing to run: every task is Completed or Blocked.";
+        if (board.ApprovalBlocker is { } waiting) return waiting;
+        if (Waterfall && board.Tasks.FirstOrDefault(t => t.State == TaskState.Blocked) is { } stuck)   // a waterfall never builds on top of a rejected task
+            return $"{stuck.Id} is Blocked: a waterfall goes on only after it is fixed.";
+        if (!board.Tasks.Any(t => t.State is not (TaskState.Completed or TaskState.Blocked or TaskState.Proposed))) return "There is nothing to run: every task is Completed or Blocked.";
         if (board.UseWorktrees && Waterfall) return "Waterfall runs in the workspace, not in worktrees.";
         if (board.UseWorktrees && (workspace is null || git is null)) return "Worktree isolation needs a Project Workspace that is a Git repository.";
         return null;

@@ -356,7 +356,7 @@ public sealed class TaskBoard
     }
 
     // Sends the plan back: the proposal is removed and the Architect plans again with the feedback - at most MaxPlanRejections times. The corrections of a final
-    // review that are sent back are not planned again: the project waits for the person.
+    // review that are sent back are not planned again: the project waits for the person, and Continue runs the final review again.
     public string? RejectPlan(string feedback)
     {
         if (Project.Status != ProjectStatus.AwaitingApproval) return "No plan is waiting for your approval.";
@@ -366,7 +366,7 @@ public sealed class TaskBoard
         RemoveProposed();
         Project.PlanRejections++;
         if (Project.FinalRounds > 0)
-            (Project.Status, Project.Message) = (ProjectStatus.NeedsAttention, Cut($"You rejected the corrections of the final review: {why}", MaxNote));
+            (Project.Status, Project.Message, Project.Phase) = (ProjectStatus.NeedsAttention, Cut($"You rejected the corrections of the final review: {why}. Fix the work yourself and continue (the final review runs again), or reset the project.", MaxNote), ProjectPhase.FinalReview);
         else if (Project.PlanRejections > MaxPlanRejections)
             (Project.Status, Project.Message, Project.Phase, Project.Plan) = (ProjectStatus.NeedsAttention, $"The plan was rejected {Project.PlanRejections} times: reset the project to start over.", ProjectPhase.Architect, null);
         else
@@ -379,10 +379,19 @@ public sealed class TaskBoard
         foreach (var t in tasks.Where(t => t.State == TaskState.Proposed).ToList()) Delete(t.Id, out _);
     }
 
+    // Why a project cannot simply go on (Continue), or null: a plan rejected too often needs a reset, a waiting plan an answer.
+    public string? ResumeBlocker =>
+        Project.Status is not (ProjectStatus.Stopped or ProjectStatus.Failed or ProjectStatus.NeedsAttention) ? "There is no project to continue."
+        : Project.FinalRounds == 0 && Project.PlanRejections > MaxPlanRejections ? $"The plan was rejected {Project.PlanRejections} times: reset the project to start over."
+        : null;
+
+    // While a project's plan waits for the person, nothing else plans or runs tasks on this board (Generate tasks, Run tasks).
+    public string? ApprovalBlocker => Project.Status == ProjectStatus.AwaitingApproval ? "A project's plan waits for your approval in Project: approve it or send it back first." : null;
+
     // A stopped, failed or "needs attention" project goes on from where it was (nothing that is done is done again).
     public string? ResumeProject()
     {
-        if (Project.Status is not (ProjectStatus.Stopped or ProjectStatus.Failed or ProjectStatus.NeedsAttention)) return "There is no project to continue.";
+        if (ResumeBlocker is { } why) return why;
         (Project.Status, Project.Message) = (ProjectStatus.Running, null);
         return null;
     }

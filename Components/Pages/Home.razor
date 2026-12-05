@@ -658,7 +658,7 @@
                 }
                 <div class="task-pm-row proj-controls">
                     <button class="proj-start" @onclick="StartProjectAsync" disabled="@(blocker is not null || pj.Status != ProjectStatus.Idle)" title="Run the whole project: Architect, planning, tasks, final review">Start Project</button>
-                    <button class="secondary proj-continue" @onclick="ContinueProjectAsync" disabled="@(blocker is not null || pj.Status is not (ProjectStatus.Stopped or ProjectStatus.Failed or ProjectStatus.NeedsAttention))" title="Go on from where the project stopped (Retry): nothing that is done is done again">Retry / Continue</button>
+                    <button class="secondary proj-continue" @onclick="ContinueProjectAsync" disabled="@(blocker is not null || board.ResumeBlocker is not null)" title="@(board.ResumeBlocker is { } noResume && pj.Status != ProjectStatus.Idle ? noResume : "Go on from where the project stopped (Retry): nothing that is done is done again")">Retry / Continue</button>
                     <button class="secondary proj-pause" @onclick="PauseRun" disabled="@(!running || stopping || pauseState != PauseState.Running)">Pause</button>
                     <button class="secondary proj-resume" @onclick="ResumeRun" disabled="@(!running || stopping || pauseState == PauseState.Running || BudgetGate() is not null)">Resume</button>
                     <button class="secondary proj-stop" @onclick="StopRun" disabled="@(!running || stopping)">@(stopping ? "Stopping…" : "Stop")</button>

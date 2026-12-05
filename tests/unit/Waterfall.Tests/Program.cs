@@ -148,6 +148,67 @@ try
         Check(r.Status == ProjectStatus.AwaitingApproval && board.Proposed.Count == 2 && !calls.Any(c => c.Agent == "DevOne"), "it stops at the plan too");
         Check(calls.First(c => c.Agent == "Architect").Prompt.Contains("Git worktree"), "its Architect prompt is unchanged");
     }
+
+    Console.WriteLine("11. Continue with a task still Blocked does not start later tasks");
+    {
+        Reset();
+        var (dir, board, _) = Team(review: p => p.Contains("First step") ? "{\"approved\": false, \"feedback\": \"wrong colours\"}" : "{\"approved\": true}");
+        board.SetMaxReviewRounds(1);
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        await Run(dir);
+        Reset();
+        Check(board.ResumeProject() is null, "Continue is accepted");
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.NeedsAttention && r.Message!.Contains("task-1"), "Needs attention again, naming the blocked task: " + r.Message);
+        Check(!Names().Contains("DevOne:task-2") && board.Get("task-2")!.State == TaskState.Pending, "the next task still never started  [" + string.Join(", ", Names()) + "]");
+    }
+
+    Console.WriteLine("12. after the last allowed rejection Continue is refused");
+    {
+        Reset();
+        var (dir, board, _) = Team();
+        board.BeginProject(); await Run(dir);
+        for (var i = 1; i <= TaskBoard.MaxPlanRejections; i++) { board.RejectPlan("no " + i); await Run(dir); }
+        board.RejectPlan("still no");
+        Check(board.ResumeBlocker is { } why && why.Contains("reset"), "the board says why it cannot continue: " + board.ResumeBlocker);
+        Check(board.ResumeProject() is not null && board.Project.Status == ProjectStatus.NeedsAttention, "Continue is refused; the project still needs attention");
+    }
+
+    Console.WriteLine("13. rejecting the corrections of a final review goes back to the final review, not to a missing plan");
+    {
+        Reset();
+        var (dir, board, _) = Team();
+        board.BeginProject(); await Run(dir);
+        board.Project.FinalRounds = 1;                    // the proposal stands for the corrections of a final review
+        board.RejectPlan("not these corrections");
+        Check(board.Project.Status == ProjectStatus.NeedsAttention && board.Project.Phase == ProjectPhase.FinalReview && board.ResumeBlocker is null,
+              $"Needs attention at the final review, and it can continue ({board.Project.Phase})");
+
+        Console.WriteLine("14. a project found at the plan approval while running waits for the approval again (or plans again without a proposal)");
+        Reset();
+        var (dir2, board2, _) = Team();
+        board2.BeginProject(); await Run(dir2); Reset();
+        board2.Project.Status = ProjectStatus.Running;
+        var again = await Run(dir2);
+        Check(again.Status == ProjectStatus.AwaitingApproval && board2.Proposed.Count == 2 && Names().Count == 0, "the same proposal waits again; nobody ran: " + again.Message);
+        foreach (var t in board2.Proposed.ToList()) board2.Delete(t.Id, out _);
+        board2.Project.Status = ProjectStatus.Running;
+        var replanned = await Run(dir2);
+        Check(replanned.Status == ProjectStatus.AwaitingApproval && board2.Proposed.Count == 2 && Names().SequenceEqual(["Project Manager"]), "without a proposal the Project Manager plans again: " + string.Join(", ", Names()));
+    }
+
+    Console.WriteLine("15. Generate tasks and Run tasks wait while a plan waits for the approval");
+    {
+        Reset();
+        var (dir, board, folder) = Team();
+        board.BeginProject(); await Run(dir);
+        Check(board.ApprovalBlocker is { } why && why.Contains("approval"), "the board says a plan waits for the approval: " + board.ApprovalBlocker);
+        var agents = new Dictionary<string, Agent> { ["agent-2"] = new Agent("DevOne", "x"), ["agent-3"] = new Agent("Reviewer", "x") };
+        var runner = new TaskRunner(board, agents, "Build the shop", folder, _ => { });
+        Check(runner.Validate() is { } cannot && cannot.Contains("approval"), "the task runner refuses to run a proposal: " + runner.Validate());
+        board.ApprovePlan();
+        Check(board.ApprovalBlocker is null && runner.Validate() is null, "after the approval both are free");
+    }
 }
 finally
 {

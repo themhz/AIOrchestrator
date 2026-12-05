@@ -90,6 +90,7 @@ public partial class Home
         reason =
             running ? "Another run is in progress."
             : board is null ? "The board is not available."
+            : board.ApprovalBlocker is { } waiting ? waiting
             : string.IsNullOrWhiteSpace(requirements) ? "Enter the Requirements first."
             : nodes.Count == 0 ? "The workflow has no agents to assign tasks to."
             : WorkspaceBlocker() ?? "";
@@ -100,6 +101,7 @@ public partial class Home
     {
         if (running) return "Another run is in progress.";
         if (board is null) return "The board is not available.";
+        if (board.ApprovalBlocker is { } waiting) return waiting;
         if (string.IsNullOrWhiteSpace(requirements)) return "Enter the Requirements first.";
         if (WorkspaceBlocker() is { } workspaceProblem) return workspaceProblem;
         if (board.UseWorktrees && taskGit is { Problem: { } gitProblem }) return "Worktree isolation: " + gitProblem;
