@@ -20,7 +20,9 @@ using System.Text.Json;
 // The sessions (Reuse session), the usage and the history steps are kept like in a workflow execution.
 // The token economy of a run (autonomous projects, see ExecutionProfiles.cs): the profile and the models Codex offers (to choose reasoning efforts). Without it a run is
 // exactly as before: full prompts, the agents' own efforts, every task reviewed.
-public sealed record TaskRunOptions(ExecutionProfile Profile, IReadOnlyList<ModelOption>? Models)
+// Waterfall (projects): one task after the other in the plan's order (task id; priority does not reorder), every task reviewed, and the first task that is
+// Blocked stops the run - later work would build on rejected changes in the shared folder.
+public sealed record TaskRunOptions(ExecutionProfile Profile, IReadOnlyList<ModelOption>? Models, bool Waterfall = false)
 {
     public PromptLimits Limits => ExecutionProfiles.Limits(Profile);
 }
@@ -30,7 +32,10 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
 {
     public const int MaxAgentRuns = 100;
 
-    public sealed record Summary(int AgentRuns, int Completed, int Blocked, int Waiting, string? Stopped, string? Error, IReadOnlyList<string> Waits);
+    // Halted = the task whose Block stopped a waterfall run.
+    public sealed record Summary(int AgentRuns, int Completed, int Blocked, int Waiting, string? Stopped, string? Error, IReadOnlyList<string> Waits, string? Halted = null);
+
+    private bool Waterfall => options?.Waterfall == true;
 
     // Why the tasks cannot be run now, or null.
     public string? Validate()
@@ -44,6 +49,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
             return $"'{agents[writer].Name}' uses Workspace-write: choose a Project Workspace first.";
         if (board.Tasks.FirstOrDefault(t => t.AssignedAgentId == reviewer) is { } clash) return $"{clash.Id} is assigned to the reviewer {reviewerAgent.Name}: a reviewer cannot also do tasks.";
         if (!board.Tasks.Any(t => t.State != TaskState.Completed && t.State != TaskState.Blocked)) return "There is nothing to run: every task is Completed or Blocked.";
+        if (board.UseWorktrees && Waterfall) return "Waterfall runs in the workspace, not in worktrees.";
         if (board.UseWorktrees && (workspace is null || git is null)) return "Worktree isolation needs a Project Workspace that is a Git repository.";
         return null;
     }
@@ -58,7 +64,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
 
     private TaskItem? Next() => board.Tasks.Where(Ready)
         .OrderBy(t => PhaseOf(t) == Phase.Review ? 0 : t.State == TaskState.InProgress ? 1 : 2)
-        .ThenByDescending(t => (int)t.Priority)
+        .ThenByDescending(t => Waterfall ? 0 : (int)t.Priority)
         .ThenBy(t => int.Parse(t.Id[5..]))
         .FirstOrDefault();
 
@@ -88,7 +94,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     {
         if (Validate() is { } invalid) throw new InvalidOperationException(invalid);
         var completedBefore = board.Tasks.Count(t => t.State == TaskState.Completed);
-        string? stopped = null, error = null;
+        string? stopped = null, error = null, halted = null;
 
         async Task Changed() { save(board); await changed(); }
 
@@ -131,7 +137,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                     break; // a failure stops the run (the environment may be the problem); the user fixes it and runs again
                 }
                 board.Submit(task.Id, output!);
-                if (options is not null && ExecutionProfiles.DeferReview(options.Profile, task)) board.DeferReview(task.Id, integrate: false); // the final review checks it
+                if (options is not null && !Waterfall && ExecutionProfiles.DeferReview(options.Profile, task)) board.DeferReview(task.Id, integrate: false); // the final review checks it
                 await Changed();
             }
             else
@@ -148,15 +154,17 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                     error = $"{task.Id}: {why}";
                     break;
                 }
+                var blocked = false;
                 if (decision!.Approved) board.Approve(task.Id);
-                else board.Reject(task.Id, decision.Feedback);
+                else blocked = board.Reject(task.Id, decision.Feedback);
                 await Changed();
+                if (blocked && Waterfall) { halted = task.Id; break; }
             }
         }
 
         var open = board.Tasks.Where(t => t.State is TaskState.Pending or TaskState.InProgress or TaskState.InReview).ToList();
         return new Summary(runs, board.Tasks.Count(t => t.State == TaskState.Completed) - completedBefore, board.Tasks.Count(t => t.State == TaskState.Blocked),
-            open.Count, stopped, error, [.. open.Take(10).Select(Why)]);
+            open.Count, stopped, error, [.. open.Take(10).Select(Why)], halted);
     }
 
     // ---- worktree isolation ----------------------------------------------------------------------------------------------------------------

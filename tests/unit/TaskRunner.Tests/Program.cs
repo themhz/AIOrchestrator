@@ -244,6 +244,56 @@ Console.WriteLine("9. a project's plan is proposed for approval, not added to th
     var normal = NewBoard();
     Check(ProjectManager.Apply(normal, ProjectManager.ParsePlan(P(T("a", "One"))), AGENTS).Created.Single().State == TaskState.Pending, "without it the tasks are Pending as before");
 }
+
+Console.WriteLine("10. waterfall: one task after the other, in the plan's order, and a blocked task stops the run");
+{
+    var water = new TaskRunOptions(ExecutionProfile.Balanced, null, Waterfall: true);
+    Task<TaskRunner.Summary> Run(TaskBoard b, Dictionary<string, Agent> agents, TaskRunOptions? o = null, CancellationToken ct = default, Func<string, NodeStatus, string?, Task>? report = null) =>
+        new TaskRunner(b, agents, "R", null, _ => { }, null, o ?? water).RunAsync(report ?? ((_, _, _) => Task.CompletedTask), () => Task.CompletedTask, ct: ct);
+    {
+        var log = new List<string>();
+        var b = NewBoard(); Apply(b, P(T("a", "Low first", priority: "Low"), T("b", "Critical second", priority: "Critical")));
+        var agents = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "done", log), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", log) };
+        var r = await Run(b, agents);
+        var order = log.Select(l => l[..l.IndexOf(": ")]).ToList();
+        Check(order.SequenceEqual(["Developer:task-1", "Reviewer:task-1", "Developer:task-2", "Reviewer:task-2"]) && r.Completed == 2, "waterfall: tasks run in id order, ignoring priority, each reviewed before the next starts");
+    }
+    {
+        var log = new List<string>();
+        var b = NewBoard(); b.SetMaxReviewRounds(1); Apply(b, P(T("a", "Rejected"), T("b", "Independent")));
+        var agents = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "done", log), ["agent-3"] = new Fake("Reviewer", p => p.Contains("Rejected") ? "{\"approved\":false,\"feedback\":\"wrong\"}" : "{\"approved\":true}", log) };
+        var r = await Run(b, agents);
+        Check(r.Halted == "task-1" && b.Get("task-1")!.State == TaskState.Blocked && b.Get("task-2")!.State == TaskState.Pending && !log.Any(l => l.Contains("task-2")) && r.Error is null,
+              "waterfall: a Blocked task stops the run; later tasks stay Pending");
+        var b2 = NewBoard(); b2.SetMaxReviewRounds(1); Apply(b2, P(T("a", "Rejected"), T("b", "Independent")));
+        var r2 = await new TaskRunner(b2, agents, "R", null, _ => { }).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+        Check(r2.Halted is null && b2.Get("task-2")!.State == TaskState.Completed, "(without waterfall an independent task still goes on, as before)");
+    }
+    {
+        var log = new List<string>();
+        var b = NewBoard(); Apply(b, P(T("a", "Small one")));
+        b.Get("task-1")!.Complexity = TaskComplexity.Simple;
+        var agents = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "done", log), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", log) };
+        await Run(b, agents, water with { Profile = ExecutionProfile.Economy });
+        Check(log.Any(l => l.StartsWith("Reviewer:task-1")) && !b.Get("task-1")!.ReviewDeferred && b.Get("task-1")!.State == TaskState.Completed, "waterfall: Economy never defers a review");
+    }
+    {
+        var b = NewBoard(); Apply(b, P(T("a", "Slow"), T("b", "Next")));
+        using var cts = new CancellationTokenSource();
+        var hang = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "x", [], hang: true), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", []) };
+        var r = await Run(b, hang, ct: cts.Token, report: (_, s, _) => { if (s == NodeStatus.Running) cts.CancelAfter(300); return Task.CompletedTask; });
+        Check(r.Stopped is not null && b.Get("task-1")!.State == TaskState.Pending && b.Get("task-2")!.State == TaskState.Pending, "waterfall: Stop puts the task back");
+        var log = new List<string>();
+        var again = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "x", log), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", log) };
+        await Run(b, again);
+        Check(log[0].StartsWith("Developer:task-1"), "waterfall: Continue resumes the same task");
+    }
+    {
+        var b = NewBoard(); Apply(b, P(T("a", "X"))); b.SetIsolation(true, 2);
+        var agents = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "x", []), ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", []) };
+        Check(new TaskRunner(b, agents, "R", @"C:\ws", _ => { }, null, water).Validate() is { } why && why.Contains("not in worktrees"), "waterfall never runs in worktrees");
+    }
+}
     // the safety limit on agent runs
     {
         var b = NewBoard();
