@@ -130,6 +130,20 @@ Console.WriteLine("5. the log: updates in place, a limit on what is kept, runnin
     Check(log.Current?.Id == "b", "nothing is running any more");
 }
 
+Console.WriteLine("5b. the last few events, for the small log on the node");
+{
+    var t0 = DateTime.UtcNow;
+    var log = new ActivityLog();
+    log.Apply(new ActivityEvent("a", ActivityKind.Message, "one", ActivityStatus.Info, t0));
+    log.Apply(new ActivityEvent("b", ActivityKind.Command, "two", ActivityStatus.Running, t0));
+    Check(log.Recent(5).Select(e => e.Id).SequenceEqual(["a", "b"]), "fewer events than asked: all of them, oldest first");
+    for (var i = 3; i <= 8; i++) log.Apply(new ActivityEvent("e" + i, ActivityKind.Message, "m" + i, ActivityStatus.Completed, t0));
+    Check(log.Recent(5).Select(e => e.Id).SequenceEqual(["e4", "e5", "e6", "e7", "e8"]), "the last 5 events, oldest first");
+    log.Apply(new ActivityEvent("e7", ActivityKind.Message, "m7 updated", ActivityStatus.Failed, t0));
+    Check(log.Recent(5)[3] is { Id: "e7", Text: "m7 updated", Status: ActivityStatus.Failed }, "an update of an event is shown in place");
+    Check(log.Recent(0).Count == 0 && log.Recent(-1).Count == 0, "zero (or less) gives nothing");
+}
+
 Console.WriteLine("6. the Execution History keeps the activity (and redacts it again)");
 {
     var rec = new ExecutionRecorder("wf", "req");

@@ -180,6 +180,18 @@
                         <span class="live-text">@(current is null ? (node.Status == NodeStatus.Running ? "Waiting for the first event from Codex…" : "No events were reported") : ActivityText.Describe(current))</span>
                         <span class="live-elapsed">@FormatDuration((node.RunEndedAt ?? DateTime.UtcNow) - runStart)</span>
                     </div>
+                    @* always visible: the last few things Codex reported, one line each (the full list is below) *@
+                    <ul class="live-recent">
+                        @foreach (var ev in node.Live.Recent(5))
+                        {
+                            <li class="live-recent-ev live-ev-@ev.Kind.ToString().ToLowerInvariant() live-st-@ev.Status.ToString().ToLowerInvariant()" title="@(ev.Detail is null ? ev.Text : ev.Text + " — " + ev.Detail)" @key="ev.Id">
+                                <span class="live-t">+@Offset(ev.At - runStart)</span>
+                                <span class="live-k">@KindLabel(ev.Kind.ToString())</span>
+                                <span class="live-x">@ev.Text</span>
+                                <span class="live-s">@EventStatus(ev.Status.ToString(), ev.Duration is { } took ? (long)took.TotalMilliseconds : null)</span>
+                            </li>
+                        }
+                    </ul>
                     <details class="live-activity">
                         <summary>Live activity <span class="mcp-meta">(@node.Live.Count@(node.Live.Dropped > 0 ? " + " + node.Live.Dropped + " earlier" : "") events)</span></summary>
                         <ul class="live-log">

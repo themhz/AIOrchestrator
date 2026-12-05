@@ -57,6 +57,9 @@ public sealed class ActivityLog
 
     public List<ActivityEvent> Snapshot() { lock (gate) return [.. events]; }
 
+    // The last <count> events, oldest first (the small log that is always visible on a running agent's node).
+    public List<ActivityEvent> Recent(int count) { lock (gate) return count <= 0 ? [] : [.. events.Skip(Math.Max(0, events.Count - count))]; }
+
     public void Clear() { lock (gate) { events.Clear(); droppedIds.Clear(); dropped = 0; } }
 
     // What the agent is doing right now: the latest event that is still Running, else the latest one (null: nothing observed yet).

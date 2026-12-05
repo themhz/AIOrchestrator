@@ -299,6 +299,11 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .live-activity > summary, .hist-activity > summary { cursor: pointer; color: #9aa4b2; padding: 2px 0; }
 .live-log { list-style: none; margin: 4px 0 0; padding: 4px 6px; max-height: 190px; overflow-y: auto; background: #15181c; border: 1px solid #2a2f36; border-radius: 6px; }
 .hist-live-log { max-height: 260px; }
+.live-recent { list-style: none; margin: 0 0 6px; padding: 3px 6px; background: #15181c; border: 1px solid #2a2f36; border-radius: 6px; font-size: .72rem; }
+.live-recent:empty { display: none; }
+.live-recent-ev { display: flex; align-items: baseline; gap: 6px; padding: 1px 0; white-space: nowrap; }
+.live-recent-ev .live-x { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; overflow-wrap: normal; }
+.live-recent-ev .live-s { flex: none; }
 .live-ev { display: grid; grid-template-columns: auto auto 1fr auto; align-items: baseline; gap: 1px 6px; padding: 2px 0; border-bottom: 1px solid #20252b; }
 .live-ev:last-child { border-bottom: 0; }
 .live-t { color: #768390; font-variant-numeric: tabular-nums; }
