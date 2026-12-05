@@ -15,6 +15,7 @@ tests/
 │   ├── TaskRunner.Tests/       Project Manager plan validation and the task runner: scheduling, review, limits, Stop (fake agents)
 │   ├── Profiles.Tests/         token economy of projects: efforts per profile, focused prompts, review-only tasks, deferred reviews, cost per task and phase (fake agents)
 │   ├── Waterfall.Tests/        waterfall projects and the plan approval: the plan waits, rejections, one task at a time in the folder, no Git (fake agents)
+│   ├── ProjectMemory.Tests/    the project memory: blueprint revisions (replay, never rewritten), memory entries, requirements capture, observing the board, the store file
 │   ├── UsageBudget.Tests/      Usage Budget: the arithmetic, the self-pausing gate, chains / parallel / loops / Retry / Continue Loop / tasks, persistence across restarts (fake agents)
 │   └── Worktrees.Tests/        Git worktree isolation and the autonomous project with REAL Git in temp repositories: hooks off, no repository-controlled programs (filters, drivers, tampered metadata), worktrees, merges, conflicts, parallel tasks, phases, approval (fake agents)
 ├── e2e/                   browser end-to-end suites (Node.js) + runners
