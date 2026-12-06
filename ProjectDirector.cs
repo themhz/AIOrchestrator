@@ -107,6 +107,37 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         $"\n\nWhat changed compared with the starting point (git diff --stat):\n{changes}\n\n" +
         (contract ? FinalContractNote + " Write each problem so that it could become a task." : FinalJsonNote + " that could become tasks (required when not approved)\"}");
 
+    // The checkpoints of this project (empty when none are kept).
+    public IReadOnlyList<Checkpoint> Checkpoints() => checkpointStore is null ? [] : checkpointStore.List(workflow, board.Workspace);
+
+    // Restores the project to a checkpoint (see CheckpointRestore.cs) and then brings the project memory in line with the restored board: the memory is never
+    // overwritten (its revisions are append-only) - its own validated Observe makes what no longer holds Outdated, and Refresh checks the files again.
+    // Only when the project is not running. The board is saved after a successful restore.
+    public async Task<RestoreOutcome> RestoreCheckpointAsync(string checkpointId, string confirmation, bool confirmExternal, CancellationToken ct)
+    {
+        if (checkpointStore is null) return RestoreOutcome.Refuse("Checkpoints are not kept for this project.");
+        if (board.Project.Status == ProjectStatus.Running) return RestoreOutcome.Refuse("Stop the project first: a checkpoint is never restored while it runs.");
+        string? CurrentMemory() { try { return memoryStore?.Load(workflow, board.Workspace).ToJson(); } catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { return null; } }
+        var outcome = await new CheckpointService(checkpointStore, board, workspace, CurrentMemory).RestoreAsync(checkpointId, confirmation, confirmExternal, ct);
+        if (!outcome.Ok) return outcome;
+        save(board);
+        if (memoryStore is not null)
+        {
+            try
+            {
+                var loaded = memoryStore.Load(workflow, board.Workspace);
+                loaded.Observe(board); loaded.Refresh();
+                memoryStore.Save(loaded);
+                MemoryProblem = null;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                MemoryProblem = "The files and the board were restored, but the project memory could not be brought up to date: " + ex.Message + " It is rebuilt from the board when the project continues.";
+            }
+        }
+        return outcome;
+    }
+
     // The pause after a failed checkpoint: the task that was just approved stays Completed and the board is saved, so nothing is lost.
     private string CheckpointPause(string why) =>
         (CheckpointProblem = why) + " The project paused before its next task so that no work runs ahead of its checkpoint. Nothing is lost: fix the cause (disk space, a locked file, a damaged checkpoint file) and continue - the checkpoint is tried again first.";

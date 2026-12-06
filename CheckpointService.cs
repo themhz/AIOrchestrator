@@ -5,7 +5,7 @@
 // Taking one never throws and never changes the workspace. A failure is returned as text: the runner then stops BEFORE the next task (the task
 // stays Completed, the board is saved, nothing is lost) and the next Continue tries again (EnsureAsync). There is also an "initial" checkpoint,
 // taken before the first task runs, as the baseline a person can return to.
-public sealed class CheckpointService(CheckpointStore store, TaskBoard board, string workspace, Func<string?> memoryJson)
+public sealed partial class CheckpointService(CheckpointStore store, TaskBoard board, string workspace, Func<string?> memoryJson)
 {
     private readonly SemaphoreSlim gate = new(1, 1);
     private string Workflow => board.Workflow;
@@ -19,6 +19,9 @@ public sealed class CheckpointService(CheckpointStore store, TaskBoard board, st
     // Takes one checkpoint for a task that was just approved (integrationCommit: the merge commit of a Parallel run). Returns why not, or null.
     public Task<string?> TakeAsync(TaskItem task, string? integrationCommit, CancellationToken ct) =>
         CaptureAsync(task.Id, $"{task.Id}: {task.Title}", integrationCommit, null, ct);
+
+    private static readonly System.Text.RegularExpressions.Regex SnapshotRef = new(@"^S\d{1,6}$");
+    private static bool IsSnapshot(Checkpoint c) => SnapshotRef.IsMatch(c.Ref);
 
     // The baseline before the first task, and - after a failed checkpoint or a restart - the checkpoint a completed task still lacks. Returns why not, or null.
     public async Task<string?> EnsureAsync(CancellationToken ct)
@@ -39,7 +42,7 @@ public sealed class CheckpointService(CheckpointStore store, TaskBoard board, st
         catch (InvalidDataException ex) { return ex.Message; }
     }
 
-    private async Task<string?> CaptureAsync(string taskId, string summary, string? integrationCommit, string? extraNote, CancellationToken ct)
+    private async Task<string?> CaptureAsync(string taskId, string summary, string? integrationCommit, string? extraNote, CancellationToken ct, CheckpointKind kind = CheckpointKind.Shadow)
     {
         try { await gate.WaitAsync(ct); } catch (OperationCanceledException) { return null; }
         try
@@ -60,7 +63,7 @@ public sealed class CheckpointService(CheckpointStore store, TaskBoard board, st
                 var (error, commit, files, skipped) = await shadow.CommitAsync(summary, ct);
                 if (error is null && commit is not null)
                 {
-                    store.Add(Workflow, Key, taskId, CheckpointKind.Shadow, commit, files, summary, Note(note, skipped), boardJson, memory);
+                    store.Add(Workflow, Key, taskId, kind, commit, files, summary, Note(note, skipped), boardJson, memory);
                     store.Prune(Workflow, Key, keep);
                     return null;
                 }
@@ -70,9 +73,9 @@ public sealed class CheckpointService(CheckpointStore store, TaskBoard board, st
             var snaps = Snapshots();
             var made = snaps.Take();
             if (made.Error is not null || made.Id is null) return "The checkpoint could not be taken: " + made.Error;
-            store.Add(Workflow, Key, taskId, CheckpointKind.Snapshot, made.Id, made.Files, summary, Note(note, made.Skipped), boardJson, memory);
+            store.Add(Workflow, Key, taskId, kind == CheckpointKind.Shadow ? CheckpointKind.Snapshot : kind, made.Id, made.Files, summary, Note(note, made.Skipped), boardJson, memory);
             store.Prune(Workflow, Key, keep);
-            snaps.Retain([.. store.List(Workflow, Key).Where(c => c.Kind == CheckpointKind.Snapshot).Select(c => c.Ref)]);
+            snaps.Retain([.. store.List(Workflow, Key).Where(IsSnapshot).Select(c => c.Ref)]);
             return null;
         }
         catch (OperationCanceledException) { return null; }   // stopped: the next Continue takes it (EnsureAsync)

@@ -584,6 +584,29 @@ public sealed class TaskBoard
         }
     }
 
+    // A restore to a checkpoint (CheckpointService): the tasks and the project's progress come from the checkpoint's board JSON (validated like any stored
+    // board; a damaged one throws InvalidDataException and changes nothing). What stays as it is NOW: the team, the settings, the execution's id and the
+    // money already spent (per phase and per task - spent is spent), and the task numbers (an id is never reused). The project is then Stopped, so that
+    // Continue goes on from the restored state.
+    public void RestoreFromCheckpoint(string json, string message)
+    {
+        var old = Parse(json, Workflow, Workspace);
+        lock (usageGate)
+        {
+            var spent = tasks.Where(t => t.Cost is not null).ToDictionary(t => t.Id, t => t.Cost!);
+            foreach (var t in old.tasks) if (spent.TryGetValue(t.Id, out var cost)) t.Cost = cost;
+            var (now, restored) = (Project, old.Project);
+            (restored.ArchitectId, restored.DeveloperIds, restored.Profile, restored.ContextTokens, restored.CheckpointKeep, restored.StallRounds, restored.CheckpointExcludes, restored.PhaseCosts, restored.ExecutionId) =
+                (now.ArchitectId, now.DeveloperIds, now.Profile, now.ContextTokens, now.CheckpointKeep, now.StallRounds, now.CheckpointExcludes, now.PhaseCosts, now.ExecutionId);
+            restored.Status = ProjectStatus.Stopped;
+            restored.Message = ExecutionStore.Clean(message);
+            tasks.Clear();
+            tasks.AddRange(old.tasks);
+            NextNumber = Math.Max(NextNumber, old.NextNumber);
+            Project = restored;
+        }
+    }
+
     private void Restore(string json)
     {
         var old = Parse(json, Workflow, Workspace);

@@ -605,6 +605,73 @@ try
         Check(second.Status == ProjectStatus.Completed && !Names().Contains("DevOne:task-1") && Names().Contains("Reviewer:task-1"), "Continue only reviews task-1; the implementation is not repeated  [" + string.Join(", ", Names()) + "]");
         Check(store.List("flow", folder).Select(c => c.TaskId).ToList() is var ids2 && ids2.Contains("task-1") && ids2.Contains("task-2"), "and its checkpoint is taken after the approval: " + string.Join(",", store.List("flow", folder).Select(c => c.TaskId)));
     }
+
+    Console.WriteLine("Phase 4. restore and undo");
+    {
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp5")); var mem = new ProjectMemoryStore(Path.Combine(temp, "cpm5")); var folder5 = NewFolder();
+        var (dir, board, folder) = Team(checkpoints: store, folder: folder5, memory: mem);
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        Check((await Run(dir)).Status == ProjectStatus.Completed, "(a completed two-task project)");
+        File.WriteAllText(Path.Combine(folder, ".env"), "KEY=1");   // an excluded file: never captured, never touched
+        var cps = store.List("flow", folder);
+        var c1 = cps.First(c => c.TaskId == "task-1").Id; var c2 = cps.First(c => c.TaskId == "task-2").Id;
+        var revisionsBefore = mem.Load("flow", folder).Revisions.Count;
+        string Files() => string.Join(",", Directory.GetFiles(folder).Select(Path.GetFileName).OrderBy(x => x));
+
+        var noConfirm = await dir.RestoreCheckpointAsync(c1, "", false, CancellationToken.None);
+        Check(!noConfirm.Ok && noConfirm.Message!.Contains(c1) && Files() == ".env,task-1.txt,task-2.txt", "no typed confirmation: refused, nothing changed");
+        board.Project.Status = ProjectStatus.Running;
+        Check(!(await dir.RestoreCheckpointAsync(c1, c1, false, CancellationToken.None)).Ok, "while the project runs: refused");
+        board.Project.Status = ProjectStatus.Completed;
+        Check(!(await dir.RestoreCheckpointAsync("C99", "C99", false, CancellationToken.None)).Ok, "an unknown checkpoint: refused");
+
+        var r1 = await dir.RestoreCheckpointAsync(c1, c1, false, CancellationToken.None);
+        Check(r1.Ok && r1.UndoId is not null && Files() == ".env,task-1.txt", "restored to the first task's checkpoint: task-2's file is gone, the excluded .env stays: " + r1.Message + " / " + Files());
+        Check(board.Get("task-1")!.State == TaskState.Completed && board.Get("task-2")!.State == TaskState.Pending && board.Project.Status == ProjectStatus.Stopped && board.Project.Message!.Contains(c1), "the board is back: task-2 Pending, the project Stopped, saying why");
+        var memAfter = mem.Load("flow", folder);
+        Check(memAfter.Revisions.Count >= revisionsBefore && memAfter.Entries.Any(e => e.Status == MemoryStatus.Outdated && e.Key.StartsWith("done:task-2@", StringComparison.Ordinal)), "the memory is brought up to date from the board: revisions only grow, task-2's entries are Outdated: " + string.Join(",", memAfter.Entries.Select(e => e.Key + "=" + e.Status)));
+        Check(store.List("flow", folder).Any(c => c.Kind == CheckpointKind.PreRestore && c.Id == r1.UndoId) && store.List("flow", folder).Last().Summary.StartsWith("Restored to"), "a PreRestore checkpoint (the undo) and a baseline of the restored state were recorded");
+
+        var undo = await dir.RestoreCheckpointAsync(r1.UndoId!, r1.UndoId!, false, CancellationToken.None);
+        Check(undo.Ok && Files() == ".env,task-1.txt,task-2.txt" && board.Get("task-2")!.State == TaskState.Completed, "undo returns the files and the board exactly as they were: " + undo.Message);
+
+        // the person's own edit: listed and needing a second confirmation; nothing changes until then; undo brings it back
+        File.WriteAllText(Path.Combine(folder, "notes.txt"), "my notes");
+        var asked = await dir.RestoreCheckpointAsync(c1, c1, false, CancellationToken.None);
+        Check(!asked.Ok && asked.NeedsExternalConfirmation && asked.ExternalFiles.Any(f => f.Contains("notes.txt")) && File.Exists(Path.Combine(folder, "notes.txt")) && board.Get("task-2")!.State == TaskState.Completed,
+              "external changes are listed and need a second confirmation; nothing was changed: " + string.Join(";", asked.ExternalFiles));
+        var forced = await dir.RestoreCheckpointAsync(c1, c1, true, CancellationToken.None);
+        Check(forced.Ok && !File.Exists(Path.Combine(folder, "notes.txt")), "with the second confirmation it goes on");
+        Check((await dir.RestoreCheckpointAsync(forced.UndoId!, forced.UndoId!, true, CancellationToken.None)).Ok && File.ReadAllText(Path.Combine(folder, "notes.txt")) == "my notes", "and undo brings the person's file back");
+
+        // a file that cannot be written: the board stays, what is done is reported, repeating works
+        board.Project.Status = ProjectStatus.Completed;
+        using (var exclusive = new FileStream(Path.Combine(folder, "task-2.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var blocked = await dir.RestoreCheckpointAsync(c1, c1, true, CancellationToken.None);
+            Check(!blocked.Ok && blocked.Message!.Contains("locked") && board.Get("task-2")!.State == TaskState.Completed, "a file that cannot even be read (so the current state cannot be saved for an undo): refused, nothing changed");
+        }
+        using (var hold = new FileStream(Path.Combine(folder, "task-2.txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var partial = await dir.RestoreCheckpointAsync(c1, c1, true, CancellationToken.None);
+            Check(!partial.Ok && partial.Failed.Count == 1 && partial.UndoId is not null && board.Get("task-2")!.State == TaskState.Completed, "a locked file: the failure is listed, the board is not changed, an undo exists: " + partial.Message);
+        }
+        var again = await dir.RestoreCheckpointAsync(c1, c1, true, CancellationToken.None);
+        Check(again.Ok && !File.Exists(Path.Combine(folder, "task-2.txt")) && board.Get("task-2")!.State == TaskState.Pending, "the same restore, repeated, finishes");
+
+        // a restored project continues from there
+        Reset();
+        Check(board.ResumeProject() is null, "Continue is accepted after a restore");
+        var go = await Run(dir);
+        Check(go.Status == ProjectStatus.Completed && Names().Contains("DevOne:task-2") && !Names().Contains("DevOne:task-1"), "it continues with task-2 only  [" + string.Join(", ", Names()) + "]");
+
+        // worktree projects: checkpoints are recorded, restoring is not offered yet
+        board.SetIsolation(true, 1);
+        var refused = await dir.RestoreCheckpointAsync(c1, c1, true, CancellationToken.None);
+        board.SetIsolation(false, 1);
+        Check(!refused.Ok && refused.Message!.Contains("Parallel"), "a Parallel (worktree) project: restore refused with the reason");
+    }
 }
 finally
 {
