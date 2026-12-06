@@ -658,6 +658,21 @@
                     </label>
                     <span class="mcp-meta">estimated tokens per prompt (empty: the profile's @ContextBudget.For(pj.Profile).Tokens.ToString("N0"))</span>
                 </div>
+                <div class="task-pm-row proj-checkpoint-settings">
+                    <label class="task-inline" title="After every approved task the project takes a checkpoint (files, board and memory) that you can restore. This many of the newest are kept.">Checkpoints kept
+                        <input class="proj-cp-keep" type="number" min="@CheckpointStore.MinKeep" max="@CheckpointStore.MaxKeep" placeholder="@CheckpointStore.DefaultKeep" value="@pj.CheckpointKeep" @onchange="SetCheckpointKeep" disabled="@(running || pj.Status == ProjectStatus.Running)" />
+                    </label>
+                    <label class="task-inline" title="A task is blocked when the same failure comes back this many times in a row with no criterion newly met and no meaningful change to its files. 0 turns it off.">Stop after identical failures
+                        <input class="proj-stall" type="number" min="0" max="5" placeholder="2" value="@pj.StallRounds" @onchange="SetStallRounds" disabled="@(running || pj.Status == ProjectStatus.Running)" />
+                    </label>
+                    <span class="mcp-meta">0 = off, otherwise 2 to 5 (empty: 2)</span>
+                </div>
+                <div class="task-pm-row proj-excludes-row">
+                    <label class="task-inline" title="Secrets, keys, credentials, .env files, temporary files, node_modules and build output are never captured. Add more patterns here, one per line (they can only exclude more, never include).">Also never captured
+                        <textarea class="proj-excludes" rows="2" placeholder="docs/private&#10;*.bak" @bind="projExcludesText" @bind:event="oninput" disabled="@(running || pj.Status == ProjectStatus.Running)"></textarea>
+                    </label>
+                    <button class="secondary proj-excludes-save" @onclick="SaveExcludes" disabled="@(running || pj.Status == ProjectStatus.Running)">Save</button>
+                </div>
                 @if (!TeamHasModels && pjDevs.Count > 0)
                 {
                     <p class="mcp-meta proj-profile-hint">The agents of the team use Codex's Default model: the profile still keeps prompts and reports short, but it can only choose reasoning efforts for agents with a model set (Agent Settings → Model).</p>
@@ -879,6 +894,69 @@
                                     }
                                 </ul>
                             </div>
+                        }
+                    </details>
+                }
+                @if (pj.ExternalNotice is { } outside)
+                {
+                    <p class="hint proj-external">@outside <button class="secondary proj-external-dismiss" @onclick="DismissExternalNotice">Dismiss</button></p>
+                }
+                @if (projCheckpointError is not null)
+                {
+                    <p class="hint proj-checkpoint-error">@projCheckpointError</p>
+                }
+                else if (projCheckpoints.Count > 0 || projEvidence.Count > 0)
+                {
+                    <details class="proj-checkpoints">
+                        <summary>Checkpoints — @projCheckpoints.Count (the newest @board.CheckpointKeepEffective are kept) · test evidence @projEvidence.Count(e => e.Valid) valid of @projEvidence.Count</summary>
+                        @if (projCheckpoints.Count > 0)
+                        {
+                            <table class="proj-checkpoint-table">
+                                <thead><tr><th>Id</th><th>Task</th><th>When</th><th>Kind</th><th>Files</th><th>What</th><th></th></tr></thead>
+                                <tbody>
+                                    @foreach (var c in projCheckpoints.Reverse())
+                                    {
+                                        <tr class="proj-checkpoint" data-id="@c.Id" data-kind="@c.Kind">
+                                            <td>@c.Id</td><td>@(c.TaskId.Length == 0 ? "—" : c.TaskId)</td><td>@c.At.ToLocalTime().ToString("g")</td><td>@CheckpointKindText(c.Kind)</td><td>@c.Files</td>
+                                            <td>@c.Summary@(c.Note is null ? "" : " — " + c.Note)</td>
+                                            <td>@if (c.Kind != CheckpointKind.Integration && board.EffectiveMode == ProjectMode.Waterfall) { <button class="secondary proj-restore" data-id="@c.Id" @onclick="() => RequestRestore(c.Id)" disabled="@(running || projBusy || pj.Status == ProjectStatus.Running)">Restore</button> }</td>
+                                        </tr>
+                                    }
+                                </tbody>
+                            </table>
+                        }
+                        @if (projRestoreId.Length > 0)
+                        {
+                            <div class="proj-restore-confirm">
+                                <p>Restore <b>@projRestoreId</b>? The files, the board and the memory go back to that checkpoint, and the project stops there so that Continue goes on from it. Your current state is saved first, so the restore can be undone. Type <code>@projRestoreId</code> to confirm.</p>
+                                <input class="proj-restore-typed" @bind="projRestoreTyped" @bind:event="oninput" />
+                                <button class="proj-restore-go" @onclick="() => RestoreAsync(false)" disabled="@(projBusy || running || !string.Equals(projRestoreTyped.Trim(), projRestoreId, StringComparison.OrdinalIgnoreCase))">Restore</button>
+                                <button class="secondary proj-restore-cancel" @onclick="CancelRestore">Cancel</button>
+                                @if (projRestoreOutcome is { NeedsExternalConfirmation: true } outsideFiles)
+                                {
+                                    <div class="proj-restore-external">
+                                        <p class="hint">@outsideFiles.Message</p>
+                                        <ul>@foreach (var f in outsideFiles.ExternalFiles) { <li><code>@f</code></li> }</ul>
+                                        <button class="proj-restore-force" @onclick="() => RestoreAsync(true)" disabled="@(projBusy || running)">Overwrite these changes too, and restore</button>
+                                    </div>
+                                }
+                            </div>
+                        }
+                        @if (projRestoreOutcome is { NeedsExternalConfirmation: false } done && done.Message is not null)
+                        {
+                            <p class="@(done.Ok ? "mcp-meta" : "hint") proj-restore-result">@done.Message@(done.Restored.Count + done.Removed.Count > 0 ? $" ({done.Restored.Count} file(s) written, {done.Removed.Count} removed)" : "")</p>
+                            @if (done.Failed.Count > 0) { <ul class="proj-restore-failed">@foreach (var f in done.Failed.Take(10)) { <li><code>@f</code></li> }</ul> }
+                            @if (done.UndoId is not null && done.Ok) { <button class="secondary proj-undo" @onclick="UndoAsync" disabled="@(projBusy || running)">Undo this restore (@done.UndoId)</button> }
+                        }
+                        @if (projEvidence.Count > 0)
+                        {
+                            <p class="mcp-meta">Test evidence: a passed test is reused only while its files, dependency manifests, configuration and tools are unchanged; otherwise it is run again.</p>
+                            <ul class="proj-evidence">
+                                @foreach (var (record, valid, why) in projEvidence.TakeLast(20))
+                                {
+                                    <li class="proj-evidence-item" data-id="@record.Id" data-valid="@valid"><b>@record.Id</b> @record.TaskId @record.TestId <code>@record.Command</code> — @(valid ? "still valid" : "stale: " + why)</li>
+                                }
+                            </ul>
                         }
                     </details>
                 }

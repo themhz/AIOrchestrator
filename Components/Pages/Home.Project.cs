@@ -28,7 +28,9 @@ public partial class Home
         (projNotice, projNoticeIsError, projConfirmApprove, projConfirmReset, projPreview, projPreviewError, projGit) = (null, false, false, false, null, null, null);
         LoadBoard();
         if (board is not null) (pjArchitect, pjReviewer, pjDevs) = (board.Project.ArchitectId ?? "", board.ReviewerAgentId ?? "", [.. board.Project.DeveloperIds]);
-        LoadProjectMemory();
+        projExcludesText = board is null ? "" : string.Join('\n', board.Project.CheckpointExcludes);
+        (projRestoreId, projRestoreTyped, projRestoreOutcome) = ("", "", null);
+        LoadProjectMemory(); LoadEvidence();
         // a project that was interrupted by a restart: its execution (usage, costs, budget) is shown again at once
         if (!running && taskCtx is null && TryRestoreExecution() is { } restored) UseBudget(restored.Recorder);
         _ = RefreshProjectGitAsync();
@@ -59,7 +61,7 @@ public partial class Home
         await InvokeAsync(StateHasChanged);
     }
 
-    private ProjectDirector NewDirector() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save, memoryStore: ProjectMemoryStore.Default);
+    private ProjectDirector NewDirector() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save, memoryStore: ProjectMemoryStore.Default, checkpointStore: CheckpointStore.Default);
 
     // The panel shows long memory texts shortened (the memory itself keeps them whole; an entry can show all of it).
     private const int MemoryExcerptChars = 400;
@@ -67,8 +69,95 @@ public partial class Home
 
     // Shows the memory as stored, then the board as it is now (for the view only, never saved). Called when the panel opens, when a page
     // takes over a running project, after every save of the memory during a run, and after the run.
+    // ---- checkpoints, restore and test evidence (Phase 4: CheckpointService.cs, TestEvidence.cs) ----
+
+    private IReadOnlyList<Checkpoint> projCheckpoints = [];
+    private string? projCheckpointError;
+    private IReadOnlyList<(EvidenceRecord Record, bool Valid, string? Why)> projEvidence = [];
+    private string projRestoreId = "", projRestoreTyped = "", projExcludesText = "";
+    private RestoreOutcome? projRestoreOutcome;
+
+    private static string CheckpointKindText(CheckpointKind kind) => kind switch
+    {
+        CheckpointKind.Shadow => "shadow repository", CheckpointKind.Snapshot => "file snapshot", CheckpointKind.Integration => "integration commit", _ => "before a restore",
+    };
+
+    private void LoadCheckpoints()
+    {
+        if (board is null || wfName is null) { (projCheckpoints, projCheckpointError) = ([], null); return; }
+        try { (projCheckpoints, projCheckpointError) = (CheckpointStore.Default.List(wfName, board.Workspace), null); }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or ArgumentException) { (projCheckpoints, projCheckpointError) = ([], ex.Message); }
+    }
+
+    // The evidence is checked against the files now (it hashes them): when the project is opened and after a run or a restore, not at every save
+    private void LoadEvidence()
+    {
+        if (board is null || wfName is null || workspace is null) { projEvidence = []; return; }
+        try { projEvidence = new TestEvidence(CheckpointStore.Default.EvidencePath(wfName, board.Workspace), workspace, board.Project.CheckpointExcludes).Status(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projEvidence = []; }
+    }
+
+    private bool ProjectSettingsLocked => running || board is null || board.Project.Status == ProjectStatus.Running;
+
+    private static int? ParseCount(string? text) => string.IsNullOrWhiteSpace(text) ? null : int.TryParse(text.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : -1;
+
+    private void SetCheckpointKeep(ChangeEventArgs e)
+    {
+        if (ProjectSettingsLocked) return;
+        if (board!.SetCheckpointKeep(ParseCount(e.Value?.ToString())) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = ($"Checkpoints kept: {board.CheckpointKeepEffective}.", false);
+    }
+
+    private void SetStallRounds(ChangeEventArgs e)
+    {
+        if (ProjectSettingsLocked) return;
+        if (board!.SetStallRounds(ParseCount(e.Value?.ToString())) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = (board.StallRoundsEffective == 0 ? "No-progress detection is off." : $"A task is blocked after {board.StallRoundsEffective} identical failures in a row with no progress.", false);
+    }
+
+    private void SaveExcludes()
+    {
+        if (ProjectSettingsLocked) return;
+        if (board!.SetCheckpointExcludes(projExcludesText.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        projExcludesText = string.Join('\n', board.Project.CheckpointExcludes);
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = ($"{board.Project.CheckpointExcludes.Count} extra pattern(s) are never captured (besides the defaults).", false);
+    }
+
+    private void DismissExternalNotice()
+    {
+        if (board is null) return;
+        board.Project.ExternalNotice = null;
+        TrySaveBoard();
+    }
+
+    private void RequestRestore(string id) => (projRestoreId, projRestoreTyped, projRestoreOutcome) = (id, "", null);
+    private void CancelRestore() => (projRestoreId, projRestoreTyped, projRestoreOutcome) = ("", "", null);
+
+    // Restore (or, with the id of a "before a restore" checkpoint, undo): confirmed by the typed id, and by a second click when files changed outside the app.
+    private async Task RestoreAsync(bool confirmExternal)
+    {
+        if (running || projBusy || board is null || wfName is null || workspace is null || projRestoreId.Length == 0) return;
+        var key = RunKey;
+        if (!BeginRestore(key)) { projRestoreOutcome = RestoreOutcome.Refuse("An agent run of this workflow is in progress (it may be shown in another window): a restore never runs while one is active. Stop it first."); return; }
+        projBusy = true;
+        try { projRestoreOutcome = await NewDirector().RestoreCheckpointAsync(projRestoreId, projRestoreTyped, confirmExternal, CancellationToken.None); }
+        catch (Exception ex) { projRestoreOutcome = RestoreOutcome.Refuse("The restore failed: " + ex.Message); }
+        finally { projBusy = false; EndRestore(key); }
+        if (projRestoreOutcome is { Ok: true }) (projRestoreId, projRestoreTyped) = ("", "");
+        LoadProjectMemory(); LoadEvidence();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task UndoAsync()
+    {
+        if (projRestoreOutcome is not { Ok: true, UndoId: { } undo }) return;
+        (projRestoreId, projRestoreTyped) = (undo, undo);
+        await RestoreAsync(true);   // (typing its id was the person's click on Undo; the second confirmation holds for what was seen: the state to return to is the one just saved)
+    }
+
     private void LoadProjectMemory()
     {
+        LoadCheckpoints();
         if (board is null || wfName is null) { (projMemory, projMemoryError) = (null, null); return; }
         try { (projMemory, projMemoryError) = (ProjectMemoryStore.Default.Load(wfName, board.Workspace), null); }
         catch (Exception ex) when (ex is InvalidDataException or IOException or ArgumentException) { (projMemory, projMemoryError) = (null, ex.Message); return; }
@@ -220,7 +309,7 @@ public partial class Home
         });
         foreach (var page in rs.Viewers())   // on every page that shows the run (also one opened after it started)
         {
-            _ = page.InvokeAsync(() => { page.LoadProjectMemory(); page.StateHasChanged(); });
+            _ = page.InvokeAsync(() => { page.LoadProjectMemory(); page.LoadEvidence(); page.StateHasChanged(); });
             _ = page.LoadPreviewAsync();
         }
     }

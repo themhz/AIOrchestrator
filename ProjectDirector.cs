@@ -21,11 +21,12 @@ using System.Text;
 public sealed record ProjectResult(ProjectStatus Status, string? Message);
 
 public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string, Agent> agents, string requirements, string workspace, string workflow, Action<TaskBoard> save, Agent? projectManager = null,
-                             Func<CancellationToken, Task<IReadOnlyList<ModelOption>>>? listModels = null, ProjectMemoryStore? memoryStore = null)
+                             Func<CancellationToken, Task<IReadOnlyList<ModelOption>>>? listModels = null, ProjectMemoryStore? memoryStore = null, CheckpointStore? checkpointStore = null)
 {
     public const int MaxFinalRounds = 2;
 
     public string? MemoryProblem { get; private set; }
+    public string? CheckpointProblem { get; private set; }                             // why the last checkpoint could not be taken (the project paused before its next task)
     public const int MemoryAttempts = 3;                                               // tries to save the memory before the next phase may start
     public TimeSpan MemoryRetryDelay { get; init; } = TimeSpan.FromMilliseconds(250);  // waited after the 1st failed try, twice that after the 2nd
     public Action? MemorySaved { get; set; }                                           // after every save of the memory (the page shows it again)
@@ -105,6 +106,41 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         "Tasks (all Completed):\n" + string.Join("\n", tasks.Select(t => $"- {t.Id}: {t.Title}")) +
         $"\n\nWhat changed compared with the starting point (git diff --stat):\n{changes}\n\n" +
         (contract ? FinalContractNote + " Write each problem so that it could become a task." : FinalJsonNote + " that could become tasks (required when not approved)\"}");
+
+    // The checkpoints of this project (empty when none are kept).
+    public IReadOnlyList<Checkpoint> Checkpoints() => checkpointStore is null ? [] : checkpointStore.List(workflow, board.Workspace);
+
+    // Restores the project to a checkpoint (see CheckpointRestore.cs) and then brings the project memory in line with the restored board: the memory is never
+    // overwritten (its revisions are append-only) - its own validated Observe makes what no longer holds Outdated, and Refresh checks the files again.
+    // Only when the project is not running. The board is saved after a successful restore.
+    public async Task<RestoreOutcome> RestoreCheckpointAsync(string checkpointId, string confirmation, bool confirmExternal, CancellationToken ct)
+    {
+        if (checkpointStore is null) return RestoreOutcome.Refuse("Checkpoints are not kept for this project.");
+        if (board.Project.Status == ProjectStatus.Running) return RestoreOutcome.Refuse("Stop the project first: a checkpoint is never restored while it runs.");
+        string? CurrentMemory() { try { return memoryStore?.Load(workflow, board.Workspace).ToJson(); } catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { return null; } }
+        var outcome = await new CheckpointService(checkpointStore, board, workspace, CurrentMemory).RestoreAsync(checkpointId, confirmation, confirmExternal, ct);
+        if (!outcome.Ok) return outcome;
+        save(board);
+        if (memoryStore is not null)
+        {
+            try
+            {
+                var loaded = memoryStore.Load(workflow, board.Workspace);
+                loaded.Observe(board); loaded.Refresh();
+                memoryStore.Save(loaded);
+                MemoryProblem = null;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                MemoryProblem = "The files and the board were restored, but the project memory could not be brought up to date: " + ex.Message + " It is rebuilt from the board when the project continues.";
+            }
+        }
+        return outcome;
+    }
+
+    // The pause after a failed checkpoint: the task that was just approved stays Completed and the board is saved, so nothing is lost.
+    private string CheckpointPause(string why) =>
+        (CheckpointProblem = why) + " The project paused before its next task so that no work runs ahead of its checkpoint. Nothing is lost: fix the cause (disk space, a locked file, a damaged checkpoint file) and continue - the checkpoint is tried again first.";
 
     // Runs (or continues) the project from board.Project.Phase. The caller made board.Project.Status Running (BeginProject / ResumeProject).
     public async Task<ProjectResult> RunAsync(StepCallbacks cb, ExecutionRecorder recorder, AgentSessions sessions, PauseControl? pause, CancellationToken ct)
@@ -315,7 +351,33 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         var waterfall = board.EffectiveMode == ProjectMode.Waterfall;
                         // Parallel: always in worktrees, nothing touches the user's branch before the approval. Waterfall: one task at a time in the folder itself.
                         board.SetIsolation(!waterfall, board.ParallelTasks);
-                        var runner = new TaskRunner(board, agents, requirements, workspace, SaveAll, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall, Contracts: true, Schemas: Schemas, Memory: memory));
+                        // checkpoints (when kept): outside changes are looked for FIRST (a catch-up checkpoint would otherwise swallow them), then the baseline
+                        // before the first task, and the one a completed task still lacks (after a failed one or a restart)
+                        CheckpointService? checkpoints = checkpointStore is null ? null : new(checkpointStore, board, workspace, () => { lock (memoryGate) return memory?.ToJson(); });
+                        // what changed in the workspace since the last checkpoint that no task accounts for is noted, its memory made Outdated and shown (the notice
+                        // stays until the person dismisses it)
+                        async Task CheckOutsideChanges(string? before, CancellationToken token)
+                        {
+                            if (checkpoints is null || checkpoints.List().Count == 0) return;
+                            var (error, _, external) = await checkpoints.ChangesSinceLastAsync(token);
+                            string? notice = null;
+                            if (error is not null) notice = "Changes made outside the app could not be checked: " + error;
+                            else if (external.Count > 0)
+                            {
+                                var last = checkpoints.List().LastOrDefault(c => c.Kind != CheckpointKind.Integration);
+                                lock (memoryGate) if (memory is not null && memory.MarkOutdatedForFiles(external.Select(f => f.Path), "changed outside the app since checkpoint " + last?.Id) > 0) unsaved = true;
+                                notice = $"{external.Count} file(s) changed outside the app since checkpoint {last?.Id}, seen before {before ?? "the project continued"}: {string.Join(", ", external.Take(5).Select(f => f.Status + " " + f.Path))}{(external.Count > 5 ? ", …" : "")}. The memory about them is marked Outdated; the next checkpoint includes them.";
+                            }
+                            notice = ExecutionStore.Clean(notice);   // (it names files: redacted and cleaned like every message)
+                            if (notice is not null && notice != p.ExternalNotice) { p.ExternalNotice = notice; await Save(); }
+                        }
+                        if (checkpoints is not null) await CheckOutsideChanges(null, ct);
+                        if (checkpoints is not null && await checkpoints.EnsureAsync(ct) is { } notTaken)
+                            return await End(ProjectStatus.NeedsAttention, CheckpointPause(notTaken));
+                        CheckpointProblem = null;
+                        var runner = new TaskRunner(board, agents, requirements, workspace, SaveAll, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall, Contracts: true, Schemas: Schemas, Memory: memory, Checkpoint: checkpoints is null ? null : checkpoints.TakeAsync,
+                            Evidence: checkpointStore is null || !waterfall ? null : new TestEvidence(checkpointStore.EvidencePath(workflow, board.Workspace), workspace, board.Project.CheckpointExcludes),
+                            BeforeTask: checkpointStore is null || !waterfall ? null : (next, token) => CheckOutsideChanges(next.Id, token)));
                         if (runner.Validate() is { } cannot)
                         {
                             var blocked = board.Tasks.Count(t => t.State == TaskState.Blocked);
@@ -324,6 +386,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         var summary = await runner.RunAsync(cb.Report ?? ((_, _, _) => Task.CompletedTask), cb.Changed ?? (() => Task.CompletedTask), recorder, sessions, pause, cb.ToolActivity, cb.AgentActivity, ct);
                         if (summary.Error is not null) return await End(ProjectStatus.Failed, summary.Error);
                         if (summary.Stopped is not null) return await End(ProjectStatus.Stopped, summary.Stopped);
+                        if (summary.CheckpointFailure is { } checkpointFailure) return await End(ProjectStatus.NeedsAttention, CheckpointPause(checkpointFailure));
                         if (summary.Halted is { } haltedId && board.Get(haltedId) is { } halted)
                             return await End(ProjectStatus.NeedsAttention, $"{haltedId} is Blocked: {halted.Note} Last feedback: {Cut(halted.ReviewFeedback, 600)}. Fix it on the Task Board (or move it back to Pending) and continue.");
                         if (board.Tasks.Any(t => t.State != TaskState.Completed))

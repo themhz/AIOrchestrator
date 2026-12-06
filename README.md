@@ -160,6 +160,16 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   limitations become Assumed knowledge, and a verified completion keeps its files' hashes: when one of those files changes it becomes
   Outdated. The panel shows the cost **per verified task**: the app's estimate of the prompt tokens it sent, apart from the tokens Codex
   reported (input, cached, output), retries included.
+- **Checkpoints, restore and test evidence** (Waterfall projects; Parallel records only): the app takes a **checkpoint** before the first task and after every
+  approved task - the files (in a shadow Git repository kept in the app's data, never in your project and never touching your own `.git`; a plain file snapshot
+  when Git is not installed), the board and the project memory. Secrets, credentials, personal and temporary files, dependency folders and build output (`.env`,
+  `*.pem`, `node_modules`, `bin`, `obj`, ...) are **never** captured, restored over or deleted; you can only add exclude patterns. The newest **20**
+  checkpoints are kept (configurable). When one cannot be taken the task stays completed, the board is saved and the project pauses before the next task.
+  **Restore** (Project panel) needs you to type the checkpoint id, saves the current state first, and puts the files, board and memory back; **Undo** returns to
+  it. Files changed outside the app since the last checkpoint are listed and are never overwritten without a **second** confirmation; the same check runs when
+  the project continues and before each task (the memory about those files becomes Outdated and you are told). A passed test is **reused** by the Reviewer only
+  while its files, dependency manifests, configuration and tool executables (SHA-256) are unchanged; if that cannot be established it is run again. A task that
+  fails the same way again with no criterion newly met and no meaningful file change is blocked with the reason (2 rounds by default, configurable). No AI calls.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
   merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->
@@ -348,6 +358,7 @@ Agent.cs                     one `codex exec` run, with every security check
 ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, MCP calls and the live agent activity (redaction, limits)
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
+CheckpointService.cs, CheckpointRestore.cs, CheckpointStore.cs, ShadowRepo.cs, FileSnapshots.cs, RestoreWriter.cs, CheckpointPolicy.cs, TestEvidence.cs, ProgressTracker.cs   checkpoints, restore, test evidence and no-progress detection (Phase 4)
 ProjectDirector.cs, AgentSteps.cs   the autonomous team (phases, correction limits, the approval merge) and the shared "run an agent as a step"
 GitWorktrees.cs               Git worktree isolation: the guarded Git command runner (verified metadata, no hooks or repository programs) and the worktree / integration manager
 ExecutionProfiles.cs          the token economy of projects: reasoning efforts, focused prompts, review-only tasks, cost per task and phase
@@ -355,8 +366,8 @@ UsageBudget.cs                the usage budget: the arithmetic and the gate that
 SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
-tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles)
-tests/e2e                    45 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
+tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles, checkpoints)
+tests/e2e                    46 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README
@@ -442,6 +453,7 @@ What was built and fixed on the way to v1.0, in order. Every step was tested aga
 - **Waterfall projects and plan approval** - a project's plan waits for your approval before anything reaches the backlog (reject it with feedback and the Architect plans again); Waterfall mode builds one task at a time in the folder itself, without Git; a blocked task stops the project. Every running agent shows its last 5 events on its node.
 - **Project memory** - a versioned Blueprint (requirements with stable IDs, revisions that are never rewritten) and a memory of the plan, the tasks and the known issues, kept by the app beside the board and shown in the Project panel. No new AI calls.
 - **Context Builder** - project prompts are built from the approved blueprint and the memory within a configurable budget (essentials never cut); memory updates only from validated reports; freshness by file hashes; cost per verified task, estimated apart from reported.
+- **Checkpoints and recovery** - a checkpoint (files, board, memory) after every approved task, restore with typed confirmation and Undo, outside changes never overwritten silently, secrets never captured; test evidence reused only while its files, manifests, configuration and tool executables are unchanged; no-progress detection.
 - **Agent contracts** - every project role answers a JSON contract the app validates (one correction run, never a loop); every mandatory requirement is covered by a task or deferred with a reason; stable criterion and test IDs; a task completes only on a valid, consistent review, also in Economy; observed command evidence kept apart from what agents report.
 
 **Fixes before the release**

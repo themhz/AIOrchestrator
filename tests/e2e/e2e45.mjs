@@ -91,7 +91,7 @@ console.log("-- 1: a waterfall project fills the project memory, shown read-only
   await click(".proj-open"); await sleep(1200);
   const again = await memory();
   check("after a reload the same memory is shown", again?.summary === shown?.summary && JSON.stringify(again?.reqs) === JSON.stringify(shown?.reqs) && again?.task.length === 2, again?.summary);
-  const stores = fs.existsSync(path.join(TDIR, "shop", "project")) ? fs.readdirSync(path.join(TDIR, "shop", "project")).filter(f => f.endsWith(".json")) : [];
+  const stores = fs.existsSync(path.join(TDIR, "shop", "project")) ? fs.readdirSync(path.join(TDIR, "shop", "project")).filter(f => f.endsWith(".json") && !f.endsWith(".checkpoints.json")) : [];
   const inWorkspace = fs.readdirSync(SHOP, { recursive: true }).filter(f => String(f).endsWith(".json"));
   check("its file is in the app's data, not in the project folder", stores.length === 1 && inWorkspace.length === 0, JSON.stringify({ stores, inWorkspace }));
 

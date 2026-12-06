@@ -47,6 +47,10 @@ public sealed class ProjectInfo
     public string? ExecutionId { get; set; }                       // the history record of the project's execution: a restart of the application goes on with it
     public ExecutionProfile Profile { get; set; } = ExecutionProfile.Balanced;          // the token economy of the project (see ExecutionProfiles.cs)
     public int? ContextTokens { get; set; }                                            // the context budget in estimated tokens (null: the profile's; see ContextBuilder.cs)
+    public int? CheckpointKeep { get; set; }                                           // how many checkpoints are kept, 5 to 100 (null: 20; see CheckpointStore.cs)
+    public int? StallRounds { get; set; }                                              // identical failures in a row with no progress that stop a task: 0 (off) or 2 to 5 (null: 2; see ProgressTracker.cs)
+    public string? ExternalNotice { get; set; }                                        // files that changed outside the app since the last checkpoint, seen before a task started (see CheckpointRestore.cs)
+    public List<string> CheckpointExcludes { get; set; } = [];                         // patterns a checkpoint never captures, in addition to the defaults (see CheckpointPolicy.cs)
     public Dictionary<string, TaskCost> PhaseCosts { get; set; } = [];                  // tokens and estimated cost per phase (architect, plan, implement, review, final-review)
     public ProjectMode? Mode { get; set; }                         // null = not chosen (see TaskBoard.EffectiveMode)
     public string? PlanFeedback { get; set; }                      // why the person sent the latest plan back (given to the Architect)
@@ -113,6 +117,7 @@ public sealed class TaskItem
     public List<string> Files { get; set; } = [];                  // the files the plan expects it to touch
     public List<string> Deliverables { get; set; } = [];
     public string? Risk { get; set; }                              // low | medium | high
+    public ProgressState? Progress { get; set; }                   // the no-progress detection's memory of the last rejection (see ProgressTracker.cs)
     public DeveloperReport? Report { get; set; }                   // the Developer's latest report (its contract)
     public List<CommandEvidence> Evidence { get; set; } = [];      // commands the app observed in the task's runs, with their exit codes
     public List<TaskTestResult> TestResults { get; set; } = [];    // the required tests after the latest review: reported and observed
@@ -284,7 +289,7 @@ public sealed class TaskBoard
     // A task the person moves back to Pending starts over: a new round 0, so the evidence and test results of the earlier attempt go
     // (otherwise its observed commands would count as the new round's).
     private static void StartOver(TaskItem task) =>
-        (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults, task.ReviewApproved) = (0, null, TaskIntegration.None, [], [], false);
+        (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults, task.ReviewApproved, task.Progress) = (0, null, TaskIntegration.None, [], [], false, null);
 
     private const string ProposedByHand = "Only a project's plan proposes tasks.", AwaitsApproval = "It is part of a plan that waits for your approval in Project.";
 
@@ -378,7 +383,7 @@ public sealed class TaskBoard
         if (mode == ProjectMode.Parallel && (targetBranch is null || targetCommit is null || !BaseBranchPattern.IsMatch(targetBranch) || !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         if (mode == ProjectMode.Waterfall && (targetBranch is not null && !BaseBranchPattern.IsMatch(targetBranch) || targetCommit is not null && !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Mode = mode, ContextTokens = Project.ContextTokens };
+        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Mode = mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes };
         (Project.ArchitectId, Project.DeveloperIds) = team;
         return null;
     }
@@ -450,7 +455,7 @@ public sealed class TaskBoard
     {
         RemoveProposed();
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Profile = Project.Profile, Mode = Project.Mode, ContextTokens = Project.ContextTokens };
+        Project = new ProjectInfo { Profile = Project.Profile, Mode = Project.Mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes };
         (Project.ArchitectId, Project.DeveloperIds) = team;
     }
 
@@ -549,6 +554,16 @@ public sealed class TaskBoard
         return false;
     }
 
+    // A rejection with the no-progress judgement (ProgressTracker): the same, and when the same failure came back without progress the task is Blocked with why.
+    public bool Reject(string id, string feedback, ProgressState? progress, string? stall)
+    {
+        var blocked = Reject(id, feedback);
+        var t = Get(id)!;
+        t.Progress = progress;
+        if (!blocked && stall is not null) { (t.State, t.Note) = (TaskState.Blocked, Cut(stall, MaxNote)); blocked = true; }
+        return blocked;
+    }
+
     public void Block(string id, string note)
     {
         var t = InState(id, TaskState.Pending, TaskState.InProgress, TaskState.InReview, TaskState.Blocked);
@@ -581,6 +596,29 @@ public sealed class TaskBoard
         }
     }
 
+    // A restore to a checkpoint (CheckpointService): the tasks and the project's progress come from the checkpoint's board JSON (validated like any stored
+    // board; a damaged one throws InvalidDataException and changes nothing). What stays as it is NOW: the team, the settings, the execution's id and the
+    // money already spent (per phase and per task - spent is spent), and the task numbers (an id is never reused). The project is then Stopped, so that
+    // Continue goes on from the restored state.
+    public void RestoreFromCheckpoint(string json, string message)
+    {
+        var old = Parse(json, Workflow, Workspace);
+        lock (usageGate)
+        {
+            var spent = tasks.Where(t => t.Cost is not null).ToDictionary(t => t.Id, t => t.Cost!);
+            foreach (var t in old.tasks) if (spent.TryGetValue(t.Id, out var cost)) t.Cost = cost;
+            var (now, restored) = (Project, old.Project);
+            (restored.ArchitectId, restored.DeveloperIds, restored.Profile, restored.ContextTokens, restored.CheckpointKeep, restored.StallRounds, restored.CheckpointExcludes, restored.PhaseCosts, restored.ExecutionId) =
+                (now.ArchitectId, now.DeveloperIds, now.Profile, now.ContextTokens, now.CheckpointKeep, now.StallRounds, now.CheckpointExcludes, now.PhaseCosts, now.ExecutionId);
+            restored.Status = ProjectStatus.Stopped;
+            restored.Message = ExecutionStore.Clean(message);
+            tasks.Clear();
+            tasks.AddRange(old.tasks);
+            NextNumber = Math.Max(NextNumber, old.NextNumber);
+            Project = restored;
+        }
+    }
+
     private void Restore(string json)
     {
         var old = Parse(json, Workflow, Workspace);
@@ -609,6 +647,7 @@ public sealed class TaskBoard
         if (t.Tests.Count > Contracts.MaxTaskList || t.Tests.Any(x => x is null || x.Id is null || !TestId.IsMatch(x.Id) || string.IsNullOrWhiteSpace(x.Text) || x.Text.Length > Contracts.MaxName)
             || t.Tests.Select(x => x.Id).Distinct().Count() != t.Tests.Count) return "tests";
         if (t.Evidence.Count > MaxEvidence || t.Evidence.Any(e => e is null || e.Command is null || e.Command.Length > 4000 || e.Role is null || e.Role.Length > 20 || e.Round is < 0 or > 1000)) return "evidence";
+        if (t.Progress is { } progress && !ProgressTracker.Valid(progress)) return "progress";
         if (t.TestResults.Count > Contracts.MaxTaskList || t.TestResults.Any(r => r is null || r.Id is null || !TestId.IsMatch(r.Id) || r.Text is null || r.Text.Length > Contracts.MaxName
             || !Outcomes.Contains(r.Reported) || (r.ObservedCommand?.Length ?? 0) > 4000)) return "test results";
         if (t.Report is not null && Contracts.CheckStored(t.Report) is not null) return "report";
@@ -673,6 +712,32 @@ public sealed class TaskBoard
     {
         if (tokens is { } t && (t < ContextBudget.MinTokens || t > ContextBudget.MaxTokens)) return "The context budget is 500 to 50,000 estimated tokens (or empty for the profile's own).";
         Project.ContextTokens = tokens;
+        return null;
+    }
+
+    // Checkpoints kept (5 to 100), the no-progress limit (0 = off, or 2 to 5) and the person's extra exclude patterns. Each returns why it is refused, or null.
+    public int CheckpointKeepEffective => Project.CheckpointKeep ?? CheckpointStore.DefaultKeep;
+    public int StallRoundsEffective => Project.StallRounds ?? 2;
+
+    public string? SetCheckpointKeep(int? keep)
+    {
+        if (keep is { } k && (k < CheckpointStore.MinKeep || k > CheckpointStore.MaxKeep)) return $"Checkpoints kept: {CheckpointStore.MinKeep} to {CheckpointStore.MaxKeep} (or empty for {CheckpointStore.DefaultKeep}).";
+        Project.CheckpointKeep = keep;
+        return null;
+    }
+
+    public string? SetStallRounds(int? rounds)
+    {
+        if (rounds is { } r && r != 0 && (r < 2 || r > 5)) return "The no-progress limit is 0 (off) or 2 to 5 identical failures in a row (or empty for 2).";
+        Project.StallRounds = rounds;
+        return null;
+    }
+
+    public string? SetCheckpointExcludes(IEnumerable<string>? patterns)
+    {
+        var list = (patterns ?? []).Select(p => p?.Trim() ?? "").Where(p => p.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (CheckpointPolicy.ValidateUser(list) is { } why) return why;
+        Project.CheckpointExcludes = list;
         return null;
     }
 
@@ -791,6 +856,11 @@ public sealed class TaskBoard
             throw Bad("the project's deferred or final-review requirements are invalid.");
         project.DeveloperIds ??= [];
         project.PhaseCosts ??= [];
+        project.CheckpointExcludes ??= [];
+        if (project.ExternalNotice is { } notice && (notice.Length > 2000 || notice.Any(c => char.IsControl(c) && c != '\n'))) throw Bad("the notice about outside changes is invalid.");
+        if (project.CheckpointKeep is { } keep && (keep < CheckpointStore.MinKeep || keep > CheckpointStore.MaxKeep)) throw Bad("the number of checkpoints kept is invalid.");
+        if (project.StallRounds is { } stall && stall != 0 && (stall < 2 || stall > 5)) throw Bad("the no-progress limit is invalid.");
+        if (CheckpointPolicy.ValidateUser(project.CheckpointExcludes) is not null) throw Bad("the checkpoint exclude patterns are invalid.");
         if (project.ContextTokens is { } budget && (budget < ContextBudget.MinTokens || budget > ContextBudget.MaxTokens)) throw Bad("the project's context budget is invalid.");
         if (!Enum.IsDefined(project.Profile) || project.PhaseCosts.Count > ProjectPhaseNames.Length || project.PhaseCosts.Any(kv => !ProjectPhaseNames.Contains(kv.Key) || kv.Value is null || !kv.Value.Valid))
             throw Bad("the project's profile or costs are invalid.");
@@ -885,7 +955,7 @@ public static class TaskStore
         lock (gate)
         {
             var folder = FolderOf(workflow);
-            if (System.IO.Directory.Exists(folder)) System.IO.Directory.Delete(folder, recursive: true);
+            CheckpointStore.DeleteFolder(folder);   // (a shadow repository inside has read-only files)
         }
     }
 

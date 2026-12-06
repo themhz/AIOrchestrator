@@ -518,6 +518,24 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         }
     }
 
+    // Files changed outside the app (found by the checkpoints' comparison): every entry that is not Outdated and names one of them becomes Outdated, saying why.
+    // This also covers entries without file hashes. Only the app calls it (A2). Returns how many entries became Outdated.
+    public int MarkOutdatedForFiles(IEnumerable<string> files, string reason)
+    {
+        var changed = files.Select(CheckpointPolicy.Listed).Where(f => f is not null).Select(f => f!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (changed.Count == 0) return 0;
+        lock (gate)
+        {
+            var count = 0;
+            foreach (var e in entries.Where(e => e.Status != MemoryStatus.Outdated && (e.Files.Any(f => CheckpointPolicy.Listed(f) is { } l && changed.Contains(l)) || e.Hashes is { } h && h.Keys.Any(k => changed.Contains(k)))))
+            {
+                (e.Status, e.StatusBy, e.UpdatedAt, e.OutdatedBecause) = (MemoryStatus.Outdated, "app", DateTime.UtcNow, reason.Length > 300 ? reason[..299] + "…" : reason);
+                count++;
+            }
+            return count;
+        }
+    }
+
     private static Dictionary<string, string> HashesOf(string workspace, IEnumerable<string> files) =>
         files.Select(f => (File: f, Hash: HashOf(workspace, f))).Where(x => x.Hash is not null && x.Hash != Unreadable).ToDictionary(x => x.File, x => x.Hash!);
 

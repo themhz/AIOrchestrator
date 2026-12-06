@@ -28,7 +28,8 @@ using System.Text.Json;
 // are kept as the task's evidence, and each required test's result records what was reported and what was observed. Without it (manual runs)
 // nothing of this applies.
 public sealed record TaskRunOptions(ExecutionProfile Profile, IReadOnlyList<ModelOption>? Models, bool Waterfall = false, bool Contracts = false, Func<ContractKind, string?>? Schemas = null,
-                                    ProjectMemory? Memory = null)
+                                    ProjectMemory? Memory = null, Func<TaskItem, string?, CancellationToken, Task<string?>>? Checkpoint = null, TestEvidence? Evidence = null,
+                                    Func<TaskItem, CancellationToken, Task>? BeforeTask = null)
 {
     public PromptLimits Limits => ExecutionProfiles.Limits(Profile);
 }
@@ -39,7 +40,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     public const int MaxAgentRuns = 100;
 
     // Halted = the task whose Block stopped a waterfall run.
-    public sealed record Summary(int AgentRuns, int Completed, int Blocked, int Waiting, string? Stopped, string? Error, IReadOnlyList<string> Waits, string? Halted = null);
+    public sealed record Summary(int AgentRuns, int Completed, int Blocked, int Waiting, string? Stopped, string? Error, IReadOnlyList<string> Waits, string? Halted = null, string? CheckpointFailure = null);
 
     private bool Waterfall => options?.Waterfall == true;
     private bool UseContracts => options?.Contracts == true;
@@ -48,6 +49,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     private static string Refused(ContextRefusedException e) => char.ToUpperInvariant(e.Message[0]) + e.Message[1..];
     public const int MaxEvidence = 50;          // the latest observed commands kept on a task
     private AgentStepRunner? steps;
+    private string? checkpointFailure;          // why the checkpoint after an approved task could not be taken (the run then stops before the next task; see TaskRunOptions.Checkpoint)
     private readonly object noGate = new();     // (the sequential run changes the board from one place)
 
     // Why the tasks cannot be run now, or null.
@@ -100,6 +102,10 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
         .ThenBy(t => int.Parse(t.Id[5..]))
         .FirstOrDefault();
 
+    // The checkpoint after an approved task (project runs only): why it could not be taken, or null. Never throws; the task stays Completed.
+    private async Task<string?> TakeCheckpointAsync(TaskItem task, string? integrationCommit, CancellationToken ct) =>
+        options?.Checkpoint is { } take ? await take(task, integrationCommit, ct) : null;
+
     private sealed class Flags { public volatile bool Failed, LimitReached; public string? Error; }
 
     // report: (agent id, status, output) like the executor of a workflow, so the agent's node shows what it is doing.
@@ -140,6 +146,8 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
             {
                 var agentId = task.AssignedAgentId!;
                 var previous = task.State;
+                // before a NEW task (not a correction, not the resumption of one that was under way): the director looks for changes made outside the app
+                if (previous == TaskState.Pending && task.Rounds == 0 && options?.BeforeTask is { } before && !board.Tasks.Any(t => t.State is TaskState.InProgress or TaskState.InReview)) await before(task, ct);
                 board.Start(task.Id);
                 await Changed();
                 if (UseContracts)
@@ -193,7 +201,8 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                 if (UseContracts)
                 {
                     string prompt;
-                    try { prompt = TaskPrompts.Review(requirements, task, ImplementerName(task), limits: options?.Limits, contract: true, context: Context); }
+                    var reused = options?.Evidence?.Reusable(task);   // required tests whose stored evidence still holds (TestEvidence.cs): the Reviewer is told not to run them again
+                    try { prompt = TaskPrompts.Review(requirements, task, ImplementerName(task), limits: options?.Limits, contract: true, context: Context, reused: reused); }
                     catch (ContextRefusedException refused)
                     {
                         board.Block(task.Id, Refused(refused));
@@ -212,9 +221,10 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                         break;
                     }
                     var sentBackBlocked = false;
-                    if (verdict.Approve) { WriteTestResults(task, reviewed.Report!); board.Approve(task.Id); }
-                    else sentBackBlocked = board.Reject(task.Id, verdict.Feedback!);
+                    if (verdict.Approve) { WriteTestResults(task, reviewed.Report!, reused); board.Approve(task.Id); KeepEvidence(task); }
+                    else { var (progress, stall) = JudgeProgress(task, reviewed.Report, verdict.Feedback!, workspace); sentBackBlocked = board.Reject(task.Id, verdict.Feedback!, progress, stall); }
                     await Changed();
+                    if (verdict.Approve && await TakeCheckpointAsync(task, null, ct) is { } cpFailed) { checkpointFailure = cpFailed; break; }
                     if (sentBackBlocked && Waterfall) { halted = task.Id; break; }
                     continue;
                 }
@@ -233,13 +243,14 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                 if (decision!.Approved) board.Approve(task.Id);
                 else blocked = board.Reject(task.Id, decision.Feedback);
                 await Changed();
+                if (decision.Approved && await TakeCheckpointAsync(task, null, ct) is { } notTaken) { checkpointFailure = notTaken; break; }
                 if (blocked && Waterfall) { halted = task.Id; break; }
             }
         }
 
         var open = board.Tasks.Where(t => t.State is TaskState.Pending or TaskState.InProgress or TaskState.InReview).ToList();
         return new Summary(runs, board.Tasks.Count(t => t.State == TaskState.Completed) - completedBefore, board.Tasks.Count(t => t.State == TaskState.Blocked),
-            open.Count, stopped, error, [.. open.Take(10).Select(Why)], halted);
+            open.Count, stopped, error, [.. open.Take(10).Select(Why)], halted, checkpointFailure);
     }
 
     // ---- worktree isolation ----------------------------------------------------------------------------------------------------------------
@@ -248,7 +259,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     {
         var open = board.Tasks.Where(t => t.State is TaskState.Pending or TaskState.InProgress or TaskState.InReview).ToList();
         return new Summary(runs, board.Tasks.Count(t => t.State == TaskState.Completed) - completedBefore, board.Tasks.Count(t => t.State == TaskState.Blocked),
-            open.Count, stopped, error, [.. open.Take(10).Select(Why)]);
+            open.Count, stopped, error, [.. open.Take(10).Select(Why)], null, checkpointFailure);
     }
 
     private async Task<Summary> RunIsolatedAsync(int completedBefore, Func<string, NodeStatus, string?, Task> report, Func<Task> changed,
@@ -273,7 +284,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
         var inFlight = new HashSet<string>();
         var parallel = Math.Clamp(board.ParallelTasks, 1, TaskBoard.MaxParallelTasks);
 
-        bool Halt() => flags.Failed || ct.IsCancellationRequested;
+        bool Halt() => flags.Failed || ct.IsCancellationRequested || checkpointFailure is not null;
 
         // One task, from its worktree to its merge. Returns false when the whole run must stop (an agent failed).
         async Task<bool> WorkOn(TaskItem t)
@@ -313,6 +324,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                             else lock (gate) board.MarkConflict(id, conflictNote = merged.Conflicts.Count > 0
                                 ? $"Merge conflict in {string.Join(", ", merged.Conflicts.Take(8))}{(merged.Conflicts.Count > 8 ? ", …" : "")}. The branch {branch} and the worktree {path} are kept as they are: resolve it there (or merge the branch yourself), then move the task on."
                                 : $"The merge into {integrationBranch} failed: {merged.Error}");
+                            if (merged.Ok && await TakeCheckpointAsync(t, merged.Commit, ct) is { } notTaken) checkpointFailure = notTaken;   // (the integration commit is recorded as the checkpoint)
                             // the merge is a step of the execution too (history): what was merged where, or why it was not
                             recorder?.Add(new StepRecord
                             {
@@ -403,7 +415,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                                 await Changed();
                                 return false;
                             }
-                            lock (gate) { if (verdict.Approve) { WriteTestResults(t, reviewed.Report!); board.ApproveForIntegration(id); } else board.Reject(id, verdict.Feedback!); }
+                            lock (gate) { if (verdict.Approve) { WriteTestResults(t, reviewed.Report!); board.ApproveForIntegration(id); } else { var (progress, stall) = JudgeProgress(t, reviewed.Report, verdict.Feedback!, path); board.Reject(id, verdict.Feedback!, progress, stall); } }
                             await Changed();
                             continue;
                         }
@@ -519,12 +531,36 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     }
 
     // Before an approval: each required test with what the Reviewer reported and the latest matching command observed in this round.
-    private static void WriteTestResults(TaskItem task, ReviewReport report)
+    // The no-progress judgement of a rejection (ProgressTracker): the new state to keep, and - when the same failure came back without progress - why to Block.
+    // root: the folder the task's files are in (the workspace, or the task's worktree).
+    private (ProgressState Progress, string? Stall) JudgeProgress(TaskItem task, ReviewReport? report, string feedback, string? root)
+    {
+        var hashes = root is null ? null : ProgressTracker.HashFiles(root, ProgressTracker.TaskFiles(task, board.Project.CheckpointExcludes));
+        var (next, _, stall) = ProgressTracker.Judge(task.Progress, report, feedback, hashes, board.StallRoundsEffective);
+        return (next, stall);
+    }
+
+    // The passed, observed required tests of an approved task are stored as evidence (A5). It never breaks a run.
+    private void KeepEvidence(TaskItem task)
+    {
+        if (options?.Evidence is not { } evidence || board.UseWorktrees) return;
+        var round = task.Evidence.Where(e => e.Round == task.Rounds).ToList();
+        try
+        {
+            foreach (var test in task.Tests)
+                if (task.TestResults.FirstOrDefault(r => r.Id == test.Id) is { Reported: "passed" } && Contracts.LatestFor(test, round) is { ExitCode: 0 } seen) evidence.Capture(task, test, seen);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { /* evidence is an optimisation: the test is simply run again next time */ }
+    }
+
+    private static void WriteTestResults(TaskItem task, ReviewReport report, IReadOnlyDictionary<string, EvidenceRecord>? reused = null)
     {
         var round = task.Evidence.Where(e => e.Round == task.Rounds).ToList();
         task.TestResults = [.. task.Tests.Select(t =>
         {
             var seen = Contracts.LatestFor(t, round);
+            if (seen is null && reused?.GetValueOrDefault(t.Id) is { } old)   // not run again: the stored evidence still held
+                return new TaskTestResult { Id = t.Id, Text = t.Text, Reported = report.Tests.FirstOrDefault(x => x.Id == t.Id)?.Result ?? "not-run", ObservedCommand = $"{old.Command} (reused: {old.Id})", ObservedExit = 0 };
             return new TaskTestResult { Id = t.Id, Text = t.Text, Reported = report.Tests.FirstOrDefault(x => x.Id == t.Id)?.Result ?? "not-run", ObservedCommand = seen?.Command, ObservedExit = seen?.ExitCode };
         })];
     }
@@ -655,7 +691,7 @@ public static class TaskPrompts
 
     // contract: the criteria and tests with their IDs, the commands the app observed that run a required test, and the rule of an approval
     public static string Review(string requirements, TaskItem task, string implementerName, string? changes = null, string? branch = null, PromptLimits? limits = null, bool contract = false,
-                                PromptContext? context = null)
+                                PromptContext? context = null, IReadOnlyDictionary<string, EvidenceRecord>? reused = null)
     {
         var items = contract && context is not null ? ContextBuilder.Select("review", task, null, context.Memory) : null;
         var sb = new StringBuilder();
@@ -676,11 +712,14 @@ public static class TaskPrompts
             // no redundant test runs: a required test the app saw pass (its latest run) in this round is not run again
             var round = task.Evidence.Where(e => e.Round == task.Rounds).ToList();
             var passed = task.Tests.Where(t => Contracts.LatestFor(t, round) is { ExitCode: 0 }).Select(t => t.Id).ToList();
-            var toRun = task.Tests.Select(t => t.Id).Except(passed).ToList();
+            // a required test with stored evidence that still holds (nothing it depended on changed) is not run again either
+            var earlier = task.Tests.Where(t => !passed.Contains(t.Id) && reused?.ContainsKey(t.Id) == true).Select(t => t.Id).ToList();
+            var toRun = task.Tests.Select(t => t.Id).Except(passed).Except(earlier).ToList();
             sb.Append("\nCheck the work against every acceptance criterion");
             if (toRun.Count > 0) sb.Append(" and run the required tests ").Append(string.Join(", ", toRun));
             if (passed.Count > 0) sb.Append(passed.Count == 1 ? $". {passed[0]} was observed passing in this round: do not run it again"
                                                               : $". {string.Join(", ", passed)} were observed passing in this round: do not run them again");
+            foreach (var id in earlier) sb.Append($". {id} passed earlier ({reused![id].Id}: {reused[id].Command}, exit 0) and its files, dependency manifests, configuration and tools are unchanged since: do not run it again");
             sb.Append(". Report EVERY criterion and EVERY required test by its ID. Approve only when every criterion is met and every required test passed; otherwise list what must be fixed.");
         }
         else sb.Append("\nCheck the work against every acceptance criterion. Answer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what must be fixed (required when not approved)\"}");

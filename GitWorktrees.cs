@@ -111,6 +111,52 @@ public static class GitCli
     public static Task<GitResult> RunInWorktreeAsync(string workspace, string worktree, CancellationToken ct, params string[] args) =>
         GuardedAsync(() => ResolveWorktree(workspace, worktree), args, ct, 120_000);
 
+    // ---- the shadow repository of the checkpoints (ShadowRepo.cs) ------------------------------------------------------------------------------
+    // A Git directory of this app (<home>\<key>.shadow, never inside the workspace) that tracks the Project Workspace from the outside: Git is
+    // started with that directory as its --git-dir and the workspace as its --work-tree, with the same safety flags as every other command. The
+    // workspace's own .git is never read, written or consulted.
+
+    public static bool GitAvailable => GitExe.Value is not null;
+
+    private static (string? Workspace, string? Shadow, string? Error) CheckShadow(string workspace, string shadowDir, string home)
+    {
+        var folder = ProjectWorkspace.Normalize(workspace);
+        if (ProjectWorkspace.Validate(folder) is { } bad) return (null, null, $"The checkpoints are not made in {folder}: {bad}");
+        var shadow = Path.GetFullPath(shadowDir).TrimEnd('\\', '/');
+        if (CheckpointPolicy.PlaceProblem(folder, shadow, home, ".shadow") is { } why) return (null, null, why);
+        return (folder, shadow, null);
+    }
+
+    private static (Scope?, string?) ResolveShadow(string workspace, string shadowDir, string home)
+    {
+        var (folder, shadow, error) = CheckShadow(workspace, shadowDir, home);
+        if (folder is null) return (null, error);
+        var config = Path.Combine(shadow!, "config");
+        if (!File.Exists(Path.Combine(shadow!, "HEAD")) || !File.Exists(config)) return (null, $"The shadow repository {shadow} is not initialised.");
+        if (File.Exists(Path.Combine(shadow!, "commondir")) || IsLink(config)) return (null, $"The shadow repository {shadow} points to other Git metadata: refused.");
+        return (new Scope(folder, shadow!, shadow!, [config]), null);
+    }
+
+    // Creates the shadow repository when it is not there yet (nothing happens when it is).
+    public static async Task<GitResult> InitShadowAsync(string workspace, string shadowDir, string home, CancellationToken ct)
+    {
+        if (GitExe.Value is not { } git) return new GitResult(-1, "", NotFound);
+        var (folder, shadow, error) = CheckShadow(workspace, shadowDir, home);
+        if (folder is null) return Refuse(error!);
+        await Gate.WaitAsync(ct);
+        try
+        {
+            if (File.Exists(Path.Combine(shadow!, "HEAD"))) return new GitResult(0, "", "");
+            Directory.CreateDirectory(shadow!);
+            if (IsLink(shadow!)) return Refuse($"{shadow} is a link: refused.");
+            return await StartAsync(git, new Scope(folder, shadow!, shadow!, []), ["init", "-q"], ct, 60_000);
+        }
+        finally { Gate.Release(); }
+    }
+
+    public static Task<GitResult> RunShadowAsync(string workspace, string shadowDir, string home, IEnumerable<string> args, CancellationToken ct = default, int timeoutMs = 300_000) =>
+        GuardedAsync(() => ResolveShadow(workspace, shadowDir, home), args, ct, timeoutMs);
+
     private static GitResult Refuse(string why) => new(RefusedCode, "", why);
 
     private static async Task<GitResult> GuardedAsync(Func<(Scope? Scope, string? Error)> resolve, IEnumerable<string> args, CancellationToken ct, int timeoutMs)

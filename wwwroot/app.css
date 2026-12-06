@@ -450,6 +450,14 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .proj-memory { margin: 10px 0; border: 1px solid #d0d7de; border-radius: 6px; padding: 6px 10px; }
 .proj-memory summary { cursor: pointer; font-weight: 600; }
 .proj-memory ul { margin: 4px 0 8px; padding-left: 18px; }
+.proj-checkpoints { margin: 10px 0; border: 1px solid #d0d7de; border-radius: 6px; padding: 6px 10px; }
+.proj-checkpoints summary { cursor: pointer; font-weight: 600; }
+.proj-checkpoint-table { width: 100%; border-collapse: collapse; margin: 8px 0 4px; font-size: .75rem; }
+.proj-checkpoint-table th, .proj-checkpoint-table td { padding: 3px 6px; border-bottom: 1px solid #2a2f36; text-align: left; vertical-align: top; }
+.proj-restore-confirm, .proj-restore-external { margin: 8px 0; padding: 6px 8px; border: 1px solid #d0d7de; border-radius: 6px; }
+.proj-restore-typed { width: 8em; margin: 0 6px; }
+.proj-excludes { width: 18em; font-family: inherit; }
+.proj-external { margin: 8px 0; }
 .proj-memory h4 { margin: 8px 0 2px; font-size: 0.85em; text-transform: uppercase; color: #57606a; }
 .proj-req, .proj-entry { margin: 2px 0; }
 .proj-entry-text { white-space: pre-wrap; display: inline-block; max-height: 6em; overflow: auto; vertical-align: top; }

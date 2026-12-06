@@ -55,6 +55,12 @@ public partial class Home : IDisposable
     private static readonly Dictionary<string, LiveRun> liveRuns = new(StringComparer.Ordinal);
 
     private static LiveRun? FindLive(string key) { lock (liveGate) return liveRuns.GetValueOrDefault(key); }
+
+    // A checkpoint restore is exclusive with every run of the same workflow and workspace: it starts only when no run is in progress (this page or another),
+    // and no run starts while it works (BeginLive refuses). Returns false when a run is in progress.
+    private static readonly HashSet<string> restoring = [];
+    private static bool BeginRestore(string key) { lock (liveGate) return !liveRuns.ContainsKey(key) && restoring.Add(key); }
+    private static void EndRestore(string key) { lock (liveGate) restoring.Remove(key); }
     private static LiveRun? LatestLive() { lock (liveGate) return liveRuns.Values.OrderByDescending(r => r.StartedAt).FirstOrDefault(); }
     private static bool IsLiveRecord(string id) { lock (liveGate) return liveRuns.Values.Any(r => r.RecorderId == id); }
 
@@ -70,6 +76,7 @@ public partial class Home : IDisposable
         LiveRun? existing;
         lock (liveGate)
         {
+            if (restoring.Contains(key)) { existing = null; wfMessage = "A checkpoint restore is in progress: wait for it to finish, then start again."; wfMessageIsError = true; return null; }
             existing = liveRuns.GetValueOrDefault(key);
             if (existing is null)
             {

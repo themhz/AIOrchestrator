@@ -35,7 +35,7 @@ try
             ("an update of R9", m.Commit("user", "x", [Upd(Req, "R9", "nope")])),
             ("the prefix D1 for a requirement", m.Commit("user", "x", [Add(Req, "D1", "wrong prefix")])),
             ("an empty text", m.Commit("user", "x", [Add(Req, "R3", "  ")])),
-            ("a file ..\\x", m.Commit("user", "x", [new() { Op = ChangeOp.Add, Kind = Req, Id = "R3", Text = "t", Files = ["..\\x"] }])),
+            ("a file ..\\x", m.Commit("user", "x", [new() { Op = ChangeOp.Add, Kind = Req, Id = "R3", Text = "t", Files = ["../x"] }])),
             ("a rooted file", m.Commit("user", "x", [new() { Op = ChangeOp.Add, Kind = Req, Id = "R3", Text = "t", Files = ["C:\\x"] }])),
             ("a ref Z1", m.Commit("user", "x", [new() { Op = ChangeOp.Add, Kind = Req, Id = "R3", Text = "t", Refs = ["Z1"] }])),
             ("the author bob", m.Commit("bob", "x", [Add(Req, "R3", "t")])),
@@ -545,6 +545,16 @@ try
         Check(ByKey(m2, "done:task-1") is { Files.Count: 0, Hashes: null }, "a path that leaves the workspace is never recorded nor hashed");
         m2.Remember(MemoryLayer.Task, MemoryStatus.Verified, "task-9 completed", "app", "done:task-9@1", "task-9");
         Check(m2.Refresh() == 0 && ByKey(m2, "done:task-9") is { Status: MemoryStatus.Verified }, "an entry without hashes (an older file) is never outdated by freshness");
+        // files changed outside the app (Phase 4): found by the checkpoints' comparison, they outdate the entries that name them - also those without hashes
+        var (bx, mx) = (NewBoard(), new ProjectMemory("wf", null));
+        bx.Start("task-1"); bx.Submit("task-1", "done");
+        bx.Get("task-1")!.Report = new DeveloperReport("done", "x", ["src/a.ts", "./src/b.ts"], [], [], ["limit"], [], "");
+        bx.Approve("task-1");
+        mx.Observe(bx);
+        Check(ByKey(mx, "done:task-1") is { Status: MemoryStatus.Verified, Hashes: null } && mx.MarkOutdatedForFiles(["docs/other.md", "../x"], "r") == 0, "unrelated outside changes outdate nothing");
+        var outdated = mx.MarkOutdatedForFiles(["src/B.ts"], "changed outside the app since checkpoint C2");
+        Check(outdated >= 1 && ByKey(mx, "done:task-1") is { Status: MemoryStatus.Outdated, StatusBy: "app", OutdatedBecause: "changed outside the app since checkpoint C2" } && mx.MarkOutdatedForFiles(["src/b.ts"], "again") == 0,
+              "an outside change outdates the entry that names the file (without hashes too), once, with the reason");
         var (bp, mp) = (NewBoard(), new ProjectMemory("wf", ws));
         bp.SetIsolation(true, 2);
         bp.Start("task-1"); bp.Submit("task-1", "done");

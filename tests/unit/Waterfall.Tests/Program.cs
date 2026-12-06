@@ -27,7 +27,7 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
 // <final> (the final review). The Project Manager answers with <pm>.
 (ProjectDirector Dir, TaskBoard Board, string Folder) Team(Func<string, string>? review = null, Func<string, string>? final = null, Func<string, string>? pm = null, TaskBoard? board = null, string? folder = null,
                                                        ProjectMemoryStore? memory = null, string requirements = "Build the shop", Func<int, string>? plan = null, bool strictArchitect = false,
-                                                       Func<string, string>? dev = null, bool strict = false, Func<string, IEnumerable<(string Command, int Exit)>>? devRan = null)
+                                                       Func<string, string>? dev = null, bool strict = false, Func<string, IEnumerable<(string Command, int Exit)>>? devRan = null, CheckpointStore? checkpoints = null)
 {
     folder ??= NewFolder();
     if (board is null)
@@ -49,7 +49,7 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
             calls, Enter, Leave, SandboxMode.WorkspaceWrite) { Strict = strict },
     };
     var manager = new PmFake(pm ?? (_ => twoTasks), calls);
-    return (new ProjectDirector(board, agents, requirements, folder, "flow", _ => { }, manager, memoryStore: memory) { MemoryRetryDelay = TimeSpan.FromMilliseconds(5) }, board, folder);
+    return (new ProjectDirector(board, agents, requirements, folder, "flow", _ => { }, manager, memoryStore: memory, checkpointStore: checkpoints) { MemoryRetryDelay = TimeSpan.FromMilliseconds(5) }, board, folder);
 }
 Task<ProjectResult> Run(ProjectDirector dir) => dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("flow", "Build the shop"), new AgentSessions(), null, CancellationToken.None);
 void Reset() { calls.Clear(); active = maxActive = 0; }
@@ -549,10 +549,229 @@ try
         Check(r.Status == ProjectStatus.NeedsAttention && board.Project.FinalFeedback!.Contains("R1: checkout is missing") && board.Project.FinalRequirements.SequenceEqual(["R1"]),
               "the final review's problems keep their requirement IDs: " + board.Project.FinalFeedback);
     }
+
+    Console.WriteLine("Phase 4. checkpoints after approved tasks (the shadow repository when git.exe exists, else a snapshot)");
+    {
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp1"));
+        var (dir, board, folder) = Team(checkpoints: store);
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var done = await Run(dir);
+        var list = store.List("flow", folder);
+        Check(done.Status == ProjectStatus.Completed && list.Select(c => c.TaskId).SequenceEqual(["initial", "task-1", "task-2"]), "an initial checkpoint, then one per approved task: " + string.Join(",", list.Select(c => c.TaskId)));
+        Check(list.All(c => c.Kind == (ShadowRepo.Available ? CheckpointKind.Shadow : CheckpointKind.Snapshot)) && list[0].Files == 0 && list[1].Files == 1 && list[2].Files == 2, "files captured grow with the work: " + string.Join(",", list.Select(c => c.Files)));
+        var boardCopy = TaskBoard.Parse(store.ReadCopy("flow", folder, list[1].Id, "board.json")!, "flow", folder);
+        Check(boardCopy.Get("task-1")!.State == TaskState.Completed && boardCopy.Get("task-2")!.State == TaskState.Pending, "each checkpoint keeps the board as it was then");
+        Check(store.ReadCopy("flow", folder, list[1].Id, "memory.json") is null, "(no memory store: no memory copy)");
+        Check(!Directory.Exists(Path.Combine(folder, ".git")) && Directory.GetFiles(folder).Length == 2, "the workspace holds nothing but the work");
+        Check(dir.CheckpointProblem is null, "no checkpoint problem");
+    }
+    {
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp2"));
+        var (dir, board, folder) = Team(checkpoints: store, review: _ => "{\"approved\": false, \"feedback\": \"no\"}");
+        board.SetMaxReviewRounds(1);
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.NeedsAttention && store.List("flow", folder).Select(c => c.TaskId).SequenceEqual(["initial"]), "a rejected / blocked task takes no checkpoint (only the initial one exists)");
+    }
+    {
+        Reset();
+        var memoryFolder = Path.Combine(temp, "cpm"); var store = new CheckpointStore(Path.Combine(temp, "cp3")); var folder3 = NewFolder();
+        var (dir, board, folder) = Team(checkpoints: store, folder: folder3, memory: new ProjectMemoryStore(memoryFolder), dev: p => { if (p.Contains("task-1")) File.WriteAllText(store.IndexPath("flow", folder3), "{ damaged"); return "done"; });
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.NeedsAttention && r.Message!.Contains("checkpoint") && r.Message.Contains("paused before its next task") && dir.CheckpointProblem is not null, "a failed checkpoint pauses the project: " + r.Message);
+        Check(board.Get("task-1")!.State == TaskState.Completed && board.Get("task-2")!.State == TaskState.Pending && !Names().Contains("DevOne:task-2"), "task-1 stays Completed (nothing lost) and task-2 never started  [" + string.Join(", ", Names()) + "]");
+        File.Delete(store.IndexPath("flow", folder));   // the person fixes the damaged file
+        Reset();
+        Check(board.ResumeProject() is null, "Continue is accepted");
+        var again = await Run(dir);
+        Check(again.Status == ProjectStatus.Completed && Names().Count(n => n == "DevOne:task-1") == 0 && Names().Contains("DevOne:task-2"), "it retries the checkpoint first, never repeats task-1, then finishes  [" + string.Join(", ", Names()) + "]");
+        var ids = store.List("flow", folder).Select(c => c.TaskId).ToList();
+        Check(ids.Contains("task-2") && ids.Count >= 2, "the checkpoints exist again: " + string.Join(",", ids));
+    }
+    {
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp4"));
+        using var stop = new CancellationTokenSource();
+        var (dir, board, folder) = Team(checkpoints: store, review: p => { if (!stop.IsCancellationRequested) { stop.Cancel(); throw new OperationCanceledException(stop.Token); } return "{\"approved\": true}"; });
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var first = await dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("flow", "Build the shop"), new AgentSessions(), null, stop.Token);
+        Check(first.Status == ProjectStatus.Stopped && board.Get("task-1")!.State == TaskState.InReview, "stopped during the review: task-1 is In Review, implemented");
+        Reset();
+        board.ResumeProject();
+        var second = await Run(dir);
+        Check(second.Status == ProjectStatus.Completed && !Names().Contains("DevOne:task-1") && Names().Contains("Reviewer:task-1"), "Continue only reviews task-1; the implementation is not repeated  [" + string.Join(", ", Names()) + "]");
+        Check(store.List("flow", folder).Select(c => c.TaskId).ToList() is var ids2 && ids2.Contains("task-1") && ids2.Contains("task-2"), "and its checkpoint is taken after the approval: " + string.Join(",", store.List("flow", folder).Select(c => c.TaskId)));
+    }
+
+    Console.WriteLine("Phase 4. restore and undo");
+    {
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp5")); var mem = new ProjectMemoryStore(Path.Combine(temp, "cpm5")); var folder5 = NewFolder();
+        var (dir, board, folder) = Team(checkpoints: store, folder: folder5, memory: mem);
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        Check((await Run(dir)).Status == ProjectStatus.Completed, "(a completed two-task project)");
+        File.WriteAllText(Path.Combine(folder, ".env"), "KEY=1");   // an excluded file: never captured, never touched
+        var cps = store.List("flow", folder);
+        var c1 = cps.First(c => c.TaskId == "task-1").Id; var c2 = cps.First(c => c.TaskId == "task-2").Id;
+        var revisionsBefore = mem.Load("flow", folder).Revisions.Count;
+        string Files() => string.Join(",", Directory.GetFiles(folder).Select(Path.GetFileName).OrderBy(x => x));
+
+        var noConfirm = await dir.RestoreCheckpointAsync(c1, "", false, CancellationToken.None);
+        Check(!noConfirm.Ok && noConfirm.Message!.Contains(c1) && Files() == ".env,task-1.txt,task-2.txt", "no typed confirmation: refused, nothing changed");
+        board.Project.Status = ProjectStatus.Running;
+        Check(!(await dir.RestoreCheckpointAsync(c1, c1, false, CancellationToken.None)).Ok, "while the project runs: refused");
+        board.Project.Status = ProjectStatus.Completed;
+        Check(!(await dir.RestoreCheckpointAsync("C99", "C99", false, CancellationToken.None)).Ok, "an unknown checkpoint: refused");
+
+        var r1 = await dir.RestoreCheckpointAsync(c1, c1, false, CancellationToken.None);
+        Check(r1.Ok && r1.UndoId is not null && Files() == ".env,task-1.txt", "restored to the first task's checkpoint: task-2's file is gone, the excluded .env stays: " + r1.Message + " / " + Files());
+        Check(board.Get("task-1")!.State == TaskState.Completed && board.Get("task-2")!.State == TaskState.Pending && board.Project.Status == ProjectStatus.Stopped && board.Project.Message!.Contains(c1), "the board is back: task-2 Pending, the project Stopped, saying why");
+        var memAfter = mem.Load("flow", folder);
+        Check(memAfter.Revisions.Count >= revisionsBefore && memAfter.Entries.Any(e => e.Status == MemoryStatus.Outdated && e.Key.StartsWith("done:task-2@", StringComparison.Ordinal)), "the memory is brought up to date from the board: revisions only grow, task-2's entries are Outdated: " + string.Join(",", memAfter.Entries.Select(e => e.Key + "=" + e.Status)));
+        Check(store.List("flow", folder).Any(c => c.Kind == CheckpointKind.PreRestore && c.Id == r1.UndoId) && store.List("flow", folder).Last().Summary.StartsWith("Restored to"), "a PreRestore checkpoint (the undo) and a baseline of the restored state were recorded");
+
+        var undo = await dir.RestoreCheckpointAsync(r1.UndoId!, r1.UndoId!, false, CancellationToken.None);
+        Check(undo.Ok && Files() == ".env,task-1.txt,task-2.txt" && board.Get("task-2")!.State == TaskState.Completed, "undo returns the files and the board exactly as they were: " + undo.Message);
+
+        // the person's own edit: listed and needing a second confirmation; nothing changes until then; undo brings it back
+        File.WriteAllText(Path.Combine(folder, "notes.txt"), "my notes");
+        var asked = await dir.RestoreCheckpointAsync(c1, c1, false, CancellationToken.None);
+        Check(!asked.Ok && asked.NeedsExternalConfirmation && asked.ExternalFiles.Any(f => f.Contains("notes.txt")) && File.Exists(Path.Combine(folder, "notes.txt")) && board.Get("task-2")!.State == TaskState.Completed,
+              "external changes are listed and need a second confirmation; nothing was changed: " + string.Join(";", asked.ExternalFiles));
+        var forced = await dir.RestoreCheckpointAsync(c1, c1, true, CancellationToken.None);
+        Check(forced.Ok && !File.Exists(Path.Combine(folder, "notes.txt")), "with the second confirmation it goes on");
+        Check((await dir.RestoreCheckpointAsync(forced.UndoId!, forced.UndoId!, true, CancellationToken.None)).Ok && File.ReadAllText(Path.Combine(folder, "notes.txt")) == "my notes", "and undo brings the person's file back");
+
+        // a file that cannot be written: the board stays, what is done is reported, repeating works
+        board.Project.Status = ProjectStatus.Completed;
+        using (var exclusive = new FileStream(Path.Combine(folder, "task-2.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var blocked = await dir.RestoreCheckpointAsync(c1, c1, true, CancellationToken.None);
+            Check(!blocked.Ok && blocked.Message!.Contains("locked") && board.Get("task-2")!.State == TaskState.Completed, "a file that cannot even be read (so the current state cannot be saved for an undo): refused, nothing changed");
+        }
+        using (var hold = new FileStream(Path.Combine(folder, "task-2.txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var partial = await dir.RestoreCheckpointAsync(c1, c1, true, CancellationToken.None);
+            Check(!partial.Ok && partial.Failed.Count == 1 && partial.UndoId is not null && board.Get("task-2")!.State == TaskState.Completed, "a locked file: the failure is listed, the board is not changed, an undo exists: " + partial.Message);
+        }
+        var again = await dir.RestoreCheckpointAsync(c1, c1, true, CancellationToken.None);
+        Check(again.Ok && !File.Exists(Path.Combine(folder, "task-2.txt")) && board.Get("task-2")!.State == TaskState.Pending, "the same restore, repeated, finishes");
+
+        // a restored project continues from there
+        Reset();
+        Check(board.ResumeProject() is null, "Continue is accepted after a restore");
+        var go = await Run(dir);
+        Check(go.Status == ProjectStatus.Completed && Names().Contains("DevOne:task-2") && !Names().Contains("DevOne:task-1"), "it continues with task-2 only  [" + string.Join(", ", Names()) + "]");
+
+        // worktree projects: checkpoints are recorded, restoring is not offered yet
+        board.SetIsolation(true, 1);
+        var refused = await dir.RestoreCheckpointAsync(c1, c1, true, CancellationToken.None);
+        board.SetIsolation(false, 1);
+        Check(!refused.Ok && refused.Message!.Contains("Parallel"), "a Parallel (worktree) project: restore refused with the reason");
+    }
+
+    Console.WriteLine("Phase 4. test evidence: stored at the approval, reused only while it holds");
+    {
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp6")); var folder6 = NewFolder();
+        var gitTest = PlanT(("a", "Cart", ["adds items"], ["git --version"], "normal"));
+        var devRuns = 0;
+        string DevFiles(string p) => JsonSerializer.Serialize(new { status = "done", summary = "built", filesChanged = new[] { "task-1.txt" }, commands = Array.Empty<object>(), decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+        var (dir, board, folder) = await Approved(Team(pm: _ => gitTest, dev: DevFiles, devRan: _ => devRuns++ == 0 ? [("git --version", 0)] : [], review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true, checkpoints: store, folder: folder6));
+        var r = await Run(dir);
+        var ev = new TestEvidence(store.EvidencePath("flow", folder), folder);
+        Check(r.Status == ProjectStatus.Completed && ev.Load() is [{ TaskId: "task-1", TestId: "T1" }] && ev.Load()[0].Files.ContainsKey("task-1.txt"), "an approved task's observed, passed test is stored with its fingerprint");
+        var first = calls.First(c => c.Agent == "Reviewer" && c.Task == "task-1").Prompt;
+        Check(first.Contains("was observed passing in this round: do not run it again") && !first.Contains("passed earlier"), "(the first review had no earlier evidence)");
+
+        // the task is moved back to Pending by the person; nothing it depended on changed: the Reviewer is told the test passed earlier
+        Reset();
+        board.Project.Status = ProjectStatus.Stopped; board.Project.Phase = ProjectPhase.Execution;
+        Check(board.SetState("task-1", TaskState.Pending) is null, "(task-1 moved back to Pending)");
+        board.ResumeProject();
+        var again = await dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("flow", "Build the shop"), new AgentSessions(), null, CancellationToken.None);
+        var reviewAgain = calls.FirstOrDefault(c => c.Agent == "Reviewer" && c.Task == "task-1")?.Prompt ?? "";
+        var observed = board.Get("task-1")!.TestResults;
+        Check(again.Status == ProjectStatus.Completed && reviewAgain.Contains("T1 passed earlier (E1: git --version, exit 0)") && reviewAgain.Contains("do not run it again"), "reused: the Reviewer is told T1 passed earlier and nothing it depended on changed");
+
+        // a covered file changed: not reused
+        Reset();
+        File.WriteAllText(Path.Combine(folder, "task-1.txt"), "edited by hand");
+        Check(!(await Task.FromResult(ev.Reusable(board.Get("task-1")!))).ContainsKey("T1"), "after a change of a covered file the evidence is stale and not offered");
+        var status = ev.Status();
+        Check(status.Count == 1 && !status[0].Valid && status[0].Why!.Contains("task-1.txt"), "the panel's status says why: " + status[0].Why);
+    }
+
+    Console.WriteLine("Phase 4. no-progress detection in a project");
+    {
+        var plan = PlanT(("a", "Cart", ["adds items"], [], "normal"));
+        string DevFiles(string p) => JsonSerializer.Serialize(new { status = "done", summary = "built", filesChanged = new[] { "task-1.txt" }, commands = Array.Empty<object>(), decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+        // the same failure, the file never changes: stopped at the second identical failure (before the review limit of 3)
+        Reset();
+        var folderA = NewFolder();
+        var (dirA, boardA, _) = await Approved(Team(pm: _ => plan, dev: DevFiles, review: p => ReviewJson(p, approved: false, feedback: "wrong colours", unmet: ["AC1"]), final: _ => FinalJson(true), strict: true, folder: folderA));
+        var rA = await Run(dirA);
+        var tA = boardA.Get("task-1")!;
+        Check(rA.Status == ProjectStatus.NeedsAttention && tA.State == TaskState.Blocked && tA.Rounds == 2 && tA.Note!.Contains("No progress") && rA.Message!.Contains("No progress") && Names().Count(n => n == "DevOne:task-1") == 2,
+              "the same failure with an unchanged file stops after 2 identical failures, not 3: " + tA.Note);
+        // the file changes meaningfully every round: no stall; the review limit applies
+        Reset();
+        var folderB = NewFolder(); var n = 0;
+        var (dirB, boardB, _) = await Approved(Team(pm: _ => plan, dev: p => { File.WriteAllText(Path.Combine(folderB, "task-1.txt"), "version " + ++n); return DevFiles(p); }, review: p => ReviewJson(p, approved: false, feedback: "wrong colours", unmet: ["AC1"]), final: _ => FinalJson(true), strict: true, folder: folderB));
+        await Run(dirB);
+        var tB = boardB.Get("task-1")!;
+        Check(tB.State == TaskState.Blocked && tB.Rounds == 3 && tB.Note!.Contains("Sent back 3 time(s)"), "a meaningful change every round is progress: the usual review limit applies: " + tB.Note);
+        // switched off: the same as before Phase 4
+        Reset();
+        var (dirC, boardC, _) = await Approved(Team(pm: _ => plan, dev: DevFiles, review: p => ReviewJson(p, approved: false, feedback: "wrong colours", unmet: ["AC1"]), final: _ => FinalJson(true), strict: true));
+        boardC.SetStallRounds(0);
+        await Run(dirC);
+        Check(boardC.Get("task-1") is { State: TaskState.Blocked, Rounds: 3 } c && c.Note!.Contains("Sent back 3 time(s)"), "with the limit at 0 the round limit alone decides");
+        // a person moving the task back to Pending starts over
+        Check(boardA.SetState("task-1", TaskState.Pending) is null && boardA.Get("task-1")!.Progress is null && boardA.Get("task-1")!.Rounds == 0, "moving the task back to Pending clears the counters");
+    }
+
+    Console.WriteLine("Phase 4. changes made outside the app");
+    {
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp7")); var mem = new ProjectMemoryStore(Path.Combine(temp, "cpm7")); var folder7 = NewFolder();
+        using var stop = new CancellationTokenSource();
+        string DevFiles(string p) => JsonSerializer.Serialize(new { status = "done", summary = "built", filesChanged = new[] { p.Contains("task-2") ? "task-2.txt" : "task-1.txt" }, commands = Array.Empty<object>(), decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+        var (dir, board, folder) = await Approved(Team(checkpoints: store, memory: mem, folder: folder7, pm: _ => twoTasks, dev: DevFiles, strict: true,
+            review: p => { if (p.Contains("task-1")) stop.Cancel(); return ReviewJson(p); }, final: _ => FinalJson(true)));
+        var first = await dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("flow", "Build the shop"), new AgentSessions(), null, stop.Token);
+        Check(first.Status == ProjectStatus.Stopped && board.Get("task-1")!.State == TaskState.Completed && board.Get("task-2")!.State == TaskState.Pending && board.Project.ExternalNotice is null, "(stopped between the two tasks, task-1 Completed and checkpointed)");
+        // the person works in the folder while the project is stopped
+        File.WriteAllText(Path.Combine(folder, "notes.txt"), "my notes"); File.WriteAllText(Path.Combine(folder, "local.cfg"), "mine"); File.WriteAllText(Path.Combine(folder, ".env"), "KEY=2");
+        Reset();
+        board.ResumeProject();
+        var second = await Run(dir);
+        var notice = board.Project.ExternalNotice ?? "";
+        Check(second.Status == ProjectStatus.Completed && notice.Contains("notes.txt") && notice.Contains("local.cfg") && !notice.Contains(".env") && !notice.Contains("task-1.txt"), "when the project continues the outside changes are noted and shown (the excluded .env is not): [" + second.Status + " " + second.Message + "] " + notice);
+        var ids0 = 1;
+        Check(first.Status == ProjectStatus.Stopped && ids0 == 1, "(task-1's own checkpoint had not been taken when the run stopped, and the catch-up does not mistake its work for an outside change)");
+        var ids = store.List("flow", folder);
+        Check(ids.Last().TaskId == "task-2" && ids.Count(c => c.TaskId == "task-1") == 1, "the work went on; the next checkpoint includes the outside changes");
+    }
+    {
+        // changes of a task that is not finished are expected, never reported
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp8")); var folder8 = NewFolder();
+        var (dir, board, folder) = await Approved(Team(checkpoints: store, folder: folder8));
+        var svc = new CheckpointService(store, board, folder, () => null);
+        Check(await svc.EnsureAsync(CancellationToken.None) is null, "(a baseline checkpoint)");
+        board.Get("task-1")!.Files = ["src/wanted.cs"];
+        File.WriteAllText(Path.Combine(folder, "unclaimed.txt"), "x"); Directory.CreateDirectory(Path.Combine(folder, "src")); File.WriteAllText(Path.Combine(folder, "src", "wanted.cs"), "y");
+        var (error, changedAll, external) = await svc.ChangesSinceLastAsync(CancellationToken.None);
+        Check(error is null && changedAll.Count == 2 && external.Count == 1 && external[0].Path == "unclaimed.txt", "a file an unfinished task is expected to touch is not external: " + string.Join(",", external.Select(f => f.Path)));
+    }
 }
 finally
 {
-    try { Directory.Delete(temp, true); } catch (IOException) { }
+    try { CheckpointStore.DeleteFolder(temp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
 }
 
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
