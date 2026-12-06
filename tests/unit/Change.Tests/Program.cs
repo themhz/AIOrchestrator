@@ -174,19 +174,41 @@ Console.WriteLine("5. the fix is verified: at-risk dependents are cleared or re-
     }
     {
         var (b, m, c, _) = Fixed(["src/cart.cs"], testsPass: false);
-        ChangeFlow.Establish(b); ChangeFlow.Finish(b, m);
-        Check(c.Status == ChangeStatus.Verified && c.NotReVerified.SequenceEqual(["task-2"]) && m.CompletionOf(b.Get("task-2")!)!.Status == MemoryStatus.Outdated, "tests that did not pass: the touched task is NOT Verified again (it stays Outdated and is listed)");
+        ChangeFlow.Establish(b);
+        Check(ChangeFlow.Blockers(b) is { } why && why.Contains("task-2"), "failed tests are a blocker before the final review: " + ChangeFlow.Blockers(b));
+        var left = ChangeFlow.Finish(b, m);
+        Check(left is not null && c.Status == ChangeStatus.Fixing && !c.Settled && c.NotReVerified.SequenceEqual(["task-2"]) && m.CompletionOf(b.Get("task-2")!)!.Status == MemoryStatus.Outdated, "tests that did not pass: the change is NOT Verified, the touched task stays Outdated and is listed, the project may not be Completed");
+        Check(ChangeFlow.AcceptUnverified(b, "CH1") is null && c.Status == ChangeStatus.Accepted && c.Note!.Contains("without full re-verification") && ChangeFlow.Blockers(b) is null, "the person can accept it: closed as Accepted, never Verified");
+        Check(ChangeFlow.Finish(b, m) is null && c.Settled && c.Status == ChangeStatus.Accepted && m.CompletionOf(b.Get("task-2")!)!.Status == MemoryStatus.Outdated, "the project can then be Completed; the unverified task stays Outdated in the memory");
+    }
+    {
+        var (b, m, c, fix) = Fixed(["src/cart.cs"]);
+        fix.TestResults = [];   // the required tests were not carried over / run
+        ChangeFlow.Establish(b);
+        Check(ChangeFlow.Blockers(b) is not null && ChangeFlow.Finish(b, m) is not null && c.Status == ChangeStatus.Fixing && c.NotReVerified.SequenceEqual(["task-2"]), "a missing required regression test prevents a fully verified status");
+        fix.TestResults = [.. fix.Tests.Select(t => new TaskTestResult { Id = t.Id, Text = t.Text, Reported = "passed", ObservedExit = 1 })];
+        Check(ChangeFlow.Blockers(b) is not null, "a test that passed by report but exited non-zero does not count");
+    }
+    {
+        var (b, m, c, _) = Fixed(["src/cart.cs", "src/checkout.cs"]);
+        ChangeFlow.Establish(b);   // task-3 is At risk -> Re-check (not cleared yet)
+        var re = b.Get(c.Rechecks[0].Split('=')[1])!;
+        re.State = TaskState.Completed; re.ReviewApproved = true;
+        c.AtRisk[0].State = AtRiskTask.AtRisk;   // ...and left unresolved
+        Check(ChangeFlow.Blockers(b) is { } why && why.Contains("task-3") && why.Contains("At risk"), "an unresolved At-risk dependent is a blocker: " + ChangeFlow.Blockers(b));
+        Check(ChangeFlow.Finish(b, m) is { } left && left.Contains("task-3") && c.Status == ChangeStatus.Fixing, "and the change is not Verified");
+        Check(ChangeFlow.AcceptUnverified(b, "CH1") is null && c.AtRisk[0].State == AtRiskTask.AtRisk && ChangeFlow.Finish(b, m) is null, "accepting leaves the dependent At risk (honestly recorded) and lets the project finish");
+        Check(ChangeFlow.AcceptUnverified(b, "CH1") is not null, "an Accepted change cannot be accepted again");
     }
     {
         var (b, m, c, _) = Fixed(["src/cart.cs"], approved: false);
-        ChangeFlow.Establish(b); ChangeFlow.Finish(b, m);
-        Check(c.NotReVerified.SequenceEqual(["task-2"]) && m.CompletionOf(b.Get("task-2")!)!.Status == MemoryStatus.Outdated, "without the Reviewer's approval nothing is Verified again");
+        ChangeFlow.Establish(b);
+        Check(ChangeFlow.Finish(b, m) is not null && c.NotReVerified.SequenceEqual(["task-2"]) && c.Status == ChangeStatus.Fixing && m.CompletionOf(b.Get("task-2")!)!.Status == MemoryStatus.Outdated, "without the Reviewer's approval nothing is Verified again");
     }
     {
         var (b, m, c, fix) = Fixed(["src/cart.cs"]);
         fix.State = TaskState.Pending;
-        ChangeFlow.Finish(b, m);
-        Check(c.Status == ChangeStatus.Fixing, "a change whose corrective work is not done is not finished");
+        Check(ChangeFlow.Finish(b, m) is null && ChangeFlow.Blockers(b) is null && c.Status == ChangeStatus.Fixing && ChangeFlow.AcceptUnverified(b, "CH1") is not null, "a change whose corrective work is not done is not finished (and cannot be accepted)");
     }
     {
         // the third round: re-checks that need a re-check after two rounds go to the person
@@ -227,7 +249,8 @@ Console.WriteLine("6. approval modes, repeated cycles and the limits");
         (f.State, f.ReviewApproved, f.Report) = (TaskState.Completed, true, new DeveloperReport("done", "x", ["src/cart.cs"], [], [], [], [], ""));
         f.TestResults = [.. f.Tests.Select(t => new TaskTestResult { Id = t.Id, Text = t.Text, Reported = "passed", ObservedExit = 0 })];
         b4.Project.Status = ProjectStatus.Running;
-        ChangeFlow.Establish(b4); ChangeFlow.Finish(b4, m4);
+        m4.Observe(b4);   // (the Director records the completed corrective task in the memory)
+        ChangeFlow.Establish(b4); Check(ChangeFlow.Finish(b4, m4) is null, $"cycle {cycle}: nothing is left unverified");
         (b4.Project.Status, b4.Project.Phase) = (ProjectStatus.Completed, ProjectPhase.Done);
     }
     Check(b4.Project.Changes.Count == 3 && b4.Project.Changes.All(x => x.Status == ChangeStatus.Verified) && b4.Tasks.Count == 7, "three cycles without restarting the project: three verified changes");

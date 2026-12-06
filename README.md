@@ -194,7 +194,7 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   touched tasks' memory becomes Outdated and only their evidence invalid. After the fix, what it **really changed** decides the dependents: a file they own, or an
   interface, database, configuration or dependency file, makes them **re-checked** (a tests-only task, at most two rounds); otherwise they are **Cleared**; when the fix
   reports no changed files the dependents stay At risk and you decide. A touched task is **Verified again only after** the corrective task passed the Reviewer and its
-  copy of that task's required tests passed. The project returns to Completed; the **final review is repeated only** for a significant cross-component change
+  copy of that task's required tests passed. The project returns to Completed **only when nothing is unverified** (no dependent still At risk, every touched task verified again); otherwise it stops with Needs attention and names them, and you re-check them or accept the change without full re-verification (recorded as Accepted, never Verified); the **final review is repeated only** for a significant cross-component change
   (interface, database or dependency files, or several components) or when you ask. Unaffected tasks keep their state, memory, evidence and checkpoints. A Parallel
   project already merged into your branch is not reopened.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**

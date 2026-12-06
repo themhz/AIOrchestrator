@@ -1055,6 +1055,11 @@
                                 }
                                 @if (c.Corrective.Count > 0) { <div class="proj-change-tasks">Corrective: @string.Join(", ", c.Corrective)@(c.Rechecks.Count > 0 ? " · re-checks: " + string.Join(", ", c.Rechecks.Select(x => x.Split('=').Last())) : "")</div> }
                                 @if (c.Status == ChangeStatus.Verified) { <div class="proj-change-result">Verified again: @(c.ReVerified.Count == 0 ? "—" : string.Join(", ", c.ReVerified))@(c.NotReVerified.Count > 0 ? " · not re-verified: " + string.Join(", ", c.NotReVerified) : "")</div> }
+                                @if (c.Status == ChangeStatus.Fixing && !ProjectActive && pj.Status == ProjectStatus.NeedsAttention && c.Note is null or "" && c.Corrective.Count > 0 && (c.AtRisk.Any(r => r.State != AtRiskTask.Cleared) || c.NotReVerified.Count > 0 || pj.Message?.Contains(c.Id + ":") == true))
+                                {
+                                    <div class="hint proj-change-unverified">Not fully verified: the project is not marked Completed until the unverified tasks are re-checked or you accept the change without full re-verification.</div>
+                                    <div class="task-pm-row"><button class="secondary proj-change-accept" @onclick="() => AcceptChangeAsync(cid)">Accept without full re-verification</button></div>
+                                }
                                 @if (c.Status == ChangeStatus.Planned)
                                 {
                                     <div class="task-pm-row">

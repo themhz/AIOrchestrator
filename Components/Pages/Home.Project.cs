@@ -449,6 +449,14 @@ public partial class Home
         await ContinueAfterChangeAsync();
     }
 
+    private async Task AcceptChangeAsync(string id)
+    {
+        if (ProjectActive || board is null) return;
+        var error = NewDirector().AcceptChange(id);
+        if (error is not null) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (board.Project.Status is ProjectStatus.NeedsAttention && board.ResumeBlocker is null && ProjectBlocker() is null) await ContinueProjectAsync();   // (it asked for this decision: the project can be Completed now)
+    }
+
     private void DismissChange(string id)
     {
         if (ProjectActive || board is null) return;

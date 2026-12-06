@@ -162,6 +162,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     public string? ApproveChange(string id) => WithMemory((m, e) => ChangeFlow.Approve(board, m, e, id, "you"));
     public string? DismissChange(string id) => WithMemory((_, _) => ChangeFlow.Dismiss(board, id));
     public string? ReanalyseChange(string id, string? hints) => WithMemory((m, e) => ChangeFlow.Reanalyse(board, m, e, id, hints));
+    public string? AcceptChange(string id) => WithMemory((_, _) => ChangeFlow.AcceptUnverified(board, id));
     public string? SetAtRisk(string id, string taskId, bool recheck) => WithMemory((_, _) => ChangeFlow.SetAtRisk(board, id, taskId, recheck));
 
     private TestEvidence? TestEvidenceOrNull() => checkpointStore is null || board.UseWorktrees ? null : new TestEvidence(checkpointStore.EvidencePath(workflow, board.Workspace), workspace, board.Project.CheckpointExcludes);
@@ -290,13 +291,16 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         }
         async Task<ProjectResult> End(ProjectStatus status, string? message)
         {
-            (p.Status, p.Message) = (status, ExecutionStore.Clean(message));   // (errors can quote what an agent wrote)
             if (status == ProjectStatus.Completed)
             {
-                (p.Phase, p.CompletedAt) = (ProjectPhase.Done, DateTime.UtcNow);
-                // the changes whose corrective work is done are Verified, and the touched tasks whose own tests passed after the Reviewer's approval are Verified again
-                lock (memoryGate) { ChangeFlow.Finish(board, memory); if (memory is not null) unsaved = true; }
+                // the changes whose corrective work is done are Verified, and the touched tasks whose own tests passed after the Reviewer's approval are Verified again; a change with
+                // an unverified task or a dependent that is still At risk keeps the project from being Completed
+                string? unverified;
+                lock (memoryGate) { unverified = ChangeFlow.Finish(board, memory); if (memory is not null) unsaved = true; }
+                if (unverified is not null) (status, message) = (ProjectStatus.NeedsAttention, unverified);
             }
+            (p.Status, p.Message) = (status, ExecutionStore.Clean(message));   // (errors can quote what an agent wrote)
+            if (status == ProjectStatus.Completed) (p.Phase, p.CompletedAt) = (ProjectPhase.Done, DateTime.UtcNow);
             await Save();
             return new ProjectResult(status, message);
         }
@@ -528,12 +532,13 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         }
                         // the corrective work of a bug report or change request is done: what the fix really changed decides which dependents are re-checked (at most two rounds),
                         // and only a significant cross-component change (or the person's request) repeats the final review
-                        if (ChangeFlow.Fixing(board).Count > 0)
+                        if (ChangeFlow.Active(board).Count > 0)
                         {
                             Established established;
                             lock (memoryGate) established = ChangeFlow.Establish(board);
                             if (established.NewTasks) { await Save(); break; }
                             if (established.NeedsPerson is { } needsYou) return await End(ProjectStatus.NeedsAttention, needsYou);
+                            if (ChangeFlow.Blockers(board) is { } unverifiedWork) return await End(ProjectStatus.NeedsAttention, unverifiedWork);   // (before any final review is paid for)
                             if (!ChangeFlow.NeedsFinalReview(board)) return await End(ProjectStatus.Completed, null);
                         }
                     }

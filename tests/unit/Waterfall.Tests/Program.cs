@@ -995,6 +995,28 @@ try
             dir.ApplyRequests();
             Check(board.Project.Changes[0] is { Status: ChangeStatus.NeedsPerson } && board.Tasks.Count == 2 && board.Project.Status == ProjectStatus.Completed && Names().Count == 0, "an impact that cannot be determined reliably asks the person, also in Autonomous: nothing changes, no AI call");
         }
+        {
+            // a fix whose required test was not carried over: the project is NOT Completed (nothing fully verified), until the person accepts it
+            Reset();
+            TaskBoard? bd = null;
+            var st = new CheckpointStore(Path.Combine(temp, "p6d")); var mem = new ProjectMemoryStore(Path.Combine(temp, "p6dm"));
+            var (dir, board, folder) = Team(checkpoints: st, memory: mem, pm: _ => JsonSerializer.Serialize(new { tasks = new[] { new { key = "a", title = "First step", description = "d", priority = "Low", acceptanceCriteria = new[] { "works" }, dependsOn = Array.Empty<string>(), agent = "agent-2", tests = new[] { "npm test" } }, new { key = "b", title = "Second step", description = "d", priority = "Critical", acceptanceCriteria = new[] { "works" }, dependsOn = new[] { "a" }, agent = "agent-2", tests = Array.Empty<string>() } } }), dev: p => { if (p.Contains("task-3")) bd!.Project.Changes[0].Owners.Clear(); return p.Contains("task-3") ? DevFiles("fixed", "task-3.txt") : DevJson("built"); }, review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true);
+            bd = board;
+            board.SetApproval(ApprovalMode.Autonomous);
+            board.BeginProject(); await Run(dir);
+            board.QueueChange(InterventionKind.Bug, "The first step crashes", "task-1", null, null, false, null);
+            dir.ApplyRequests();
+            board.ResumeProject();
+            var r = await Run(dir);
+            var ch = board.Project.Changes[0];
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.Status == ProjectStatus.NeedsAttention && ch.Status == ChangeStatus.Fixing && board.Project.Message!.Contains("task-1") && board.Project.Phase != ProjectPhase.Done && board.Project.CompletedAt is null,
+                  "the corrective task is done but task-1 was not verified again: the project is not Completed and says why: " + r.Status + " " + r.Message);
+            Check(mem.Load("flow", folder).CompletionOf(board.Get("task-1")!)!.Status == MemoryStatus.Outdated, "task-1's memory stays Outdated");
+            Check(dir.AcceptChange("CH1") is null && ch.Status == ChangeStatus.Accepted && board.ResumeBlocker is null && board.ResumeProject() is null, "the person accepts it without full re-verification");
+            Reset();
+            var r2 = await Run(dir);
+            Check(r2.Status == ProjectStatus.Completed && ch.Status == ChangeStatus.Accepted && ch.Settled && ch.Note!.Contains("without full re-verification") && !Names().Any(n => n.EndsWith(":task-1")), "and the project is then Completed, the change recorded as Accepted (never Verified): " + r2.Status + " " + r2.Message);
+        }
     }
 }
 finally

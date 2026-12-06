@@ -10,7 +10,7 @@
 using System.Text.RegularExpressions;
 
 public enum ChangeKind { Bug, Change }
-public enum ChangeStatus { NeedsPerson, Planned, Fixing, Verified, Dismissed, Feedback }
+public enum ChangeStatus { NeedsPerson, Planned, Fixing, Verified, Dismissed, Feedback, Accepted }
 public enum ChangeArea { Interface, Database, Configuration, Dependency }
 
 public sealed class AtRiskTask
@@ -50,6 +50,7 @@ public sealed class Change
     public List<string> Rechecks { get; set; } = [];
     public List<string> Owners { get; set; } = [];                         // "task-9/T1=task-2,task-3": the corrective test T1 is a copy of those tasks' required test
     public int Generation { get; set; }                                    // how many times re-checks were added (at most 2)
+    public bool Settled { get; set; }                                      // the project was Completed after it (an Accepted change is then closed)
     public bool Established { get; set; }                                  // the fix's real effect was compared with the files of the dependents
     public List<string> Observed { get; set; } = [];                       // files the corrective work changed
     public List<string> Areas { get; set; } = [];                          // interface / database / configuration / dependency files among them
@@ -245,6 +246,7 @@ public static class ChangeFlow
     public const int MaxGenerations = 2, MaxChanges = 100;
 
     public static Change? Find(TaskBoard board, string id) { lock (board.Project.ExtrasGate) return board.Project.ChangeList.Find(c => c.Id == id); }
+    public static IReadOnlyList<Change> Active(TaskBoard board) { lock (board.Project.ExtrasGate) return [.. board.Project.ChangeList.Where(c => c.Status == ChangeStatus.Fixing || c.Status == ChangeStatus.Accepted && !c.Settled)]; }
     public static IReadOnlyList<Change> Fixing(TaskBoard board) { lock (board.Project.ExtrasGate) return [.. board.Project.ChangeList.Where(c => c.Status == ChangeStatus.Fixing)]; }
     private static string Short(string s, int max) => s.Length <= max ? s : s[..(max - 1)] + "…";
 
@@ -462,7 +464,7 @@ public static class ChangeFlow
         return null;
     }
 
-    public static bool NeedsFinalReview(TaskBoard board) => Fixing(board).Any(c => c.FinalReview || c.Significant);
+    public static bool NeedsFinalReview(TaskBoard board) => Active(board).Any(c => c.FinalReview || c.Significant);
 
     // The required tests of a task, once each by text (the corrective copy carries each text once).
     private static int TestCount(TaskItem t) => t.Tests.Select(x => Regex.Replace(x.Text.Trim().ToLowerInvariant(), @"\s+", " ")).Distinct().Count();
@@ -476,24 +478,71 @@ public static class ChangeFlow
         return TestCount(ownerTask) <= carried.Count && carried.All(t => k.TestResults.FirstOrDefault(r => r.Id == t) is { Reported: "passed" } r && (r.ObservedExit is null or 0));
     }
 
-    // The project is Completed again: every change whose work is done is Verified, and each touched task whose own tests passed after the Reviewer's approval is Verified again in the memory.
-    public static void Finish(TaskBoard board, ProjectMemory? memory)
+    // For each touched task: Verified again (by the app) only when a corrective task passed the Reviewer AND carried over and passed EVERY required test of it. apply = write it to the memory.
+    private static (List<string> Done, List<string> Not) Assess(TaskBoard board, ProjectMemory? memory, Change c, bool apply)
     {
-        foreach (var c in Fixing(board))
+        var fix = c.Corrective.Select(board.Get).Where(t => t is not null).Select(t => t!).ToList();
+        var (done, not) = (new List<string>(), new List<string>());
+        foreach (var id in c.Direct)
         {
-            var work = c.Corrective.Concat(c.Rechecks.Select(x => x.Split('=').Last())).Select(board.Get).ToList();
-            if (work.Any(t => t is not { State: TaskState.Completed })) continue;
-            var fix = c.Corrective.Select(board.Get).Where(t => t is not null).Select(t => t!).ToList();
-            var (done, not) = (new List<string>(), new List<string>());
-            foreach (var id in c.Direct)
+            var d = board.Get(id)!;
+            var ok = fix.Any(k => Verifies(c, k, d)) && (!apply || (memory?.ReverifyTask(d, $"re-verified by {c.Id}: {string.Join(", ", fix.Select(k => k.Id))} passed the Reviewer and the required tests", !board.UseWorktrees) ?? true));
+            (ok ? done : not).Add(id);
+        }
+        return (done, not);
+    }
+
+    private static bool WorkDone(TaskBoard board, Change c) => c.Corrective.Concat(c.Rechecks.Select(x => x.Split('=').Last())).Select(board.Get).All(t => t is { State: TaskState.Completed });
+    private static List<string> OpenRisk(Change c) => [.. c.AtRisk.Where(r => r.State != AtRiskTask.Cleared).Select(r => r.TaskId)];
+    private const string Resolve = " Re-check them, or accept the change without full re-verification, in the change panel: the project is not marked Completed until then.";
+
+    // What stops a change whose work is done from being fully verified: dependents not cleared, and touched tasks whose required tests were not all carried over and passed after the
+    // Reviewer's approval. null = nothing. Checked BEFORE the final review and again when the project would become Completed.
+    public static string? Blockers(TaskBoard board)
+    {
+        var lines = new List<string>();
+        foreach (var c in Fixing(board).Where(c => WorkDone(board, c)))
+        {
+            if (OpenRisk(c) is { Count: > 0 } risk) lines.Add($"{c.Id}: {string.Join(", ", risk)} are still At risk (not cleared).");
+            if (Assess(board, null, c, false).Not is { Count: > 0 } not) lines.Add($"{c.Id}: {string.Join(", ", not)} cannot be verified again - the corrective task did not carry over and pass every required test of them, or the Reviewer did not approve it.");
+        }
+        return lines.Count == 0 ? null : string.Join(" ", lines) + Resolve;
+    }
+
+    // The person accepts a change whose touched tasks could not be fully re-verified: it is closed as Accepted (never Verified), the tasks stay Outdated and At risk as they are, and it says so.
+    public static string? AcceptUnverified(TaskBoard board, string id)
+    {
+        if (Find(board, id) is not { } c || c.Status != ChangeStatus.Fixing) return $"{id} is not being fixed.";
+        if (!WorkDone(board, c)) return $"{id}: its work is not done yet.";
+        var (_, not) = Assess(board, null, c, false);
+        var risk = OpenRisk(c);
+        if (not.Count == 0 && risk.Count == 0) return $"{id} has nothing unverified to accept.";
+        (c.NotReVerified, c.Status, c.UpdatedAt) = (not, ChangeStatus.Accepted, DateTime.UtcNow);
+        c.Note = $"Accepted by you without full re-verification." + (not.Count > 0 ? $" Not re-verified: {string.Join(", ", not)} (their memory stays Outdated)." : "") + (risk.Count > 0 ? $" Still At risk: {string.Join(", ", risk)}." : "");
+        return null;
+    }
+
+    // The project is about to be Completed: every change whose work is done is Verified - only when nothing is unverified - and each touched task that passed is Verified again in the memory.
+    // Returns why the project may NOT be Completed (a change with unverified tasks or dependents), or null.
+    public static string? Finish(TaskBoard board, ProjectMemory? memory)
+    {
+        var blocked = new List<string>();
+        foreach (var c in Active(board))
+        {
+            if (!WorkDone(board, c)) continue;
+            var (done, not) = Assess(board, memory, c, true);
+            if (c.Status == ChangeStatus.Accepted) { c.Settled = true; c.ReVerified = done; continue; }   // (closed by the person; what passed is Verified again)
+            var risk = OpenRisk(c);
+            if (not.Count > 0 || risk.Count > 0)
             {
-                var d = board.Get(id)!;
-                var ok = fix.Any(k => Verifies(c, k, d)) && (memory?.ReverifyTask(d, $"re-verified by {c.Id}: {string.Join(", ", fix.Select(k => k.Id))} passed the Reviewer and the required tests", !board.UseWorktrees) ?? true);
-                (ok ? done : not).Add(id);
+                (c.ReVerified, c.NotReVerified, c.UpdatedAt) = (done, not, DateTime.UtcNow);
+                blocked.Add($"{c.Id}: " + (not.Count > 0 ? $"{string.Join(", ", not)} not re-verified. " : "") + (risk.Count > 0 ? $"{string.Join(", ", risk)} still At risk." : "").Trim());
+                continue;
             }
-            (c.ReVerified, c.NotReVerified, c.Status, c.UpdatedAt) = (done, not, ChangeStatus.Verified, DateTime.UtcNow);
-            c.Note = $"Verified: {string.Join(", ", c.Corrective)} passed the Reviewer." + (done.Count > 0 ? $" Verified again: {string.Join(", ", done)}." : "") + (not.Count > 0 ? $" Not re-verified (their tests were not all carried or did not pass): {string.Join(", ", not)}." : "")
+            (c.ReVerified, c.NotReVerified, c.Status, c.Settled, c.UpdatedAt) = (done, [], ChangeStatus.Verified, true, DateTime.UtcNow);
+            c.Note = $"Verified: {string.Join(", ", c.Corrective)} passed the Reviewer." + (done.Count > 0 ? $" Verified again: {string.Join(", ", done)}." : "")
                 + (c.Significant || c.FinalReview ? " The final review ran again." : " The final review was not repeated (not a significant cross-component change).");
         }
+        return blocked.Count == 0 ? null : string.Join(" ", blocked) + Resolve;
     }
 }
