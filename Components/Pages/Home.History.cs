@@ -63,4 +63,10 @@ public partial class Home
     private string HistStatus(string id, string status) => status == "Running" && !(running && taskCtx?.Recorder.Id == id) && !IsLiveRecord(id) ? "Interrupted" : status;
 
     private static string Snippet(string text) => text.Length <= 80 ? text.ReplaceLineEndings(" ") : text[..80].ReplaceLineEndings(" ") + "…";
+
+    // A task card's tooltips: its acceptance criteria and required tests, each with its ID.
+    private static string CriteriaTitle(TaskItem t) => string.Join("\n", t.AcceptanceCriteria.Select((c, i) => (i < t.CriteriaIds.Count ? t.CriteriaIds[i] + ": " : "") + c));
+    private static string TestsTitle(TaskItem t) => string.Join("\n", t.Tests.Select(x => x.Id + ": " + x.Text));
+    // "T1 npm test — passed (observed: exit 0)", or "(reported only)": what the Reviewer reported is never shown as evidence
+    private static string TestLine(TaskTestResult r) => $"{r.Id} {r.Text} — {r.Reported} " + (r.ObservedExit is int exit ? $"(observed: exit {exit})" : "(reported only)");
 }

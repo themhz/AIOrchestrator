@@ -419,6 +419,87 @@ Console.WriteLine("11. a contract answer gets ONE correction run, then the step 
     Check(r10.Error!.Contains("codex exec failed") && r10.Mismatch is null, "a failed run is an error, not a mismatch (no correction)");
 }
 
+Console.WriteLine("12. the Project Manager covers every mandatory requirement, or defers it; refs, tests and risk are validated");
+{
+    BlueprintItem It(string id, string text, params string[] refs) => new() { Id = id, Kind = id[0] == 'R' ? BlueprintKind.Requirement : BlueprintKind.Component, Text = text, Status = MemoryStatus.Assumed, Refs = refs };
+    var blueprint = new[] { It("R1", "Users log in"), It("R2", "Users pay"), It("R3", "Users log out"), It("C1", "Payments: charges cards", "R2") };
+    var ctx = new PlanContext(blueprint, new HashSet<string> { "R1", "R2", "R3" });
+    object TC(string key, string title, string[]? reqs = null, string[]? comps = null, string[]? tests = null, string risk = "low", string[]? files = null) =>
+        new { key, title, description = "d", priority = "Medium", complexity = "normal", acceptanceCriteria = new[] { "it works" }, dependsOn = Array.Empty<string>(), agent = "agent-2",
+              requirements = reqs ?? [], components = comps ?? [], files = files ?? [], tests = tests ?? [], risk, deliverables = Array.Empty<string>() };
+    string PC(object[] tasks, object[]? deferred = null) => JsonSerializer.Serialize(new { tasks, deferred = deferred ?? [] });
+    ProjectManager.Outcome ApplyC(TaskBoard b, string json, PlanContext? c = null) =>
+        ProjectManager.Apply(b, ProjectManager.ParsePlan(json), AGENTS, initialState: TaskState.Proposed, context: c ?? ctx, deferred: ProjectManager.ParseDeferred(json));
+    object[] Covered() => [TC("b", "Pay", ["R2"]), TC("c", "Logout", ["R3"])];
+
+    var b1 = NewBoard();
+    var o1 = ApplyC(b1, PC([TC("a", "Login", ["R1"], ["C1"], ["npm test"], "high", ["src/login.ts"]), .. Covered()]));
+    var t1 = b1.Get("task-1");
+    Check(o1.Ok && t1 is { Risk: "high" } && t1.Requirements.SequenceEqual(["R1"]) && t1.Components.SequenceEqual(["C1"]) && t1.Files.SequenceEqual(["src/login.ts"])
+          && t1.Tests is [{ Id: "T1", Text: "npm test" }] && t1.CriteriaIds.SequenceEqual(["AC1"]), "the refs, files, tests (T1) and risk are stored on the task: " + string.Join(" ", o1.Errors));
+    foreach (var (bad, field) in new (object Task, string Field)[]
+    {
+        (TC("x", "Bad", ["R9"]), "requirements"), (TC("x", "Bad", ["R1"], ["C9"]), "components"), (TC("x", "Bad", ["R1"], risk: "huge"), "risk"),
+        (TC("x", "Bad", ["R1"], tests: [.. Enumerable.Range(1, 11).Select(i => "test " + i)]), "tests"), (TC("x", "Bad", ["R1"], files: ["..\\x"]), "files"),
+    })
+    {
+        var b = NewBoard();
+        var o = ApplyC(b, PC([bad, .. Covered()]));
+        Check(!o.Ok && b.Count == 0 && o.Errors.Any(e => e.Contains("'x'") && e.Contains(field)), $"refused, naming the task and the field ({field}): " + string.Join(" ", o.Errors));
+    }
+
+    Console.WriteLine("    coverage");
+    var b2 = NewBoard();
+    var o2 = ApplyC(b2, PC([TC("a", "Login", ["R1"]), TC("c", "Logout", ["R3"]), TC("p", "Payments", comps: ["C1"])]));
+    Check(!o2.Ok && b2.Count == 0 && o2.Errors.Any(e => e.Contains("R2") && e.Contains("covered by no task and not deferred")), "a requirement reached only through a component is not covered: " + string.Join(" ", o2.Errors));
+    var o3 = ApplyC(b2, PC([TC("a", "Login", ["R1"]), TC("c", "Logout", ["R3"])], [new { requirement = "R2", reason = "later release" }]));
+    Check(o3.Ok && b2.Project.Deferred is [{ Requirement: "R2", Reason: "later release" }], "deferred with a reason: the plan applies, and the deferral is kept on the project");
+    var b3 = NewBoard();
+    Check(!ApplyC(b3, PC([TC("a", "Login", ["R1"]), TC("c", "Logout", ["R3"])], [new { requirement = "R2", reason = "" }])).Ok
+          && !ApplyC(b3, PC([TC("a", "Login", ["R1"]), .. Covered()], [new { requirement = "R9", reason = "no" }])).Ok && b3.Count == 0 && b3.Project.Deferred.Count == 0,
+          "a deferral without a reason, or of a requirement that does not exist, is refused");
+
+    Console.WriteLine("    mandatory requirements");
+    var text = "# Shop\nFeatures:\n- Users can log in\n- Dark mode (optional)\n- Export, if time permits";
+    var memory = new ProjectMemory("wf", null);
+    memory.SyncRequirements(text, "user");
+    Check(ProjectManager.Mandatory(memory.Blueprint, text).SequenceEqual(["R3"]) && RequirementText.IsMandatory("Users can log in", RequirementText.Headings(text)) && !RequirementText.IsMandatory("Shop", RequirementText.Headings(text)),
+          "a heading, a line ending with ':' and an optional item are not mandatory; 'Users can log in' is: " + string.Join(",", ProjectManager.Mandatory(memory.Blueprint, text)));
+
+    Console.WriteLine("    a corrective plan covers what the final review found");
+    var fix = new PlanContext(blueprint, new HashSet<string> { "R2" });
+    Check(ApplyC(NewBoard(), PC([TC("f", "Fix payments", ["R2"])]), fix).Ok && !ApplyC(NewBoard(), PC([TC("f", "Fix login", ["R1"])]), fix).Ok, "a corrective plan must cover the requirements the final review named");
+
+    var prompt = ProjectManager.BuildPrompt("Users log in", "Architect", "PLAN", [("agent-2", "Dev", "builds")], "agent-3", [], context: ctx);
+    Check(prompt.Contains("R1: Users log in") && prompt.Contains("C1: Payments") && !prompt.Contains("charges cards") && prompt.Contains("Mandatory requirements: R1, R2, R3"), "the prompt lists the requirements and components (by name: the plan describes them) with their IDs, and the mandatory ones");
+
+    Console.WriteLine("    RunPlanAsync with a context: one correction, then a clear error");
+    var steps = new AgentStepRunner(new StepCallbacks(), null, null, null);
+    var uncovered = PC([TC("a", "Login", ["R1"])]);
+    var covered = PC([TC("a", "Login", ["R1"]), .. Covered()]);
+    var (answers, seen) = (new Queue<string>([uncovered, covered]), new List<(string, SandboxMode, string?)>());
+    var b4 = NewBoard();
+    var run = await ProjectManager.RunPlanAsync(steps, b4, "Users log in", "Architect", "PLAN", [("agent-2", "Dev", "builds")], AGENTS, null, null, default,
+        manager: new Fake("Project Manager", _ => answers.Dequeue(), []) { Strict = true, Seen = seen }, project: true, propose: true, context: ctx);
+    Check(run.Error is null && run.Outcome is { Ok: true, Created.Count: 3 } && b4.Count == 3 && seen.Count == 2 && seen[1].Item1.Contains("covered by no task"),
+          "an uncovered plan gets one correction run with the reason; the covered one is applied once: " + run.Error);
+    var (answers2, b5) = (new Queue<string>([uncovered, uncovered]), NewBoard());
+    var run2 = await ProjectManager.RunPlanAsync(steps, b5, "Users log in", "Architect", "PLAN", [("agent-2", "Dev", "builds")], AGENTS, null, null, default,
+        manager: new Fake("Project Manager", _ => answers2.Dequeue(), []) { Strict = true }, project: true, propose: true, context: ctx);
+    Check(run2.Error is { } e2 && e2.Contains("R2") && b5.Count == 0, "refused twice: an error, and nothing is on the board: " + run2.Error);
+}
+
+Console.WriteLine("13. without contracts (manual runs) nothing changes: no output schema, no contract instructions or IDs in the prompts, Economy still defers");
+{
+    var seen = new List<(string Prompt, SandboxMode Sandbox, string? Schema)>();
+    var b = NewBoard(); Apply(b, P(T("a", "Small one")));
+    b.Get("task-1")!.Complexity = TaskComplexity.Simple;
+    var agents = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "done", []) { Seen = seen }, ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", []) { Seen = seen } };
+    await new TaskRunner(b, agents, "R", null, _ => { }, null, new TaskRunOptions(ExecutionProfile.Economy, null)).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+    Check(seen.Count == 1 && seen.All(s => s.Schema is null && !s.Prompt.Contains("the output schema") && !s.Prompt.Contains("[AC1]")) && b.Get("task-1") is { ReviewDeferred: true, Report: null, TestResults.Count: 0 },
+          "one implementation run, as before: no schema, no contract, its review left to the final review");
+}
+
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
 

@@ -255,7 +255,11 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 {
                     var corrective = p.FinalRounds > 0;   // after a rejected final review: only the tasks that fix what it found
                     var (id, architectName) = (p.ArchitectId!, agents[p.ArchitectId!].Name);
-                    var run = await ProjectManager.RunPlanAsync(steps, board, requirements, architectName, Cut(p.Plan, Math.Min(PromptPlanChars, limits.PlanChars)), devs, devSet, corrective ? p.FinalFeedback : null, workspace, ct, SaveAll, projectManager, project: true, propose: true);
+                    // the plan covers every mandatory requirement (or defers it); a corrective plan covers what the final review found unmet
+                    var known = Known();
+                    var mustCover = corrective ? p.FinalRequirements.ToHashSet() : ProjectManager.Mandatory(known.Blueprint, requirements);
+                    var run = await ProjectManager.RunPlanAsync(steps, board, requirements, architectName, Cut(p.Plan, Math.Min(PromptPlanChars, limits.PlanChars)), devs, devSet, corrective ? p.FinalFeedback : null, workspace, ct, SaveAll, projectManager, project: true, propose: true,
+                                                                context: new PlanContext(known.Blueprint, mustCover), schemas: Schemas);
                     if (run.Cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
                     if (run.Error is not null) return await End(ProjectStatus.Failed, run.Error);
                     if (corrective && run.Outcome!.Created.Count == 0)

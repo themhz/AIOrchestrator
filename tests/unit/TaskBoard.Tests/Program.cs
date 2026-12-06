@@ -282,6 +282,47 @@ try
         var bad = JsonNode.Parse(Proposing().ToJson())!; bad["project"]!["mode"] = "Sideways";
         Check(Throws(() => TaskBoard.Parse(bad.ToJsonString(), "wf", WsA)) is InvalidDataException, "an unknown mode in a file is refused");
     }
+
+    Console.WriteLine("11. stable acceptance-criterion and test IDs; the contract fields of a task round-trip");
+    {
+        var b = new TaskBoard("wf", WsA);
+        var t = Add(b, In("Cart", criteria: ["adds items", "removes items", "shows a total"]));
+        Check(t.CriteriaIds.SequenceEqual(["AC1", "AC2", "AC3"]) && t.NextCheck == 4, "a new task's criteria are AC1..AC3");
+        Check(b.Update(t.Id, In("Cart", criteria: ["shows a total", "removes items quickly", "adds items"]), null) is null && t.CriteriaIds.SequenceEqual(["AC3", "AC4", "AC1"]) && t.NextCheck == 5,
+              "reordered and the 2nd edited: the unchanged keep their IDs, the edited one is AC4 (never reused): " + string.Join(",", t.CriteriaIds));
+        (t.Requirements, t.Components, t.Files, t.Deliverables, t.Risk) = (["R1"], ["C2"], ["src/cart.ts"], ["cart page"], "medium");
+        t.Tests = [new TaskCheck { Id = "T1", Text = "npm test" }];
+        t.Evidence = [new CommandEvidence { Command = "npm test", ExitCode = 1, Role = "implement", Round = 0, At = DateTime.UtcNow }];
+        t.TestResults = [new TaskTestResult { Id = "T1", Text = "npm test", Reported = "passed", ObservedCommand = "npm test", ObservedExit = 1 }];
+        t.Report = new DeveloperReport("done", "built it", ["src/cart.ts"], [new CommandRun("npm test", "passed", "")], [], [], [], "");
+        b.Project.Deferred = [new Deferral { Requirement = "R2", Reason = "later" }];
+        b.Project.FinalRequirements = ["R1"];
+        var back = TaskBoard.Parse(b.ToJson(), "wf", WsA);
+        var u = back.Get(t.Id)!;
+        Check(u.CriteriaIds.SequenceEqual(["AC3", "AC4", "AC1"]) && u.NextCheck == 5 && u.Requirements.SequenceEqual(["R1"]) && u.Components.SequenceEqual(["C2"]) && u.Files.SequenceEqual(["src/cart.ts"])
+              && u.Deliverables.SequenceEqual(["cart page"]) && u.Risk == "medium" && u.Tests is [{ Id: "T1", Text: "npm test" }] && u.Evidence is [{ ExitCode: 1 }]
+              && u.TestResults is [{ Reported: "passed", ObservedExit: 1 }] && u.Report is { Summary: "built it", Commands: [{ Outcome: "passed" }] }
+              && back.Project.Deferred is [{ Requirement: "R2", Reason: "later" }] && back.Project.FinalRequirements.SequenceEqual(["R1"]), "every new field survives a save and a load");
+
+        var old = JsonNode.Parse(b.ToJson())!;
+        var item = old["tasks"]![0]!.AsObject();
+        item.Remove("criteriaIds"); item.Remove("nextCheck");
+        Check(TaskBoard.Parse(old.ToJsonString(), "wf", WsA).Get(t.Id) is { NextCheck: 4 } o && o.CriteriaIds.SequenceEqual(["AC1", "AC2", "AC3"]), "a board of the previous version gets AC1..n when it is loaded");
+        item["criteriaIds"] = new JsonArray("AC1", "AC1", "AC2");
+        Check(TaskBoard.Parse(old.ToJsonString(), "wf", WsA).Get(t.Id)!.CriteriaIds.SequenceEqual(["AC1", "AC2", "AC3"]), "repeated criterion IDs are given fresh ones");
+        foreach (var (field, value) in new (string, JsonNode)[] { ("requirements", new JsonArray("X1")), ("risk", JsonValue.Create("huge")), ("files", new JsonArray("..\\x")),
+                                                                  ("tests", new JsonArray(new JsonObject { ["id"] = "Q1", ["text"] = "x" })) })
+        {
+            var badFile = JsonNode.Parse(b.ToJson())!;
+            badFile["tasks"]![0]![field] = value;
+            Check(Throws(() => TaskBoard.Parse(badFile.ToJsonString(), "wf", WsA)) is InvalidDataException, $"a file with an invalid {field} is refused");
+        }
+        var proposal = new TaskBoard("wf", WsA);
+        proposal.Project.Deferred = [new Deferral { Requirement = "R2", Reason = "later" }];
+        proposal.Project.Status = ProjectStatus.AwaitingApproval;
+        proposal.RejectPlan("no");
+        Check(proposal.Project.Deferred.Count == 0, "a rejected plan's deferrals go with it");
+    }
 }
 finally
 {
