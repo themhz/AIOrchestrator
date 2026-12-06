@@ -582,6 +582,78 @@ Console.WriteLine("13. without contracts (manual runs) nothing changes: no outpu
           "one implementation run, as before: no schema, no contract, its review left to the final review");
 }
 
+Console.WriteLine("14. project runs get the built context (ContextBuilder): smaller, within the budget, nothing essential lost; elsewhere today's prompt");
+{
+    var reqText = "# Shop\n" + string.Join("\n", Enumerable.Range(1, 40).Select(i => $"- Requirement number {i}: the shop must handle case {i} " + new string('x', 100)));
+    (TaskBoard Board, ProjectMemory Memory, Func<int, string> R) Fixture(string requirements)
+    {
+        var mem = new ProjectMemory("wf", null);
+        mem.SyncRequirements(requirements, "user");
+        string R(int i) => mem.Blueprint.First(x => x.Kind == BlueprintKind.Requirement && x.Text.StartsWith($"Requirement number {i}:")).Id;
+        var arch = new ArchitectContract("A shop.", [new ArchComponent("Catalog", "lists products", [R(1)], ["src/catalog.ts"]), new ArchComponent("Cart", "holds items", [R(2)], ["src/cart.ts"])],
+            [new ArchInterface("CartApi", ["Cart"], "REST")], [], [new ArchDecision("TypeScript", "typed", [])], [new ArchConstraint("No secrets in the client", "security")], new ArchCommands("", "npm test", ""), [], []);
+        var b = NewBoard();
+        for (var i = 1; i <= 8; i++)
+        {
+            b.Add(new TaskInput($"Handle case {i}", $"The shop must handle case {i}.", TaskPriority.Medium, [$"step {i} works", $"step {i} is tested"], i > 1 ? [$"task-{i - 1}"] : [], "agent-2", TaskState.Pending), AGENTS, out var t);
+            (t!.Requirements, t.Components, t.Tests) = ([R(i)], [i == 1 ? "C1" : "C2"], [new TaskCheck { Id = "T1", Text = "npm test" }]);
+            if (i < 8) (t.State, t.Result, t.Report, t.ReviewApproved) = (TaskState.Completed, "RAW " + new string('r', 1500), new DeveloperReport("done", $"step {i} built", [$"src/step{i}.ts"], [], [], [], [], ""), true);
+        }
+        (b.Project.Status, b.Project.Phase, b.Project.ArchitectId, b.Project.Architecture, b.Project.Plan) = (ProjectStatus.Running, ProjectPhase.Execution, "agent-1", Contracts.ToJson(arch), Contracts.Render(arch));
+        mem.Observe(b);
+        return (b, mem, R);
+    }
+    var (b, mem, R) = Fixture(reqText);
+    var task = b.Get("task-8")!;
+    (task.Rounds, task.ReviewFeedback) = (1, "add the empty-cart case");
+    var limits = ExecutionProfiles.Limits(ExecutionProfile.Balanced);
+    var ctx = new PromptContext(mem, ContextBudget.For(ExecutionProfile.Balanced));
+    var before = TaskPrompts.Implement(reqText, task, b, limits, contract: true);
+    var after = TaskPrompts.Implement(reqText, task, b, limits, contract: true, context: ctx);
+    int Tok(string x) => ContextBuilder.EstimateTokens(x);
+    Console.WriteLine($"    fixture (8 tasks, {reqText.Length:N0}-character Requirements, Balanced): before {Tok(before):N0} estimated tokens ({before.Length:N0} chars), after {Tok(after):N0} ({after.Length:N0} chars)");
+    Check(Tok(after) < Tok(before) && Tok(after) <= ctx.Budget.Tokens && after.Length <= ctx.Budget.Chars, "the context prompt is smaller than today's and within the budget");
+    foreach (var must in new[] { "[AC1] step 8 works", "[AC2] step 8 is tested", "[T1] npm test", "add the empty-cart case" })
+        Check(before.Contains(must) && after.Contains(must), "both prompts keep " + must);
+    Check(after.Contains($"[{R(8)}] Requirement number 8:") && after.Contains("[K1] No secrets in the client") && after.Contains("[task-7] Handle case 7") && after.Contains("[task-1] Handle case 1"),
+          "the context: the task's requirement, the global constraint, its direct and indirect dependencies:\n" + after[..Math.Min(after.Length, 1500)]);
+    Check(!after.Contains("RAW ") && !after.Contains("Completed tasks this one depends on") && !after.Contains($"Requirement number 7:"), "no raw result, no other task's requirement, no free-text dependency block");
+    var review = TaskPrompts.Review(reqText, task, "Developer", limits: limits, contract: true, context: ctx);
+    Check(review.Contains($"[{R(8)}]") && !review.Contains("[task-7]") && Tok(review) < Tok(TaskPrompts.Review(reqText, task, "Developer", limits: limits, contract: true)), "the review prompt too (without the dependencies' reports)");
+
+    Check(TaskPrompts.Implement(reqText, task, b, limits) == TaskPrompts.Implement(reqText, task, b, limits, context: ctx), "a manual (non-contract) prompt ignores the context");
+    task.Requirements = [];
+    Check(TaskPrompts.Implement(reqText, task, b, limits, contract: true, context: ctx) == TaskPrompts.Implement(reqText, task, b, limits, contract: true), "a task without requirement IDs keeps today's prompt");
+    task.Requirements = [R(8)];
+    Exception? Sync(Action a) { try { a(); return null; } catch (Exception ex) { return ex; } }
+    Check(Sync(() => TaskPrompts.Implement(reqText, task, b, limits, contract: true, context: ctx with { Budget = new ContextBudget(100, 400) })) is ContextRefusedException refused && refused.Message.Contains("never cut"),
+          "essentials that do not fit: refused");
+
+    Console.WriteLine("    the budget is the project's setting");
+    Check(b.SetContextTokens(499) is not null && b.SetContextTokens(50_001) is not null && b.SetContextTokens(2_000) is null && b.Project.ContextTokens == 2_000 && b.SetContextTokens(null) is null && b.Project.ContextTokens is null,
+          "500 to 50,000 estimated tokens, or the profile's default");
+    b.SetContextTokens(800);
+    Check(TaskBoard.Parse(b.ToJson(), "wf", null).Project.ContextTokens == 800 && Throws(() => TaskBoard.Parse(b.ToJson().Replace("\"contextTokens\": 800", "\"contextTokens\": 5"), "wf", null)) is InvalidDataException,
+          "it is saved, and an invalid one is refused on load");
+
+    // through the runner: a refusal blocks the task before any agent run; a run that fits sends the context
+    var big = "- Requirement number 1: " + new string('y', 2_400);
+    var (rb, rm, _) = Fixture(big + "\n" + string.Join("\n", Enumerable.Range(2, 8).Select(i => $"- Requirement number {i}: short")));
+    foreach (var t in rb.Tasks) (t.State, t.Result, t.Report, t.ReviewApproved) = (TaskState.Pending, null, null, false);
+    foreach (var t in rb.Tasks.Skip(1).ToList()) rb.Delete(t.Id, out _);
+    rb.SetContextTokens(500);
+    var seen = new List<(string Prompt, SandboxMode Sandbox, string? Schema)>();
+    var team = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "done", []) { Seen = seen }, ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", []) { Seen = seen } };
+    var water = new TaskRunOptions(ExecutionProfile.Balanced, null, Waterfall: true, Contracts: true, Memory: rm);
+    var sum = await new TaskRunner(rb, team, big, null, _ => { }, null, water).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+    Check(seen.Count == 0 && rb.Get("task-1") is { State: TaskState.Blocked, Note: { } note } && note.Contains("never cut") && sum.Halted == "task-1", "refused: Blocked with the reason, no agent run, the waterfall halts: " + rb.Get("task-1")?.Note);
+    rb.SetState("task-1", TaskState.Pending);
+    rb.SetContextTokens(5_000);
+    await new TaskRunner(rb, team, big, null, _ => { }, null, water).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+    Check(seen.Count >= 2 && seen.All(x => x.Prompt.Contains("Context (") && x.Prompt.Contains("[R1]")) && rb.Get("task-1")!.State == TaskState.Completed,
+          $"within the budget: the implementation and the review get the context ({seen.Count} runs, {rb.Get("task-1")!.State}, {rb.Get("task-1")!.Note}): " + (seen.Count > 0 ? seen[0].Prompt[..Math.Min(400, seen[0].Prompt.Length)] : ""));
+}
+
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
 

@@ -315,7 +315,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         var waterfall = board.EffectiveMode == ProjectMode.Waterfall;
                         // Parallel: always in worktrees, nothing touches the user's branch before the approval. Waterfall: one task at a time in the folder itself.
                         board.SetIsolation(!waterfall, board.ParallelTasks);
-                        var runner = new TaskRunner(board, agents, requirements, workspace, SaveAll, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall, Contracts: true, Schemas: Schemas));
+                        var runner = new TaskRunner(board, agents, requirements, workspace, SaveAll, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall, Contracts: true, Schemas: Schemas, Memory: memory));
                         if (runner.Validate() is { } cannot)
                         {
                             var blocked = board.Tasks.Count(t => t.State == TaskState.Blocked);

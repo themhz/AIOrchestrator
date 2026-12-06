@@ -23,6 +23,12 @@ public sealed record ContextBudget(int Tokens, int Chars)
 
 public enum ContextKeep { Essential, Keep, Optional }
 
+// What a project contract run builds its prompts from: the memory (with the approved blueprint) and the budget.
+public sealed record PromptContext(ProjectMemory Memory, ContextBudget Budget);
+
+// The essentials of a task do not fit its budget: the step is refused (the task is Blocked with this reason), never cut.
+public sealed class ContextRefusedException(string reason) : Exception(reason);
+
 public sealed record ContextItem(string Id, string Section, string Title, string Body, ContextKeep Keep, int Priority, string? Label = null);
 
 public sealed record BuiltContext(string Text, IReadOnlyList<string> Ids, int Tokens, int Chars, string? Refusal);
@@ -84,8 +90,8 @@ public static partial class ContextBuilder
     }
 
     // What a role needs for a task (role: implement or review), or null when the task names no requirement (a manual task, a board from before the
-    // contracts): its prompt stays as it was. Only APPROVED blueprint items are used for the architecture; never the plan text or an agent's prose.
-    public static IReadOnlyList<ContextItem>? Select(string role, TaskItem task, TaskBoard board, ProjectMemory memory)
+    // contracts): its prompt stays as it was. Without a board (a review prompt) the dependencies are not walked. Only APPROVED blueprint items are used for the architecture; never the plan text or an agent's prose.
+    public static IReadOnlyList<ContextItem>? Select(string role, TaskItem task, TaskBoard? board, ProjectMemory memory)
     {
         if (task.Requirements.Count == 0) return null;
         var blueprint = memory.Blueprint;
@@ -116,13 +122,15 @@ public static partial class ContextBuilder
         while (queue.Count > 0)
         {
             var (id, direct) = queue.Dequeue();
-            if (!seen.Add(id) || board.Get(id) is not { } dep) continue;
+            if (!seen.Add(id) || board?.Get(id) is not { } dep) continue;
             closure.Add((dep, direct));
             foreach (var next in dep.Dependencies) queue.Enqueue((next, false));
         }
         if (role == "implement")
             foreach (var (dep, direct) in closure)
-                items.Add(new(dep.Id, "Dependencies", dep.Title, dep.Report is { } rep ? ReportText(rep) : "", ContextKeep.Keep, direct ? 5 : 3,
+                // an indirect dependency: its title and files (what this task builds on, through the direct ones) - its summary is the direct ones' job
+                items.Add(new(dep.Id, "Dependencies", dep.Title, dep.Report is not { } rep ? "" : direct ? ReportText(rep) : rep.FilesChanged.Count > 0 ? "Files: " + string.Join(", ", rep.FilesChanged) : "",
+                              ContextKeep.Keep, direct ? 5 : 3,
                               (direct ? "" : "indirect dependency; ") + ReportLabel(dep, memory)));
 
         // the knowledge that concerns it (its requirements, its files, its dependencies), with its status; Outdated knowledge is left out

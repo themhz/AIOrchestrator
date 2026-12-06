@@ -46,6 +46,7 @@ public sealed class ProjectInfo
     public DateTime? IntegratedAt { get; set; }
     public string? ExecutionId { get; set; }                       // the history record of the project's execution: a restart of the application goes on with it
     public ExecutionProfile Profile { get; set; } = ExecutionProfile.Balanced;          // the token economy of the project (see ExecutionProfiles.cs)
+    public int? ContextTokens { get; set; }                                            // the context budget in estimated tokens (null: the profile's; see ContextBuilder.cs)
     public Dictionary<string, TaskCost> PhaseCosts { get; set; } = [];                  // tokens and estimated cost per phase (architect, plan, implement, review, final-review)
     public ProjectMode? Mode { get; set; }                         // null = not chosen (see TaskBoard.EffectiveMode)
     public string? PlanFeedback { get; set; }                      // why the person sent the latest plan back (given to the Architect)
@@ -375,7 +376,7 @@ public sealed class TaskBoard
         if (mode == ProjectMode.Parallel && (targetBranch is null || targetCommit is null || !BaseBranchPattern.IsMatch(targetBranch) || !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         if (mode == ProjectMode.Waterfall && (targetBranch is not null && !BaseBranchPattern.IsMatch(targetBranch) || targetCommit is not null && !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Mode = mode };
+        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Mode = mode, ContextTokens = Project.ContextTokens };
         (Project.ArchitectId, Project.DeveloperIds) = team;
         return null;
     }
@@ -447,7 +448,7 @@ public sealed class TaskBoard
     {
         RemoveProposed();
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Profile = Project.Profile, Mode = Project.Mode };
+        Project = new ProjectInfo { Profile = Project.Profile, Mode = Project.Mode, ContextTokens = Project.ContextTokens };
         (Project.ArchitectId, Project.DeveloperIds) = team;
     }
 
@@ -650,6 +651,14 @@ public sealed class TaskBoard
 
     public static readonly string[] ProjectPhaseNames = ["architect", "plan", "implement", "review", "final-review"];
 
+    // The project's context budget in estimated tokens (null: the profile's own). Returns why it is refused, or null.
+    public string? SetContextTokens(int? tokens)
+    {
+        if (tokens is { } t && (t < ContextBudget.MinTokens || t > ContextBudget.MaxTokens)) return "The context budget is 500 to 50,000 estimated tokens (or empty for the profile's own).";
+        Project.ContextTokens = tokens;
+        return null;
+    }
+
     public void SetProfile(ExecutionProfile profile)
     {
         if (!Enum.IsDefined(profile)) throw new InvalidOperationException("Unknown profile.");
@@ -764,6 +773,7 @@ public sealed class TaskBoard
             throw Bad("the project's deferred or final-review requirements are invalid.");
         project.DeveloperIds ??= [];
         project.PhaseCosts ??= [];
+        if (project.ContextTokens is { } budget && (budget < ContextBudget.MinTokens || budget > ContextBudget.MaxTokens)) throw Bad("the project's context budget is invalid.");
         if (!Enum.IsDefined(project.Profile) || project.PhaseCosts.Count > ProjectPhaseNames.Length || project.PhaseCosts.Any(kv => !ProjectPhaseNames.Contains(kv.Key) || kv.Value is null || !kv.Value.Valid))
             throw Bad("the project's profile or costs are invalid.");
         if (project.DeveloperIds.Count > MaxDevelopers || project.DeveloperIds.Any(d => d is null || !AgentIdPattern.IsMatch(d)) || project.DeveloperIds.Distinct().Count() != project.DeveloperIds.Count) throw Bad("the project's developers are invalid.");
