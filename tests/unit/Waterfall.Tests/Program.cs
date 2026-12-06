@@ -26,7 +26,8 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
 // The team: the Architect answers "PLAN #n", the Developer writes task-N.txt into the folder it runs in, the Reviewer answers with <review> (task reviews) or
 // <final> (the final review). The Project Manager answers with <pm>.
 (ProjectDirector Dir, TaskBoard Board, string Folder) Team(Func<string, string>? review = null, Func<string, string>? final = null, Func<string, string>? pm = null, TaskBoard? board = null, string? folder = null,
-                                                       ProjectMemoryStore? memory = null, string requirements = "Build the shop", Func<int, string>? plan = null, bool strictArchitect = false)
+                                                       ProjectMemoryStore? memory = null, string requirements = "Build the shop", Func<int, string>? plan = null, bool strictArchitect = false,
+                                                       Func<string, string>? dev = null, bool strict = false, Func<string, IEnumerable<(string Command, int Exit)>>? devRan = null)
 {
     folder ??= NewFolder();
     if (board is null)
@@ -41,11 +42,11 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
         ["agent-2"] = new Fake("DevOne", (ws, p) =>
         {
             var id = System.Text.RegularExpressions.Regex.Match(p, @"[Tt]ask (task-\d+)").Groups[1].Value;
-            File.WriteAllText(Path.Combine(ws, id + ".txt"), "work of " + id);
-            return "done " + id;
-        }, calls, Enter, Leave, SandboxMode.WorkspaceWrite),
+            if (id.Length > 0) File.WriteAllText(Path.Combine(ws, id + ".txt"), "work of " + id);
+            return dev is null ? "done " + id : dev(p);
+        }, calls, Enter, Leave, SandboxMode.WorkspaceWrite) { Strict = strict, Ran = devRan },
         ["agent-3"] = new Fake("Reviewer", (_, p) => p.Contains("Final review") ? (final ?? (_ => "{\"approved\": true}"))(p) : (review ?? (_ => "{\"approved\": true}"))(p),
-            calls, Enter, Leave, SandboxMode.WorkspaceWrite),
+            calls, Enter, Leave, SandboxMode.WorkspaceWrite) { Strict = strict },
     };
     var manager = new PmFake(pm ?? (_ => twoTasks), calls);
     return (new ProjectDirector(board, agents, requirements, folder, "flow", _ => { }, manager, memoryStore: memory) { MemoryRetryDelay = TimeSpan.FromMilliseconds(5) }, board, folder);
@@ -55,6 +56,26 @@ void Reset() { calls.Clear(); active = maxActive = 0; }
 ArchAnswer ArchJson(string component) => new("A shop.", [new ArchC(component, "holds items", ["R1"], ["src/cart.ts"])], [], [], [new ArchD("TypeScript", "typed", ["R1"])],
     [new ArchK("No secrets in the client", "security")], new ArchCmd("", "npm test", ""), [], []);
 string Json(ArchAnswer a) => JsonSerializer.Serialize(a);
+// Contract answers (strict fakes): the Developer's report, a review of every [AC..] / [T..] of the prompt, the final review
+string DevJson(string summary, string status = "done") => JsonSerializer.Serialize(new { status, summary, filesChanged = Array.Empty<string>(), commands = Array.Empty<object>(),
+    decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+IEnumerable<string> IdsIn(string prompt, string prefix) => System.Text.RegularExpressions.Regex.Matches(prompt, $@"\[({prefix}\d+)\]").Select(m => m.Groups[1].Value).Distinct();
+string ReviewJson(string prompt, bool approved = true, string feedback = "", string[]? unmet = null, bool withTests = true) => JsonSerializer.Serialize(new
+{
+    approved, criteria = IdsIn(prompt, "AC").Select(id => new { id, met = !(unmet ?? []).Contains(id), details = "" }),
+    tests = withTests ? IdsIn(prompt, "T").Select(id => new { id, result = "passed", details = "" }).ToArray() : [], problems = Array.Empty<object>(), feedback,
+});
+string FinalJson(bool approved, params (string Requirement, string Problem)[] problems) =>
+    JsonSerializer.Serialize(new { approved, problems = problems.Select(x => new { requirement = x.Requirement, problem = x.Problem }), feedback = "" });
+string PlanT(params (string Key, string Title, string[] Criteria, string[] Tests, string Complexity)[] tasks) => JsonSerializer.Serialize(new
+{
+    tasks = tasks.Select(t => new { key = t.Key, title = t.Title, description = "d", priority = "Low", complexity = t.Complexity, acceptanceCriteria = t.Criteria, dependsOn = Array.Empty<string>(), agent = "agent-2", tests = t.Tests }),
+});
+async Task<(ProjectDirector Dir, TaskBoard Board, string Folder)> Approved((ProjectDirector Dir, TaskBoard Board, string Folder) team)
+{
+    team.Board.BeginProject(); await Run(team.Dir); team.Board.ApprovePlan();
+    return team;
+}
 List<string> Names() { lock (calls) return calls.Select(c => c.Agent + (c.Task.Length > 0 ? ":" + c.Task : "")).ToList(); }
 
 try
@@ -438,6 +459,95 @@ try
         board.BeginProject();
         var r = await Run(dir);
         Check(r.Status == ProjectStatus.Failed && r.Message!.Contains("R7"), "a component for a requirement that does not exist is a mismatch: " + r.Message);
+    }
+
+    Console.WriteLine("24. contracts in the tasks: the Developer's report, the Reviewer's assessment, observed evidence; a task completes only on a valid, consistent assessment");
+    var cartWithTest = PlanT(("a", "Cart", ["adds items", "shows a total"], ["npm test"], "normal"));
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory24"));
+        var (dir, board, folder) = await Approved(Team(pm: _ => cartWithTest, dev: _ => DevJson("built the cart"), review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true, memory: store));
+        var r = await Run(dir);
+        var t = board.Get("task-1")!;
+        var m = store.Load("flow", folder);
+        Check(r.Status == ProjectStatus.Completed && t.Report is { Status: "done", Summary: "built the cart" } && t.Result!.StartsWith("built the cart") && t.CriteriaIds.SequenceEqual(["AC1", "AC2"])
+              && t.TestResults is [{ Id: "T1", Text: "npm test", Reported: "passed", ObservedCommand: null, ObservedExit: null }], "a full project with contracts completes: the report is kept, the result is its rendering, the test result is written (reported only)");
+        Check(m.Entries.Any(e => e.Key.StartsWith("done:") && e.Status == MemoryStatus.Verified) && m.Entries.Where(e => e.Status == MemoryStatus.Verified).All(e => e.Key.StartsWith("done:") || e.Key.StartsWith("completed:")),
+              "only what the app observed is Verified: the completed tasks and the completion");
+        var reviewPrompt = calls.First(c => c.Agent == "Reviewer" && c.Task == "task-1").Prompt;
+        Check(reviewPrompt.Contains("[AC1] adds items") && reviewPrompt.Contains("[T1] npm test") && calls.First(c => c.Agent == "DevOne").Prompt.Contains("[T1] npm test"), "both prompts list the criteria and the required tests with their IDs");
+    }
+    {
+        Reset();
+        var (dir, board, _) = await Approved(Team(pm: _ => PlanT(("a", "Cart", ["adds items"], [], "normal")), dev: _ => DevJson("needs an API key", "blocked"), final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.NeedsAttention && board.Get("task-1") is { State: TaskState.Blocked, Note: var note } && note!.Contains("needs an API key") && !calls.Any(c => c.Agent == "Reviewer"),
+              "a Developer that reports blocked: the task is Blocked with its reason, nothing is reviewed, the project needs attention: " + r.Message);
+    }
+    {
+        Reset();
+        var n = 0;
+        var (dir, board, _) = await Approved(Team(pm: _ => cartWithTest, dev: _ => DevJson("built"), review: p => ++n <= 2 ? ReviewJson(p, withTests: false) : ReviewJson(p), final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        var t = board.Get("task-1")!;
+        Check(r.Status == ProjectStatus.AwaitingApproval || r.Status == ProjectStatus.Completed, "(the project ran: " + r.Status + " " + r.Message + ")");
+        Check(t is { State: TaskState.Completed, Rounds: 1 } && t.ReviewFeedback!.Contains("T1") && t.TestResults is [{ Reported: "passed", ObservedExit: null }] && n == 3,
+              "an approval that leaves a required test out, twice, is not accepted: the task goes back (round 1) naming T1; approved with T1 passed it completes: " + t.ReviewFeedback);
+    }
+    {
+        Reset();
+        var n = 0;
+        var (dir, board, _) = await Approved(Team(pm: _ => cartWithTest, dev: _ => DevJson("built"), devRan: p => p.Contains("sent this task back") ? [("npm test", 0)] : [("npm test", 1)],
+            review: p => ++n switch { 2 => ReviewJson(p, approved: false, feedback: "npm test fails"), _ => ReviewJson(p) }, final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        var t = board.Get("task-1")!;
+        var reviews = calls.Where(c => c.Agent == "Reviewer" && !c.Prompt.Contains("Final review")).ToList();
+        Check(reviews[0].Prompt.Contains("npm test → exit 1") && reviews[1].Prompt.Contains("observed failing"), "the Reviewer is shown what was observed; an approval of a test observed failing is a contradiction, corrected with that reason");
+        Check(r.Status == ProjectStatus.Completed && t is { Rounds: 1, State: TaskState.Completed } && t.TestResults is [{ Reported: "passed", ObservedCommand: "npm test", ObservedExit: 0 }]
+              && t.Evidence.Any(e => e is { ExitCode: 1, Role: "implement", Round: 0 }) && t.Evidence.Any(e => e is { ExitCode: 0, Role: "implement", Round: 1 }),
+              "sent back, fixed, approved: the test result is the observed exit 0 of the round, and every observed command is kept as evidence");
+    }
+    {
+        Reset();
+        var (dir, board, _) = await Approved(Team(pm: _ => cartWithTest, dev: _ => DevJson("built"), devRan: _ => [("npm test", 1), ("npm test", 0)], review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Completed && board.Get("task-1")!.TestResults is [{ ObservedExit: 0 }] && calls.Count(c => c.Agent == "Reviewer" && !c.Prompt.Contains("Final review")) == 1,
+              "a failed run and then a passing one: the latest counts, the approval stands (one review)");
+    }
+    {
+        Reset();
+        var n = 0;
+        var (dir, board, _) = await Approved(Team(pm: _ => cartWithTest, dev: _ => DevJson("built"), review: p => ++n <= 2 ? ReviewJson(p, unmet: ["AC2"]) : ReviewJson(p), final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Completed && board.Get("task-1") is { Rounds: 1, ReviewFeedback: var fb } && fb!.Contains("AC2"), "an approval with AC2 unmet is corrected once, then sent back naming AC2: " + board.Get("task-1")!.ReviewFeedback);
+    }
+    {
+        Reset();
+        var (dir, board, _) = await Approved(Team(pm: _ => cartWithTest, dev: _ => "I did it, trust me.", final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        var devs = calls.Where(c => c.Agent == "DevOne").ToList();
+        Check(r.Status == ProjectStatus.NeedsAttention && board.Get("task-1") is { State: TaskState.Blocked, Note: var why } && why!.Contains("did not match its contract twice")
+              && devs.Count == 2 && devs[1].Sandbox == SandboxMode.ReadOnly && devs[1].Prompt.Contains("I did it, trust me.") && !calls.Any(c => c.Agent == "Reviewer"),
+              "a Developer answer that is not the contract twice: Blocked; the second run was a read-only reformat of the whole first answer: " + board.Get("task-1")!.Note);
+    }
+    {
+        Reset();
+        var (dir0, board0, folder0) = await Approved(Team());
+        var node = System.Text.Json.Nodes.JsonNode.Parse(board0.ToJson())!;
+        foreach (var task in node["tasks"]!.AsArray()) { task!.AsObject().Remove("criteriaIds"); task.AsObject().Remove("nextCheck"); }
+        (node["tasks"]![0]!["state"], node["tasks"]![0]!["reviewDeferred"], node["tasks"]![0]!["result"]) = ("Completed", true, "old work");
+        var old = TaskBoard.Parse(node.ToJsonString(), "flow", folder0);
+        var (dir, board, _) = Team(board: old, folder: folder0);
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Completed && !calls.Any(c => c.Task == "task-1" && !c.Prompt.Contains("Final review")) && board.Get("task-1") is { ReviewDeferred: true, CriteriaIds: ["AC1"] }
+              && board.Get("task-2")!.Report is not null, "a project of the previous version (no IDs, a review left to the final review, a text plan) completes; the done task is not run again");
+    }
+    {
+        Reset();
+        var (dir, board, _) = await Approved(Team(dev: _ => DevJson("built"), review: p => ReviewJson(p), final: _ => FinalJson(false, ("R1", "checkout is missing")), strict: true));
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.NeedsAttention && board.Project.FinalFeedback!.Contains("R1: checkout is missing") && board.Project.FinalRequirements.SequenceEqual(["R1"]),
+              "the final review's problems keep their requirement IDs: " + board.Project.FinalFeedback);
     }
 }
 finally

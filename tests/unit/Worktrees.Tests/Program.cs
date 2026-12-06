@@ -385,27 +385,28 @@ try
     var finalAnswers = new List<string>();     // what the final reviewer answers, one per final review (the last one repeats)
     var pmAnswers = new List<Func<string, string>>();
     int pmCalls = 0;
-    (ProjectDirector Dir, TaskBoard Board, string Repo) Project(string repo, Func<string, string, string>? devWork = null, int parallel = 3)
+    (ProjectDirector Dir, TaskBoard Board, string Repo) Project(string repo, Func<string, string, string>? devWork = null, int parallel = 3,
+        Func<string, string>? review = null, bool strict = false, Func<string, IEnumerable<(string Command, int Exit)>>? devRan = null, bool strictPm = false)
     {
         var board = new TaskBoard("flow", repo);
         board.SetTeam("agent-1", ["agent-2", "agent-4"], "agent-3", all4);
         board.SetMode(ProjectMode.Parallel);   // (these are the tests of the worktree projects)
         board.SetIsolation(true, parallel);
         var finals = 0;
-        Agent Dev(string name) => new Fake(name, devWork ?? Write, 100, false, calls, () => { }, () => { }, SandboxMode.WorkspaceWrite, () => hangDevs);
+        Agent Dev(string name) => new Fake(name, devWork ?? Write, 100, false, calls, () => { }, () => { }, SandboxMode.WorkspaceWrite, () => hangDevs) { Strict = strict, Ran = devRan };
         var agents = new Dictionary<string, Agent>
         {
             ["agent-1"] = new Fake("Architect", (ws, p) => architectFails ? throw new InvalidOperationException("architect broke") : "PLAN: three components", 20, false, calls, () => { }, () => { }, SandboxMode.WorkspaceWrite),
             ["agent-2"] = Dev("DevOne"), ["agent-4"] = Dev("DevTwo"),
             ["agent-3"] = new Fake("Reviewer", (ws, p) =>
             {
-                if (!p.Contains("Final review of the integrated application")) return "{\"approved\": true}";
+                if (!p.Contains("Final review of the integrated application")) return review is null ? "{\"approved\": true}" : review(p);
                 var answer = finalAnswers.Count == 0 ? "{\"approved\": true}" : finalAnswers[Math.Min(finals, finalAnswers.Count - 1)];
                 finals++;
                 return answer;
-            }, 20, false, calls, () => { }, () => { }, SandboxMode.WorkspaceWrite),
+            }, 20, false, calls, () => { }, () => { }, SandboxMode.WorkspaceWrite) { Strict = strict },
         };
-        var pm = new PmFake(p => { var n = pmCalls++; return pmAnswers[Math.Min(n, pmAnswers.Count - 1)](p); }, calls);
+        var pm = new PmFake(p => { var n = pmCalls++; return pmAnswers[Math.Min(n, pmAnswers.Count - 1)](p); }, calls) { Strict = strictPm };
         return (new ProjectDirector(board, agents, "Build the application", repo, "flow", _ => { }, pm), board, repo);
     }
     async Task<ProjectResult> RunProject(ProjectDirector dir, TaskBoard board, ExecutionRecorder? recorder = null, PauseControl? pause = null, CancellationToken ct = default, bool resume = false)
@@ -747,6 +748,62 @@ try
         Check((await G(repo2, "log", "--format=%s", t.Branch!)) == "first", "nothing of the agent's work was committed to its branch");
         Check(!calls.Any(c => c.Agent == "Reviewer"), "and no review started");
     }
+    Console.WriteLine("22. contracts in a Parallel project: a blocked Developer, a contradicted approval, Economy reviews every task, the final review's R-IDs reach the corrective plan");
+    {
+        string DevJson(string summary, string status = "done") => JsonSerializer.Serialize(new { status, summary, filesChanged = Array.Empty<string>(), commands = Array.Empty<object>(),
+            decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+        IEnumerable<string> IdsIn(string prompt, string prefix) => System.Text.RegularExpressions.Regex.Matches(prompt, $@"\[({prefix}\d+)\]").Select(m => m.Groups[1].Value).Distinct();
+        string ReviewJson(string prompt) => JsonSerializer.Serialize(new { approved = true, criteria = IdsIn(prompt, "AC").Select(id => new { id, met = true, details = "" }),
+            tests = IdsIn(prompt, "T").Select(id => new { id, result = "passed", details = "" }), problems = Array.Empty<object>(), feedback = "" });
+        string FinalJson(bool approved, params (string Requirement, string Problem)[] problems) =>
+            JsonSerializer.Serialize(new { approved, problems = problems.Select(x => new { requirement = x.Requirement, problem = x.Problem }), feedback = "" });
+        string Plan(string key, string title, string[] requirements, string[]? tests = null, string complexity = "normal") => JsonSerializer.Serialize(new
+        {
+            tasks = new[] { new { key, title, description = "d", priority = "Medium", complexity, acceptanceCriteria = new[] { "works" }, dependsOn = Array.Empty<string>(), agent = "agent-2",
+                                  requirements, components = Array.Empty<string>(), files = Array.Empty<string>(), tests = tests ?? [], risk = "low", deliverables = Array.Empty<string>() } },
+            deferred = Array.Empty<object>(),
+        });
+        string Done(string ws, string p) { Write(ws, p); return DevJson("built " + Taskid(p)); }
+
+        ResetProjectState();
+        pmAnswers.Add(_ => Plan("a", "Build the model", ["R1"]));
+        finalAnswers.Add(FinalJson(true));
+        var (dir, board, _) = Project(await NewRepo(hooks: false), devWork: (_, _) => DevJson("needs an API key", "blocked"), strict: true, review: ReviewJson);
+        var r = await RunProject(dir, board);
+        Check(r.Status == ProjectStatus.NeedsAttention && board.Get("task-1") is { State: TaskState.Blocked, Note: var note } && note!.Contains("needs an API key") && !calls.Any(c => c.Agent == "Reviewer"),
+              "a Developer that reports blocked: Blocked with its reason, not reviewed, the project needs a person: " + r.Message);
+
+        ResetProjectState();
+        pmAnswers.Add(_ => Plan("a", "Build the model", ["R1"], ["npm test"]));
+        finalAnswers.Add(FinalJson(true));
+        (dir, board, _) = Project(await NewRepo(hooks: false), devWork: Done, strict: true, review: ReviewJson, devRan: p => p.Contains("sent this task back") ? [("npm test", 0)] : [("npm test", 1)]);
+        r = await RunProject(dir, board);
+        var t = board.Get("task-1")!;
+        Check(r.Status == ProjectStatus.Completed && t.Rounds == 1 && t.ReviewFeedback!.Contains("not accepted") && t.ReviewFeedback.Contains("observed failing") && t.TestResults is [{ ObservedExit: 0 }],
+              "an approval of a test observed failing is not accepted (twice): sent back; fixed and approved, it is merged with the observed exit 0: " + t.ReviewFeedback);
+
+        ResetProjectState();
+        pmAnswers.Add(_ => Plan("a", "Small change", ["R1"], complexity: "simple"));
+        (dir, board, _) = Project(await NewRepo(hooks: false));
+        board.SetProfile(ExecutionProfile.Economy);
+        r = await RunProject(dir, board);
+        Check(r.Status == ProjectStatus.Completed && board.Get("task-1") is { ReviewDeferred: false, Complexity: TaskComplexity.Simple } && calls.Any(c => c.Agent == "Reviewer" && c.Task == "task-1"),
+              "Economy: a simple task is reviewed on its own (no review is left to the final review)");
+
+        ResetProjectState();
+        pmAnswers.Add(_ => Plan("a", "Build the model", ["R1"]));
+        pmAnswers.Add(_ => Plan("x", "Add the login", []));
+        pmAnswers.Add(_ => Plan("y", "Add the login screen", ["R1"]));
+        finalAnswers.Add(FinalJson(false, ("R1", "the login is missing")));
+        finalAnswers.Add(FinalJson(true));
+        (dir, board, _) = Project(await NewRepo(hooks: false), devWork: Done, strict: true, review: ReviewJson, strictPm: true);
+        r = await RunProject(dir, board);
+        var plans = calls.Where(c => c.Agent == "Project Manager").ToList();
+        Check(r.Status == ProjectStatus.Completed && plans.Count == 3 && plans[1].Prompt.Contains("Mandatory requirements: R1") && plans[1].Prompt.Contains("R1: the login is missing")
+              && plans[2].Prompt.Contains("covered by no task") && board.Tasks.Count == 2 && board.Get("task-2")!.Requirements.SequenceEqual(["R1"]),
+              "the final review's problem on R1 must be covered by the corrective plan: a plan that leaves it out is corrected, then the project completes");
+    }
+
 }
 finally
 {
