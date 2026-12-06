@@ -143,6 +143,44 @@ Console.WriteLine("4. the workspace scan and the shadow Git repository");
     Check((await repo.ChangedSinceAsync("--output=x", default)).Error is not null && (await repo.RestoreAsync("HEAD; rm", default)).Error is not null, "a commit id that is not a hash is refused (no option injection)");
 }
 
+Console.WriteLine("5. file snapshots (no Git)");
+{
+    void Write(string root, string rel, string text) { var f = Path.Combine(root, rel.Replace('/', '\\')); Directory.CreateDirectory(Path.GetDirectoryName(f)!); File.WriteAllText(f, text); }
+    string Tree(string root) => string.Join(",", Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Select(f => f[(root.Length + 1)..].Replace('\\', '/')).OrderBy(f => f, StringComparer.Ordinal));
+    var ws = Fresh("sw1"); var home = Fresh("sh1"); var dir = Path.Combine(home, "k.snapshots");
+    Write(ws, "a.cs", "A1"); Write(ws, "b.cs", "B1"); Write(ws, "sub/c.cs", "C1"); Write(ws, ".env", "KEY=1"); Write(ws, "node_modules/m.js", "m");
+    var snaps = new FileSnapshots(ws, dir, home);
+    var s1 = snaps.Take();
+    Check(s1.Error is null && s1.Id == "S1" && s1.Files == 3, $"a snapshot holds the capturable files ({s1.Files}): {s1.Error}");
+    var blobs = () => Directory.GetFiles(Path.Combine(dir, "blobs")).Length;
+    Check(blobs() == 3, "three blobs");
+    Write(ws, "b.cs", "B2");
+    var s2 = snaps.Take();
+    Check(s2.Id == "S2" && blobs() == 4, "only the changed file takes new space (4 blobs)");
+    var changed = snaps.ChangedSince("S1");
+    Write(ws, "new.cs", "N"); File.Delete(Path.Combine(ws, "sub", "c.cs"));
+    var changed2 = snaps.ChangedSince("S2");
+    Check(changed.Files.Count == 1 && changed.Files[0] is { Status: "M", Path: "b.cs" } && string.Join(",", changed2.Files.Select(f => f.Status + f.Path).OrderBy(x => x)) == "Anew.cs,Dsub/c.cs", "changes since a snapshot: " + string.Join(",", changed2.Files.Select(f => f.Status + f.Path)));
+    Write(ws, ".env", "KEY=2");
+    var r = snaps.Restore("S1");
+    Check(r.Error is null && r.Result!.Complete && File.ReadAllText(Path.Combine(ws, "b.cs")) == "B1" && File.ReadAllText(Path.Combine(ws, "sub", "c.cs")) == "C1" && !File.Exists(Path.Combine(ws, "new.cs")), "restore round-trips: changed back, deleted returned, added removed");
+    Check(File.ReadAllText(Path.Combine(ws, ".env")) == "KEY=2" && Tree(ws).Contains("node_modules/m.js"), "excluded files are neither restored over nor deleted");
+    Check(snaps.Restore("S9").Error is not null && snaps.Restore("..\\x").Error is not null, "an unknown or invalid snapshot id is refused");
+    var tooSmall = new FileSnapshots(Fresh("sw2"), Path.Combine(Fresh("sh2"), "k.snapshots"), Path.GetDirectoryName(Path.Combine(temp, "sh2", "k.snapshots"))!) { MaxStoreBytes = 5 };
+    Check(tooSmall.Take().Error is null, "(an empty workspace fits any cap)");
+    var ws3 = Fresh("sw3"); var home3 = Fresh("sh3"); Write(ws3, "big.txt", "0123456789");
+    var capped = new FileSnapshots(ws3, Path.Combine(home3, "k.snapshots"), home3) { MaxStoreBytes = 5 }.Take();
+    Check(capped.Error is not null && capped.Id is null && !Directory.GetFiles(Path.Combine(home3, "k.snapshots", "manifests")).Any(), "over the size cap: refused, and no partial snapshot is left: " + capped.Error);
+    var ws4 = Fresh("sw4"); var home4 = Fresh("sh4"); Write(ws4, "locked.txt", "x");
+    using (var hold = new FileStream(Path.Combine(ws4, "locked.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    { var locked = new FileSnapshots(ws4, Path.Combine(home4, "k.snapshots"), home4).Take(); Check(locked.Error is not null && locked.Id is null, "a locked file refuses the snapshot (never a partial one): " + locked.Error); }
+    Check(new FileSnapshots(ws, Path.Combine(ws, "x.snapshots"), ws).Take().Error is not null, "snapshots inside the workspace are refused");
+    File.WriteAllText(Path.Combine(dir, "manifests", "S3.json"), "{\"..\\x\":\"" + new string('a', 64) + "\"}");
+    Check(snaps.Restore("S3").Error is not null, "a manifest with an unsafe path is refused");
+    var freed = snaps.Retain(["S2"]);
+    Check(!File.Exists(Path.Combine(dir, "manifests", "S1.json")) && File.Exists(Path.Combine(dir, "manifests", "S2.json")) && freed > 0 && blobs() == 3, "retain keeps the chosen snapshots and the blobs they use");
+}
+
 try { Directory.Delete(temp, true); } catch (Exception) { /* the temp folder is left */ }
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;

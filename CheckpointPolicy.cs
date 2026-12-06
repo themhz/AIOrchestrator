@@ -40,6 +40,22 @@ public static class CheckpointPolicy
         return string.Join('/', parts);
     }
 
+    // Where the app may keep checkpoint data of a workspace: <home>\<name><suffix> directly inside the app's own folder, never inside the workspace
+    // (and the workspace never inside it), never through a link. Returns why not, or null. Used for the shadow repository and the snapshots.
+    public static string? PlaceProblem(string workspace, string folder, string home, string suffix)
+    {
+        var ws = Path.GetFullPath(workspace).TrimEnd('\\', '/');
+        var place = Path.GetFullPath(folder).TrimEnd('\\', '/');
+        var homeFull = Path.GetFullPath(home).TrimEnd('\\', '/');
+        if (!place.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) || !string.Equals(Path.GetDirectoryName(place), homeFull, StringComparison.OrdinalIgnoreCase))
+            return $"{place} is not a {suffix} folder directly inside {homeFull}: refused.";
+        if (place.StartsWith(ws + "\\", StringComparison.OrdinalIgnoreCase) || ws.StartsWith(place + "\\", StringComparison.OrdinalIgnoreCase))
+            return "The checkpoint folder and the workspace may not contain each other.";
+        foreach (var path in new[] { homeFull, place })
+            if (Directory.Exists(path) && File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)) return $"{path} is a link: refused.";
+        return null;
+    }
+
     // Why a user pattern is refused, or null.
     public static string? ValidatePattern(string? pattern)
     {

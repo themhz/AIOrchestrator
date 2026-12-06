@@ -123,13 +123,7 @@ public static class GitCli
         var folder = ProjectWorkspace.Normalize(workspace);
         if (ProjectWorkspace.Validate(folder) is { } bad) return (null, null, $"The checkpoints are not made in {folder}: {bad}");
         var shadow = Path.GetFullPath(shadowDir).TrimEnd('\\', '/');
-        var homeFull = Path.GetFullPath(home).TrimEnd('\\', '/');
-        if (!shadow.EndsWith(".shadow", StringComparison.OrdinalIgnoreCase) || !string.Equals(Path.GetDirectoryName(shadow), homeFull, StringComparison.OrdinalIgnoreCase))
-            return (null, null, $"The shadow repository {shadow} is not a .shadow folder directly inside {homeFull}: refused.");
-        if (shadow.StartsWith(folder + "\\", StringComparison.OrdinalIgnoreCase) || folder.StartsWith(shadow + "\\", StringComparison.OrdinalIgnoreCase))
-            return (null, null, "The shadow repository and the workspace may not contain each other.");
-        foreach (var path in new[] { homeFull, shadow })
-            if (Directory.Exists(path) && IsLink(path)) return (null, null, $"{path} is a link: refused.");
+        if (CheckpointPolicy.PlaceProblem(folder, shadow, home, ".shadow") is { } why) return (null, null, why);
         return (folder, shadow, null);
     }
 
