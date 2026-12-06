@@ -167,6 +167,47 @@ Console.WriteLine("6. the chat answers from stored data");
     Check(board.ToJson() == before, "answering changes nothing");
 }
 
+Console.WriteLine("7. the chat history is kept: bounded, redacted, validated, and never part of an agent's context");
+{
+    var chatRoot = Fresh("chats"); var store = new ChatStore(chatRoot); var ws = Fresh("chatws");
+    Check(store.Load("wf", ws) is { Messages.Count: 0, Problem: null }, "no file: an empty history");
+    Check(store.Append("wf", ws, "You", "how far are we?", null) is null && store.Append("wf", ws, "Project", "2 of 5 tasks are Completed.", "from the board") is null, "messages are appended");
+    var (kept, problem) = new ChatStore(chatRoot).Load("wf", ws);
+    Check(problem is null && kept.Count == 2 && kept[0].Who == "You" && kept[1].Source == "from the board", "a new store (an app restart) reads the same history, in order");
+    Check(File.Exists(store.PathOf("wf", ws)) && store.PathOf("wf", ws).EndsWith(".chat.json") && !store.PathOf("wf", ws).StartsWith(ws), "it is a file next to the board's, never in the workspace");
+
+    store.Append("wf", ws, "You", "my key is sk-abcdefghijklmnopqrstuvwxyz123456 and OPENAI_API_KEY=supersecretvalue99", null);
+    var saved = File.ReadAllText(store.PathOf("wf", ws));
+    Check(!saved.Contains("sk-abcdefghijklmnopqrstuvwxyz123456") && !saved.Contains("supersecretvalue99") && saved.Contains("[redacted]"), "credentials are redacted before they are written");
+    store.Append("wf", ws, "Project", new string('x', 50_000), null);
+    Check(store.Load("wf", ws).Messages[^1].Text.Length <= ChatStore.MaxText + 1, "a long message is cut");
+    for (var i = 0; i < 260; i++) store.Append("wf", ws, i % 2 == 0 ? "You" : "Project", "message " + i, null);
+    var many = store.Load("wf", ws).Messages;
+    Check(many.Count == ChatStore.MaxMessages && many[^1].Text == "message 259" && many[0].Text == "message 60", "only the last " + ChatStore.MaxMessages + " messages are kept (" + many.Count + ")");
+    Check(store.Load("wf", ws).Messages.All(m => m.Who is "You" or "Project" or "Project (AI)"), "speakers are validated");
+
+    // a hand-edited file with a secret or an unknown speaker is cleaned again on load
+    File.WriteAllText(store.PathOf("wf", ws), "[{\"Who\":\"Admin\",\"Text\":\"password=hunter2hunter2 hello\",\"Source\":null,\"At\":\"2026-01-01T00:00:00\"}]");
+    var edited = store.Load("wf", ws).Messages;
+    Check(edited.Count == 1 && edited[0].Who == "Project" && !edited[0].Text.Contains("hunter2hunter2"), "an edited file is cleaned again when it is read");
+
+    // damaged: set aside, not lost, not used
+    File.WriteAllText(store.PathOf("wf", ws), "{ damaged");
+    var (none, why) = store.Load("wf", ws);
+    Check(none.Count == 0 && why is not null && File.Exists(store.PathOf("wf", ws) + ".damaged") && !File.Exists(store.PathOf("wf", ws)), "a damaged file is kept aside (.damaged) and the chat starts again: " + why);
+    Check(store.Append("wf", ws, "You", "again", null) is null && store.Load("wf", ws).Messages.Count == 1, "and it can be written again");
+    Check(store.Load("wf", Fresh("other")).Messages.Count == 0, "another project has its own history");
+    try { store.PathOf("..", ws); Check(false, "an invalid workflow name is refused"); } catch (ArgumentException) { Check(true, "an invalid workflow name is refused"); }
+
+    // never in an agent's context: the AI context is built from the snapshot only, so a chat message cannot reach it
+    var cb = NewBoard(out var cf);
+    cb.Add(In("Build the catalog"), null, out _);
+    var marker = "CHATMARKER-4711";
+    new ChatStore(Fresh("chats2")).Append("wf", cf, "You", "why is the " + marker + " blocked?", null);
+    var snap = ProjectSnapshot.Build(cb, null, [], null);
+    Check(!ProjectChat.ContextFor("progress " + "catalog", snap).Contains(marker), "the AI context (Ask with AI) takes the stored project data, not the chat history");
+}
+
 try { CheckpointStore.DeleteFolder(temp); } catch { }
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;

@@ -321,17 +321,32 @@ public partial class Home
     private string projReqKind = "Feedback", projReqTarget = "", projReqOp = "add", projReqText = "", projReqPriority = "High", projSendBackText = "", projChatInput = "", projChatPending = "";
     private bool projAsking;
     private string? projSteerNotice;
-    private sealed record ChatLine(string Who, string Text, string? Source);
-    private static readonly Dictionary<string, List<ChatLine>> chats = [];   // per workflow and workspace: the chat survives a reload of the page
+    // The chat of a project is kept (last 200 messages, redacted) in ChatStore.cs: it survives a reload of the page and a restart of the app. It is shown, never sent to an agent.
+    private static readonly Dictionary<string, List<ChatMessage>> chats = [];   // per workflow and workspace: the loaded copy
+    private string? projChatProblem;
 
-    private List<ChatLine> ChatSnapshot() { lock (chats) return chats.TryGetValue(RunKey, out var l) ? [.. l] : []; }
-    private void AddChat(string who, string text, string? source)
+    private List<ChatMessage> ChatSnapshot()
     {
         lock (chats)
         {
-            if (!chats.TryGetValue(RunKey, out var l)) chats[RunKey] = l = [];
-            l.Add(new ChatLine(who, text, source));
-            if (l.Count > 200) l.RemoveRange(0, l.Count - 200);
+            if (!chats.TryGetValue(RunKey, out var l))
+            {
+                var (saved, problem) = wfName is null ? ([], null) : ChatStore.Default.Load(wfName, board?.Workspace ?? workspace);
+                chats[RunKey] = l = [.. saved];
+                projChatProblem = problem;
+            }
+            return [.. l];
+        }
+    }
+    private void AddChat(string who, string text, string? source)
+    {
+        _ = ChatSnapshot();   // (loads the saved history first)
+        lock (chats)
+        {
+            var l = chats[RunKey];
+            l.Add(ChatStore.Clean(who, text, source, DateTime.Now));
+            if (l.Count > ChatStore.MaxMessages) l.RemoveRange(0, l.Count - ChatStore.MaxMessages);
+            if (wfName is not null && ChatStore.Default.Append(wfName, board?.Workspace ?? workspace, who, text, source) is { } problem) projChatProblem = problem;
         }
     }
 

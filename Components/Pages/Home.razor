@@ -1010,7 +1010,8 @@
                     }
                 </details>
                 <details class="proj-chat" open>
-                    <summary>Project Chat — answers from the stored data, with no AI call unless you ask for one</summary>
+                    <summary>Project Chat — answers from the stored data, with no AI call unless you ask for one (the history is kept, redacted, and never sent to an agent)</summary>
+                    @if (projChatProblem is not null) { <p class="hint proj-chat-problem">@projChatProblem</p> }
                     <div class="proj-chat-log">
                         @foreach (var line in ChatSnapshot())
                         {

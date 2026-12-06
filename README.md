@@ -182,7 +182,7 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   against the approved architecture, you see the diff and approve it in every mode; completed tasks stay). **Project Chat** answers common questions
   (progress, what runs now, what is next or blocked or waits for you, a task, a requirement, decisions, cost, checkpoints, changes) from the stored data with
   **no AI call**; for anything else, *Ask with AI* is one read-only run of the Reviewer's model with only the stored data that concerns the question, no tools
-  and no changes. A task whose plan or reported commands name an external action (a Git push, a deployment, publishing, a network or system change) does not
+  and no changes. The chat history (last 200 messages, redacted) is kept with the project and never sent to an agent on its own. A task whose plan or reported commands name an external action (a Git push, a deployment, publishing, a network or system change) does not
   start, or is blocked, until you **authorize that action for that task** (not inherited, not widening any sandbox); the app itself never pushes or deploys.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
@@ -372,7 +372,7 @@ Agent.cs                     one `codex exec` run, with every security check
 ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, MCP calls and the live agent activity (redaction, limits)
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
-Approval.cs, Interventions.cs, ProjectChat.cs, ProjectMemoryPerson.cs   approval modes, the person's requests, external-action authorizations, the Project Chat and the person's blueprint revisions (Phase 5)
+Approval.cs, Interventions.cs, ProjectChat.cs, ChatStore.cs, ProjectMemoryPerson.cs   approval modes, the person's requests, external-action authorizations, the Project Chat and the person's blueprint revisions (Phase 5)
 CheckpointService.cs, CheckpointRestore.cs, CheckpointStore.cs, ShadowRepo.cs, FileSnapshots.cs, RestoreWriter.cs, CheckpointPolicy.cs, TestEvidence.cs, ProgressTracker.cs   checkpoints, restore, test evidence and no-progress detection (Phase 4)
 ProjectDirector.cs, AgentSteps.cs   the autonomous team (phases, correction limits, the approval merge) and the shared "run an agent as a step"
 GitWorktrees.cs               Git worktree isolation: the guarded Git command runner (verified metadata, no hooks or repository programs) and the worktree / integration manager

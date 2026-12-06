@@ -593,6 +593,22 @@ try
         Check(ids.Contains("task-2") && ids.Count >= 2, "the checkpoints exist again: " + string.Join(",", ids));
     }
     {
+        // the LAST task's checkpoint fails: every task is Completed, yet Continue must still retry the checkpoint before the final review
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp3b")); var folder3b = NewFolder();
+        var (dir, board, folder) = Team(checkpoints: store, folder: folder3b, memory: new ProjectMemoryStore(Path.Combine(temp, "cpm3b")), dev: p => { if (p.Contains("task-2")) File.WriteAllText(store.IndexPath("flow", folder3b), "{ damaged"); return "done"; });
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.NeedsAttention && r.Message!.Contains("checkpoint") && dir.CheckpointProblem is not null && board.Tasks.All(t => t.State == TaskState.Completed) && board.Project.Phase == ProjectPhase.Execution,
+            "the last task's checkpoint fails: the project pauses with every task Completed, still before the final review: " + r.Message);
+        File.Delete(store.IndexPath("flow", folder3b));
+        Reset();
+        Check(board.ResumeProject() is null, "Continue is accepted");
+        var again = await Run(dir);
+        Check(again.Status == ProjectStatus.Completed && dir.CheckpointProblem is null && store.List("flow", folder3b) is { Count: > 0 } cps && TaskBoard.Parse(store.ReadCopy("flow", folder3b, cps[^1].Id, "board.json")!, "flow", folder3b).Get("task-2")!.State == TaskState.Completed && Names().Count(n => n.StartsWith("DevOne")) == 0,
+            "Continue retries the missing checkpoint (its board copy has the last task Completed; no task is repeated), then goes on to the final review and completes: " + again.Message + " / " + string.Join(",", store.List("flow", folder3b).Select(c => c.TaskId)));
+    }
+    {
         Reset();
         var store = new CheckpointStore(Path.Combine(temp, "cp4"));
         using var stop = new CancellationTokenSource();

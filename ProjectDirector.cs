@@ -483,6 +483,15 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                             return await End(ProjectStatus.NeedsAttention, $"Not every task is Completed: {string.Join(", ", open)}. {string.Join("; ", summary.Waits)}".Trim());
                         }
                     }
+                    else if (checkpointStore is not null)
+                    {
+                        // every task is Completed: when the LAST one's checkpoint failed (or was never taken: a restart, a Manual accept) it is tried again
+                        // before the project goes on to the final review, so the end state is never left without its checkpoint
+                        var lastCheckpoint = new CheckpointService(checkpointStore, board, workspace, () => { lock (memoryGate) return memory?.ToJson(); });
+                        if (await lastCheckpoint.EnsureAsync(ct) is { } notTaken)
+                            return await End(ProjectStatus.NeedsAttention, CheckpointPause(notTaken));
+                        CheckpointProblem = null;
+                    }
                     p.Phase = ProjectPhase.FinalReview;
                     await Save();
                     break;

@@ -121,7 +121,7 @@ console.log("-- 2: Autonomous mode approves a validated plan by itself");
   await click(".proj-start");
   check("the project completes with no approval asked", await waitFor(async () => (await status()) === "Completed", 240), await status());
   check("the plan says it was approved automatically", /automatically/.test(boardOf("auto").project?.planApprovedBy ?? ""), boardOf("auto").project?.planApprovedBy);
-  const memFiles = fs.readdirSync(path.join(TDIR, "auto", "project")).filter(f => f.endsWith(".json") && !f.endsWith(".checkpoints.json"));
+  const memFiles = fs.readdirSync(path.join(TDIR, "auto", "project")).filter(f => f.endsWith(".json") && !f.endsWith(".checkpoints.json") && !f.endsWith(".chat.json"));
   const mem = JSON.parse(fs.readFileSync(path.join(TDIR, "auto", "project", memFiles[0]), "utf8"));
   check("the memory records the plan as Approved by the app, not by the person", (mem.entries ?? []).some(e => e.key === "plan" && e.status === "Approved" && e.statusBy === "app"), JSON.stringify((mem.entries ?? []).filter(e => e.key === "plan").map(e => [e.status, e.statusBy])));
 }
@@ -147,6 +147,10 @@ console.log("-- 3: the Project Chat answers from stored data (no agent call); As
   check("that run is the chat's, answer-only, with only the project data in its prompt", chatCall.startsWith("Project Chat") && chatCall.includes("Project data") && !chatCall.includes("catalog-v1"), chatCall.slice(0, 200));
   const x = execs().at(-1);
   check("it ran read-only, with no MCP tool", sandboxOf(x) === "read-only" && !(x.mcp?.length), sandboxOf(x));
+  check("the earlier chat messages are not in that agent's prompt (the history is never sent on its own)", !chatCall.includes("How far are we?") && !chatCall.includes("what about R1?") && chatCall.includes("explain the meaning of life"));
+  const chatFile = fs.readdirSync(path.join(TDIR, "auto", "project")).find(f => f.endsWith(".chat.json"));
+  const saved = chatFile ? JSON.parse(fs.readFileSync(path.join(TDIR, "auto", "project", chatFile), "utf8")) : [];
+  check("the chat history is saved next to the project's board (bounded, redacted file)", saved.length >= 7 && saved.some(m => m.Who === "You" && /How far are we/.test(m.Text)) && saved.some(m => m.Who === "Project (AI)"), `${saved.length} messages`);
 }
 
 console.log("-- 4: a requirement the person adds is a blueprint revision; an instruction is applied at once when nothing runs");
@@ -157,7 +161,7 @@ console.log("-- 4: a requirement the person adds is a blueprint revision; an ins
   await click(".proj-req-send");
   const li = await txt(".proj-request");
   check("the request is Applied and says which requirement it became", /Applied/.test(li ?? "") && /R3 was added to the blueprint/.test(li ?? ""), li);
-  const memFile = fs.readdirSync(path.join(TDIR, "auto", "project")).filter(f => f.endsWith(".json") && !f.endsWith(".checkpoints.json"))[0];
+  const memFile = fs.readdirSync(path.join(TDIR, "auto", "project")).filter(f => f.endsWith(".json") && !f.endsWith(".checkpoints.json") && !f.endsWith(".chat.json"))[0];
   const m = JSON.parse(fs.readFileSync(path.join(TDIR, "auto", "project", memFile), "utf8"));
   const last = m.revisions.at(-1);
   check("the blueprint has a new revision by the person", last.author === "user" && /^Person: /.test(last.reason) && last.changes.some(c => /wish-list/.test(c.text ?? "")), JSON.stringify(last).slice(0, 200));
