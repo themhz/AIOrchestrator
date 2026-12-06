@@ -24,7 +24,7 @@ public static class ApprovalGates
     };
 }
 
-public enum InterventionKind { Feedback, Priority, Requirement, Memory, Architecture }
+public enum InterventionKind { Feedback, Priority, Requirement, Memory, Architecture, Bug, Change }
 public enum InterventionStatus { Queued, Applied, Refused }
 
 // A request of the person, kept in order: it is applied at the earliest safe boundary (between agent runs; at once when no agent is running) and
@@ -37,6 +37,10 @@ public sealed class Intervention
     public string? Op { get; set; }                               // requirement: add | modify | withdraw; memory: note | outdate; priority: High | Medium | Low
     public string Text { get; set; } = "";
     public int? BasedOnRevision { get; set; }                     // the blueprint revision the person was looking at (a requirement change on a newer one is refused)
+    public string? Hints { get; set; }                            // bug / change: what the person named (requirement, component, task, file), comma separated
+    public string? RequirementId { get; set; }                    // change: the requirement the person rewrites ...
+    public string? RequirementText { get; set; }                  // ... and what it should say now
+    public bool FinalReview { get; set; }                         // change: the person asks for the final review to be repeated
     public InterventionStatus Status { get; set; }
     public DateTime RequestedAt { get; set; }
     public DateTime? AppliedAt { get; set; }

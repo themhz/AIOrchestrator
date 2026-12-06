@@ -142,6 +142,30 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
 
     private string? CurrentMemoryJson() { try { return memoryStore?.Load(workflow, board.Workspace).ToJson(); } catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { return null; } }
 
+    // ---- Phase 6: bug reports and change requests (Changes.cs). Only when no agent runs; the board and the memory are saved. Each returns why not, or null. ----
+
+    private string? WithMemory(Func<ProjectMemory?, TestEvidence?, string?> action)
+    {
+        if (board.Project.Status == ProjectStatus.Running) return "The project is running: wait until it waits for you or stops.";
+        ProjectMemory? memory = null;
+        if (memoryStore is not null)
+            try { memory = memoryStore.Load(workflow, board.Workspace); }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { MemoryProblem = "The project memory could not be read, so what needs it is refused: " + ex.Message; }
+        var error = action(memory, TestEvidenceOrNull());
+        save(board);
+        if (memory is not null)
+            try { memory.Observe(board); memoryStore!.Save(memory); }
+            catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or IOException or UnauthorizedAccessException) { MemoryProblem = "The project memory could not be saved: " + ex.Message; }
+        return error;
+    }
+
+    public string? ApproveChange(string id) => WithMemory((m, e) => ChangeFlow.Approve(board, m, e, id, "you"));
+    public string? DismissChange(string id) => WithMemory((_, _) => ChangeFlow.Dismiss(board, id));
+    public string? ReanalyseChange(string id, string? hints) => WithMemory((m, e) => ChangeFlow.Reanalyse(board, m, e, id, hints));
+    public string? SetAtRisk(string id, string taskId, bool recheck) => WithMemory((_, _) => ChangeFlow.SetAtRisk(board, id, taskId, recheck));
+
+    private TestEvidence? TestEvidenceOrNull() => checkpointStore is null || board.UseWorktrees ? null : new TestEvidence(checkpointStore.EvidencePath(workflow, board.Workspace), workspace, board.Project.CheckpointExcludes);
+
     // Applies the queued requests when NO agent runs (the page calls it then; inside a run the task runner does it between agent runs). The board and the memory are saved.
     public AppliedRequests ApplyRequests()
     {
@@ -149,7 +173,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         if (memoryStore is not null)
             try { memory = memoryStore.Load(workflow, board.Workspace); }
             catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { MemoryProblem = "The project memory could not be read, so requests that need it are refused: " + ex.Message; }
-        var result = InterventionApplier.Apply(board, memory);
+        var result = InterventionApplier.Apply(board, memory, TestEvidenceOrNull());
         if (result.Applied == 0) return result;
         save(board);
         if (memory is not null)
@@ -267,7 +291,12 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         async Task<ProjectResult> End(ProjectStatus status, string? message)
         {
             (p.Status, p.Message) = (status, ExecutionStore.Clean(message));   // (errors can quote what an agent wrote)
-            if (status == ProjectStatus.Completed) (p.Phase, p.CompletedAt) = (ProjectPhase.Done, DateTime.UtcNow);
+            if (status == ProjectStatus.Completed)
+            {
+                (p.Phase, p.CompletedAt) = (ProjectPhase.Done, DateTime.UtcNow);
+                // the changes whose corrective work is done are Verified, and the touched tasks whose own tests passed after the Reviewer's approval are Verified again
+                lock (memoryGate) { ChangeFlow.Finish(board, memory); if (memory is not null) unsaved = true; }
+            }
             await Save();
             return new ProjectResult(status, message);
         }
@@ -450,13 +479,14 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         if (checkpoints is not null && await checkpoints.EnsureAsync(ct) is { } notTaken)
                             return await End(ProjectStatus.NeedsAttention, CheckpointPause(notTaken));
                         CheckpointProblem = null;
+                        var evidence = checkpointStore is null || !waterfall ? null : new TestEvidence(checkpointStore.EvidencePath(workflow, board.Workspace), workspace, board.Project.CheckpointExcludes);
                         var runner = new TaskRunner(board, agents, requirements, workspace, SaveAll, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall, Contracts: true, Schemas: Schemas, Memory: memory, Checkpoint: checkpoints is null ? null : checkpoints.TakeAsync,
-                            Evidence: checkpointStore is null || !waterfall ? null : new TestEvidence(checkpointStore.EvidencePath(workflow, board.Workspace), workspace, board.Project.CheckpointExcludes),
+                            Evidence: evidence,
                             BeforeTask: checkpointStore is null || !waterfall ? null : (next, token) => CheckOutsideChanges(next.Id, token),
                             Boundary: async token =>
                             {
                                 AppliedRequests applied;
-                                lock (memoryGate) { applied = InterventionApplier.Apply(board, memory); if (applied.MemoryChanged) unsaved = true; }
+                                lock (memoryGate) { applied = InterventionApplier.Apply(board, memory, evidence); if (applied.MemoryChanged) unsaved = true; }
                                 if (applied.Applied > 0) await Save();
                                 return applied.Stop;
                             }));
@@ -483,14 +513,27 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                             return await End(ProjectStatus.NeedsAttention, $"Not every task is Completed: {string.Join(", ", open)}. {string.Join("; ", summary.Waits)}".Trim());
                         }
                     }
-                    else if (checkpointStore is not null)
+                    else
                     {
-                        // every task is Completed: when the LAST one's checkpoint failed (or was never taken: a restart, a Manual accept) it is tried again
-                        // before the project goes on to the final review, so the end state is never left without its checkpoint
-                        var lastCheckpoint = new CheckpointService(checkpointStore, board, workspace, () => { lock (memoryGate) return memory?.ToJson(); });
-                        if (await lastCheckpoint.EnsureAsync(ct) is { } notTaken)
-                            return await End(ProjectStatus.NeedsAttention, CheckpointPause(notTaken));
-                        CheckpointProblem = null;
+                        if (checkpointStore is not null)
+                        {
+                            // every task is Completed: when the LAST one's checkpoint failed (or was never taken: a restart, a Manual accept) it is tried again
+                            // before the project goes on, so the end state is never left without its checkpoint
+                            var lastCheckpoint = new CheckpointService(checkpointStore, board, workspace, () => { lock (memoryGate) return memory?.ToJson(); });
+                            if (await lastCheckpoint.EnsureAsync(ct) is { } notTaken)
+                                return await End(ProjectStatus.NeedsAttention, CheckpointPause(notTaken));
+                            CheckpointProblem = null;
+                        }
+                        // the corrective work of a bug report or change request is done: what the fix really changed decides which dependents are re-checked (at most two rounds),
+                        // and only a significant cross-component change (or the person's request) repeats the final review
+                        if (ChangeFlow.Fixing(board).Count > 0)
+                        {
+                            Established established;
+                            lock (memoryGate) established = ChangeFlow.Establish(board);
+                            if (established.NewTasks) { await Save(); break; }
+                            if (established.NeedsPerson is { } needsYou) return await End(ProjectStatus.NeedsAttention, needsYou);
+                            if (!ChangeFlow.NeedsFinalReview(board)) return await End(ProjectStatus.Completed, null);
+                        }
                     }
                     p.Phase = ProjectPhase.FinalReview;
                     await Save();

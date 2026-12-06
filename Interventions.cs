@@ -6,7 +6,7 @@ public sealed record AppliedRequests(int Applied, string? Stop, bool MemoryChang
 
 public static class InterventionApplier
 {
-    public static AppliedRequests Apply(TaskBoard board, ProjectMemory? memory)
+    public static AppliedRequests Apply(TaskBoard board, ProjectMemory? memory, TestEvidence? evidence = null)
     {
         int applied = 0; string? stop = null; var memoryChanged = false;
         foreach (var i in board.QueuedInterventions)
@@ -35,6 +35,19 @@ public static class InterventionApplier
                     done = i.Op == "outdate" ? $"{i.Target} is marked Outdated (nothing is deleted)." : "Your note is in the project memory (Assumed: it is yours, not verified by the app).";
                     memoryChanged |= error is null;
                     break;
+                case InterventionKind.Bug:
+                case InterventionKind.Change:
+                {
+                    // like an architecture change: only between tasks (a task that is being worked on or reviewed finishes first; the request stays queued, in order)
+                    if (board.Tasks.Any(t => t.State == TaskState.InProgress || t.State == TaskState.InReview && !t.AwaitingAcceptance)) continue;
+                    var (change, problem) = ChangeFlow.Analyse(board, memory, evidence, i);
+                    error = problem;
+                    if (change is null) break;
+                    done = $"{change.Id}: {change.Note}";
+                    memoryChanged = true;   // (an Autonomous approval changes the memory)
+                    if (change.Status == ChangeStatus.Planned) stop = $"{change.Id} waits for your approval: the project stopped at a safe point. Approve or dismiss it in Project, then Continue.";
+                    break;
+                }
                 case InterventionKind.Architecture:
                     // only between tasks: a task that is being worked on or reviewed finishes first (the request stays queued, in order)
                     if (board.Tasks.Any(t => t.State == TaskState.InProgress || t.State == TaskState.InReview && !t.AwaitingAcceptance)) continue;

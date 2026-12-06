@@ -67,11 +67,14 @@ public sealed class ProjectInfo
     private readonly object extrasGate = new();
     private List<Intervention> interventions = [];
     private List<Authorization> authorizations = [];
+    private List<Change> changes = [];
     public List<Intervention> Interventions { get { lock (extrasGate) return [.. interventions]; } set { lock (extrasGate) interventions = value ?? []; } }
     public List<Authorization> Authorizations { get { lock (extrasGate) return [.. authorizations]; } set { lock (extrasGate) authorizations = value ?? []; } }
     internal object ExtrasGate => extrasGate;
     internal List<Intervention> InterventionList => interventions;
     internal List<Authorization> AuthorizationList => authorizations;
+    public List<Change> Changes { get { lock (extrasGate) return [.. changes]; } set { lock (extrasGate) changes = value ?? []; } }   // bug reports and change requests (Phase 6, Changes.cs)
+    internal List<Change> ChangeList => changes;
 }
 
 // A mandatory requirement the plan does not build, and why (the person sees it before approving the plan).
@@ -454,6 +457,7 @@ public sealed class TaskBoard
     public string? ResumeBlocker =>
         Project.Status is not (ProjectStatus.Stopped or ProjectStatus.Failed or ProjectStatus.NeedsAttention) ? "There is no project to continue."
         : Project.FinalRounds == 0 && Project.PlanRejections > MaxPlanRejections ? $"The plan was rejected {Project.PlanRejections} times: reset the project to start over."
+        : PlannedChange is { } waiting ? $"{waiting.Id} waits for your approval in Project: approve it or dismiss it first."
         : null;
 
     // While a project's plan waits for the person, nothing else plans or runs tasks on this board (Generate tasks, Run tasks).
@@ -556,6 +560,49 @@ public sealed class TaskBoard
             while (list.Count > MaxInterventions && list.FindIndex(i => i.Status != InterventionStatus.Queued) is var old and >= 0) list.RemoveAt(old);
             return (request, null);
         }
+    }
+
+    // ---- Phase 6: bug reports and change requests (Changes.cs) ----
+
+    public Change? PlannedChange { get { lock (Project.ExtrasGate) return Project.ChangeList.Find(c => c.Status == ChangeStatus.Planned); } }
+
+    // A bug report or change request is accepted at any time and analysed at the earliest safe boundary (InterventionApplier), or at once when no agent runs.
+    public (Intervention? Request, string? Error) QueueChange(InterventionKind kind, string text, string? hints, string? requirementId, string? requirementText, bool finalReview, int? basedOn)
+    {
+        if (kind is not (InterventionKind.Bug or InterventionKind.Change)) return (null, "Unknown request.");
+        if (Project.Phase is not (ProjectPhase.Execution or ProjectPhase.FinalReview or ProjectPhase.Done)) return (null, "Change management starts once the plan is approved: until then, send the plan back with your feedback.");
+        var clean = ExecutionStore.Clean(text?.Trim()) ?? "";
+        if (clean.Length == 0) return (null, kind == InterventionKind.Bug ? "Describe the problem." : "Describe the change.");
+        if (clean.Length > MaxInterventionText) return (null, $"At most {MaxInterventionText} characters.");
+        var (parsed, hintError) = ChangeHints.Parse(hints);
+        if (hintError is not null) return (null, hintError);
+        string? reqId = null, reqText = null;
+        if (kind == InterventionKind.Change && (!string.IsNullOrWhiteSpace(requirementId) || !string.IsNullOrWhiteSpace(requirementText)))
+        {
+            reqId = requirementId?.Trim(); reqText = ExecutionStore.Clean(requirementText?.Trim());
+            if (reqId is null || !RequirementRef.IsMatch(reqId)) return (null, "Choose the requirement to rewrite (R1, R2, ...).");
+            if (string.IsNullOrWhiteSpace(reqText)) return (null, "Write what the requirement should say now.");
+            if (reqText.Length > MaxInterventionText) return (null, $"At most {MaxInterventionText} characters for the requirement.");
+        }
+        lock (Project.ExtrasGate)
+        {
+            var list = Project.InterventionList;
+            if (list.Count(i => i.Status == InterventionStatus.Queued) >= 50) return (null, "There are 50 requests waiting: wait for them to be applied.");
+            var next = list.Select(i => int.Parse(i.Id.AsSpan(1))).DefaultIfEmpty(0).Max() + 1;
+            var request = new Intervention { Id = "I" + next, Kind = kind, Text = clean, Hints = parsed.Count == 0 ? null : string.Join(", ", parsed), RequirementId = reqId, RequirementText = reqText, FinalReview = finalReview,
+                BasedOnRevision = basedOn, Status = InterventionStatus.Queued, RequestedAt = DateTime.UtcNow };
+            list.Add(request);
+            while (list.Count > MaxInterventions && list.FindIndex(i => i.Status != InterventionStatus.Queued) is var old and >= 0) list.RemoveAt(old);
+            return (request, null);
+        }
+    }
+
+    // A Completed project is reopened for the corrective work of an approved change: it stops at the Execution phase (Continue runs the tasks) and returns to Completed by itself.
+    public void ReopenForChange(string changeId)
+    {
+        if (Project.Status != ProjectStatus.Completed) return;
+        (Project.Status, Project.Phase, Project.CompletedAt, Project.FinalRounds, Project.FinalFeedback, Project.Message) =
+            (ProjectStatus.Stopped, ProjectPhase.Execution, null, 0, null, $"{changeId} was approved: its corrective work is ready. Continue runs it.");
     }
 
     public IReadOnlyList<Intervention> QueuedInterventions { get { lock (Project.ExtrasGate) return [.. Project.InterventionList.Where(i => i.Status == InterventionStatus.Queued)]; } }
@@ -1032,6 +1079,9 @@ public sealed class TaskBoard
             if (authorizations.Count > 500 || authorizations.Any(a => a is null || a.Id is null || !System.Text.RegularExpressions.Regex.IsMatch(a.Id, @"^X[1-9]\d{0,5}$") || !Enum.IsDefined(a.Action) || a.TaskId is null || !System.Text.RegularExpressions.Regex.IsMatch(a.TaskId, @"^task-[1-9]\d{0,5}$") || (a.Evidence?.Length ?? 0) > 200))
                 throw Bad("the authorizations are invalid.");
             project.Interventions = [.. interventions.Select(i => { i.Text ??= ""; return i; })];
+            if (interventions.Any(i => (i.Hints?.Length ?? 0) > ChangeHints.MaxLength + 20 || (i.RequirementId?.Length ?? 0) > 10 || (i.RequirementText?.Length ?? 0) > MaxInterventionText + 20)) throw Bad("the interventions are invalid.");
+            var changes = project.Changes;
+            if (changes.Count > ChangeFlow.MaxChanges + 20 || changes.Any(c => !ChangeFlow.Valid(c)) || changes.Select(c => c.Id).Distinct().Count() != changes.Count) throw Bad("the bug reports and change requests are invalid.");
         }
         if (project.CheckpointKeep is { } keep && (keep < CheckpointStore.MinKeep || keep > CheckpointStore.MaxKeep)) throw Bad("the number of checkpoints kept is invalid.");
         if (project.StallRounds is { } stall && stall != 0 && (stall < 2 || stall > 5)) throw Bad("the no-progress limit is invalid.");
