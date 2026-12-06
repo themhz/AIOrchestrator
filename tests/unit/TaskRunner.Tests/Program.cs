@@ -3,6 +3,9 @@
 // usage and history. Fake agents only: no Codex, no network, no files. Run: dotnet run --project tests/unit/TaskRunner.Tests
 using System.Text.Json;
 
+// the app's data folder (agent contracts write their schema files next to it) is a temporary one: a test never touches the real app data
+Environment.SetEnvironmentVariable("AIORCHESTRATOR_TASKS", Path.Combine(Path.GetTempPath(), "aio-taskrunner-" + Guid.NewGuid().ToString("N")[..8], "tasks"));
+
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
 
@@ -352,6 +355,70 @@ Console.WriteLine("8. what cannot be run, and what is preserved");
     Check(Throws(() => TaskBoard.Parse(old.Replace("\"tasks\"", "\"maxReviewRounds\":9,\"tasks\""), "wf", null)) is InvalidDataException && Throws(() => TaskBoard.Parse(old.Replace("\"tasks\"", "\"reviewerAgentId\":\"x y\",\"tasks\""), "wf", null)) is InvalidDataException, "a file with an invalid round limit or reviewer is refused");
 }
 
+Console.WriteLine("11. a contract answer gets ONE correction run, then the step fails clearly (ContractStep)");
+{
+    var steps = new AgentStepRunner(new StepCallbacks(), null, null, null);
+    string Good(string summary = "done it", string file = "src/a.cs") => JsonSerializer.Serialize(new { status = "done", summary, filesChanged = new[] { file }, commands = Array.Empty<object>(),
+        decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+    var spec = new ContractSpec<DeveloperReport>(ContractKind.Developer, (a, _) => Contracts.ParseDeveloper(a));
+    var reformat = spec with { Reformat = Contracts.Unsupported };
+    var info = new StepInfo("task-1", "implement", 2);
+    (Fake Agent, List<(string Prompt, SandboxMode Sandbox, string? Schema)> Seen) Dev(Queue<string> answers, Func<string, IEnumerable<(string, int)>>? ran = null, bool hang = false)
+    {
+        var seen = new List<(string, SandboxMode, string?)>();
+        return (new Fake("Dev", _ => answers.Dequeue(), [], hang: hang, sandbox: SandboxMode.WorkspaceWrite) { Strict = true, Seen = seen, Ran = ran }, seen);
+    }
+    const string Task = "TASK-PROMPT: build the cart";
+
+    var (a1, s1) = Dev(new([Good()]));
+    var r1 = await ContractStep.RunAsync(steps, "agent-2", a1, spec, Task, info, null, null, default);
+    Check(r1.Value is { Summary: "done it" } && r1.Mismatch is null && r1.Error is null && s1.Count == 1, "a valid first answer: one run, its value");
+    Check(s1[0].Schema == SchemaFiles.PathOf(ContractKind.Developer) && s1[0].Schema is not null && s1[0].Prompt.StartsWith(Task) && s1[0].Prompt.Contains(Contracts.Instructions(ContractKind.Developer, true)),
+          "the run is given the schema file, and the prompt names the fields in one line: " + s1[0].Schema);
+
+    var (a2, s2) = Dev(new(["no json", Good()]));
+    var r2 = await ContractStep.RunAsync(steps, "agent-2", a2, spec, Task, info, null, null, default);
+    Check(r2.Value is not null && s2.Count == 2 && s2[1].Prompt.EndsWith(ContractStep.CorrectionNote(Contracts.ParseDeveloper("no json").Error!)) && s2[1].Prompt.StartsWith(Task),
+          "invalid, then valid: the correction reruns the prompt with the error appended");
+
+    var whole = "I changed src/a.cs. " + new string('w', 30_000) + " THE-END";
+    var (a3, s3) = Dev(new([whole, Good()]));
+    var r3 = await ContractStep.RunAsync(steps, "agent-2", a3, reformat, Task, info, null, null, default);
+    Check(r3.Value is not null && s3.Count == 2 && s3[0].Sandbox == SandboxMode.WorkspaceWrite && s3[1].Sandbox == SandboxMode.ReadOnly && s3[1].Schema is not null, "a reformat runs read-only (and still with the schema)");
+    Check(s3[1].Prompt.Contains(whole) && !s3[1].Prompt.Contains(Task), "its prompt holds the WHOLE previous answer (30,000+ characters, not cut) and not the task again");
+    Check(s3[1].Prompt.Contains("Do not run") && s3[1].Prompt.Contains("not-run"), "it is told to invent nothing and to do no work: " + s3[1].Prompt[^400..]);
+
+    var (a4, s4) = Dev(new([new string('x', ContractStep.MaxReformatInput + 1), Good()]));
+    var r4 = await ContractStep.RunAsync(steps, "agent-2", a4, reformat, Task, info, null, null, default);
+    Check(r4.Value is null && s4.Count == 1 && r4.Mismatch!.Contains("too long to reformat") && r4.Mismatch.Contains("never cut"), "an answer too long to reformat is not cut: no second run, a clear mismatch: " + r4.Mismatch);
+
+    var (a5, s5) = Dev(new(["I changed src/a.cs.", Good(file: "b.cs")]));
+    var r5 = await ContractStep.RunAsync(steps, "agent-2", a5, reformat, Task, info, null, null, default);
+    Check(r5.Value is null && s5.Count == 2 && r5.Mismatch!.Contains("b.cs"), "a reformat that adds a file the answer never named is a mismatch: " + r5.Mismatch);
+
+    var (a6, s6) = Dev(new(["no json", "still {not json"]));
+    var r6 = await ContractStep.RunAsync(steps, "agent-2", a6, spec, Task, info, null, null, default);
+    Check(r6.Value is null && s6.Count == 2 && r6.Mismatch == Contracts.ParseDeveloper("still {not json").Error && r6.LastOutput == "still {not json", "invalid twice: two runs, the second error and answer are returned");
+
+    var (a7, s7) = Dev(new(["no json", "no json"]));
+    var r7 = await ContractStep.RunAsync(steps, "agent-2", a7, spec, Task, info, null, null, default, _ => null);
+    Check(s7[0].Schema is null && s7[0].Prompt.Contains(Contracts.Instructions(ContractKind.Developer, false)) && r7.Mismatch is not null,
+          "without a usable schema file: no --output-schema, the compact template in the prompt, and the same strict validation");
+
+    var (a8, _) = Dev(new([Good()]), _ => [("npm test", 1), ("npm test", 0)]);
+    var r8 = await ContractStep.RunAsync(steps, "agent-2", a8, spec, Task, info, null, null, default);
+    Check(r8.Observed.Count == 2 && r8.Observed[0].ExitCode == 1 && r8.Observed[1].ExitCode == 0 && r8.Observed.All(o => o.Command == "npm test" && o.Role == "implement" && o.Round == 2),
+          "the commands the run reported are kept as observed evidence, in order, with the role and the round");
+
+    var (a9, s9) = Dev(new([Good()]), hang: true);
+    using var cts = new CancellationTokenSource(200);
+    var r9 = await ContractStep.RunAsync(steps, "agent-2", a9, spec, Task, info, null, null, cts.Token);
+    Check(r9.Cancelled && s9.Count == 1 && r9.Value is null, "a cancelled run: no correction");
+
+    var r10 = await ContractStep.RunAsync(steps, "agent-2", new Fake("Dev", _ => throw new InvalidOperationException("codex exec failed"), []), spec, Task, info, null, null, default);
+    Check(r10.Error!.Contains("codex exec failed") && r10.Mismatch is null, "a failed run is an error, not a mismatch (no correction)");
+}
+
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
 
@@ -359,9 +426,11 @@ static string Title(string prompt) { var m = System.Text.RegularExpressions.Rege
 static async Task<Exception?> Throws2(Func<Task> a) { try { await a(); return null; } catch (Exception ex) { return ex; } }
 
 // A fake agent: it never starts Codex. It logs "<name>:<task id>: <prompt>" and answers with the given function (which may throw).
-sealed class Fake(string name, Func<string, string> respond, List<string> log, bool reuse = false, bool hang = false, List<string?>? resumes = null)
-    : Agent(name, "fake instructions", null, reuseSession: reuse)
+sealed class Fake(string name, Func<string, string> respond, List<string> log, bool reuse = false, bool hang = false, List<string?>? resumes = null, SandboxMode sandbox = SandboxMode.ReadOnly)
+    : Agent(name, "fake instructions", null, reuseSession: reuse, sandbox: sandbox)
 {
+    public List<(string Prompt, SandboxMode Sandbox, string? Schema)>? Seen { get; init; }   // every run: its prompt, sandbox and --output-schema
+
     // Agent contracts: Strict = return the answer exactly (contract tests); otherwise it is made to fit the run's schema like a cooperative model
     // (tests/unit/Shared/StructuredOutput.cs). Ran = the commands this run reports executing (observed evidence: command, exit code).
     public bool Strict { get; init; }
@@ -373,7 +442,7 @@ sealed class Fake(string name, Func<string, string> respond, List<string> log, b
         foreach (var (command, exit) in Ran(prompt))
             onActivity(new ActivityEvent($"cmd-{++n}", ActivityKind.Command, command, exit == 0 ? ActivityStatus.Completed : ActivityStatus.Failed, DateTime.UtcNow.AddTicks(n), DateTime.UtcNow.AddTicks(n), null, exit));
     }
-    public override Agent AsReadOnly() => new Fake(Name, respond, log, false, hang, resumes) { Strict = Strict, Ran = Ran };
+    public override Agent AsReadOnly() => new Fake(Name, respond, log, false, hang, resumes) { Strict = Strict, Ran = Ran, Seen = Seen };
 
     public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
                                                 CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
@@ -381,6 +450,7 @@ sealed class Fake(string name, Func<string, string> respond, List<string> log, b
     {
         var task = System.Text.RegularExpressions.Regex.Match(prompt, @"Task (task-\d+)").Groups[1].Value;
         log.Add($"{Name}:{task}: {prompt}");
+        Seen?.Add((prompt, Sandbox, OutputSchema));
         resumes?.Add(resume?.Id);
         onUsage?.Invoke(new TokenUsage(10, 0, 5));
         onSession?.Invoke(Guid.NewGuid().ToString());
