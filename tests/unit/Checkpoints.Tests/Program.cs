@@ -69,6 +69,80 @@ Console.WriteLine("3. the board's checkpoint settings");
     Check(bad, "an invalid stored setting is refused on load");
 }
 
+Console.WriteLine("4. the workspace scan and the shadow Git repository");
+{
+    string Sha(string dir) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", Directory.Exists(dir)
+        ? Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal).Select(f => f[dir.Length..] + ":" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f)))) : []))));
+    void Write(string root, string rel, string text) { var f = Path.Combine(root, rel.Replace('/', '\\')); Directory.CreateDirectory(Path.GetDirectoryName(f)!); File.WriteAllText(f, text); }
+    string Tree(string root) => string.Join(",", Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Select(f => f[(root.Length + 1)..].Replace('\\', '/')).OrderBy(f => f, StringComparer.Ordinal));
+    async Task<string> Listed(string ws, string shadow, string home, string commit) => string.Join(",", (await GitCli.RunShadowAsync(ws, shadow, home, ["ls-tree", "-r", "--name-only", commit], default)).Out.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).OrderBy(x => x, StringComparer.Ordinal));
+
+    Check(ShadowRepo.Available, "git.exe is available for these tests");
+    var ws = Fresh("ws1"); var home = Fresh("home1"); var shadow = Path.Combine(home, "k.shadow");
+    Write(ws, "src/app.cs", "class A {}\r\n"); Write(ws, "README.md", "hi\n"); Write(ws, ".env", "KEY=1\n"); Write(ws, "node_modules/x/index.js", "x"); Write(ws, "secrets/id_rsa", "PRIVATE");
+    Write(ws, "docs/.gitattributes", "* export-ignore\n"); Write(ws, "docs/a.txt", "a\n");
+    Check(CheckpointPolicy.IsExcluded("secrets/id_rsa"), "(the fixture's secret is excluded)");
+    var before = Tree(ws);
+    var repo = new ShadowRepo(ws, shadow, home);
+    var c1 = await repo.CommitAsync("initial", default);
+    Check(c1.Error is null && c1.Commit is { Length: >= 40 } && c1.Files == 4, $"a commit captures the capturable files ({c1.Files}): {c1.Error}");
+    Check(Tree(ws) == before && !Directory.Exists(Path.Combine(ws, ".git")), "the workspace is untouched (no .git, no new file)");
+    var listed = await Listed(ws, shadow, home, c1.Commit!);
+    Check(listed == "README.md,docs/.gitattributes,docs/a.txt,src/app.cs", "only capturable files are in the commit; no .env, key or node_modules: " + listed);
+
+    // restore: change, add, delete; an excluded file is neither restored nor deleted
+    Write(ws, "src/app.cs", "class B {}\n"); Write(ws, "src/new.cs", "new"); File.Delete(Path.Combine(ws, "README.md")); Write(ws, ".env", "KEY=2\n");
+    var changed = await repo.ChangedSinceAsync(c1.Commit!, default);
+    Check(changed.Error is null && string.Join(",", changed.Files.Select(f => f.Status + f.Path).OrderBy(x => x, StringComparer.Ordinal)) == "Asrc/new.cs,DREADME.md,Msrc/app.cs",
+          "the changes since a checkpoint are listed (.env is not): " + string.Join(",", changed.Files.Select(f => f.Status + f.Path)));
+    var restored = await repo.RestoreAsync(c1.Commit!, default);
+    Check(restored.Error is null && restored.Result!.Complete && Tree(ws) == string.Join(",", new[] { "README.md", "docs/.gitattributes", "docs/a.txt", ".env", "node_modules/x/index.js", "secrets/id_rsa", "src/app.cs" }.OrderBy(x => x, StringComparer.Ordinal)),
+          "restore returns changed and deleted files and removes files added later: " + Tree(ws));
+    Check(File.ReadAllText(Path.Combine(ws, ".env")) == "KEY=2\n" && File.ReadAllText(Path.Combine(ws, "secrets", "id_rsa")) == "PRIVATE" && File.ReadAllText(Path.Combine(ws, "node_modules", "x", "index.js")) == "x", "excluded files are never restored over and never deleted");
+    Check(File.ReadAllBytes(Path.Combine(ws, "src", "app.cs")).SequenceEqual("class A {}\r\n"u8.ToArray()) && File.Exists(Path.Combine(ws, "docs", "a.txt")), "bytes come back exactly (CRLF kept) and a .gitattributes with export-ignore changes nothing");
+
+    // a workspace that is already a Git repository with a hook and its own core.hooksPath
+    var ws2 = Fresh("ws2"); var home2 = Fresh("home2");
+    foreach (var gitArgs in new[] { "init -q", "config core.hooksPath .githooks", "config user.name t", "config user.email t@t" })
+    { var psi = new System.Diagnostics.ProcessStartInfo("git", gitArgs) { WorkingDirectory = ws2, CreateNoWindow = true, UseShellExecute = false }; System.Diagnostics.Process.Start(psi)!.WaitForExit(); }
+    Write(ws2, ".githooks/pre-commit", "#!/bin/sh\necho ran > ../hook-ran.txt\n"); Write(ws2, ".githooks/post-checkout", "#!/bin/sh\necho ran > ../hook-ran.txt\n"); Write(ws2, "a.txt", "1");
+    var gitBefore = Sha(Path.Combine(ws2, ".git"));
+    var repo2 = new ShadowRepo(ws2, Path.Combine(home2, "k.shadow"), home2);
+    var d1 = await repo2.CommitAsync("one", default);
+    Write(ws2, "a.txt", "2"); var d2 = await repo2.CommitAsync("two", default);
+    var rr = await repo2.RestoreAsync(d1.Commit!, default);
+    Check(d1.Error is null && d2.Error is null && rr.Error is null && File.ReadAllText(Path.Combine(ws2, "a.txt")) == "1", $"commit, commit and restore work in a workspace that is a Git repository: {d1.Error}{d2.Error}{rr.Error}");
+    Check(Sha(Path.Combine(ws2, ".git")) == gitBefore, "the workspace's own .git is byte-identical afterwards");
+    Check(!File.Exists(Path.Combine(ws2, "hook-ran.txt")) && !File.Exists(Path.Combine(Path.GetDirectoryName(ws2)!, "hook-ran.txt")), "no hook of the workspace ran");
+    Check(!(await Listed(ws2, Path.Combine(home2, "k.shadow"), home2, d1.Commit!)).Contains(".git/"), "nothing of the workspace's .git is in the shadow");
+
+    // the scan: links, repositories of their own, large files, a workspace with too many files
+    var ws3 = Fresh("ws3");
+    Write(ws3, "ok.txt", "1"); Write(ws3, "sub/repo/.git/HEAD", "ref"); Write(ws3, "sub/repo/code.cs", "x"); File.WriteAllBytes(Path.Combine(ws3, "big.bin"), new byte[WorkspaceScan.MaxFileBytes + 1]);
+    var outside = Fresh("outside"); Write(outside, "secret.txt", "s");
+    var mk = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd", $"/c mklink /J \"{Path.Combine(ws3, "link")}\" \"{outside}\"") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true })!; mk.WaitForExit();
+    var scan = WorkspaceScan.Run(ws3);
+    Check(scan.Error is null && string.Join(",", scan.Files) == "ok.txt", "the scan lists only ok.txt: " + string.Join(",", scan.Files));
+    Check(scan.Skipped.Any(x => x.Contains("big.bin")) && scan.Skipped.Any(x => x.Contains("repository of its own")) && (!Directory.Exists(Path.Combine(ws3, "link")) || scan.Skipped.Any(x => x.Contains("link"))), "what it left out is listed with the reason: " + string.Join(" | ", scan.Skipped));
+    var restoreBig = RestoreWriter.Apply(ws3, null, [("link/evil.txt", () => [1, 2, 3])]);
+    Check(!File.Exists(Path.Combine(outside, "evil.txt")) && restoreBig.Failed.Count == 1, "a restore never writes through a link out of the workspace: " + string.Join(";", restoreBig.Failed));
+    var ws4 = Fresh("ws4"); for (var i = 0; i <= WorkspaceScan.MaxFiles; i++) File.WriteAllText(Path.Combine(ws4, $"f{i}.txt"), "");
+    Check(WorkspaceScan.Run(ws4).Error is { } tooMany && tooMany.Contains("20,000"), "too many files: refused with the reason, never a partial scan");
+    var ws5 = Fresh("ws5"); Directory.CreateDirectory(Path.Combine(ws5, "node_modules")); for (var i = 0; i < 3000; i++) File.WriteAllText(Path.Combine(ws5, "node_modules", $"m{i}.js"), ""); Write(ws5, "a.cs", "x");
+    var sw = System.Diagnostics.Stopwatch.StartNew(); var scan5 = WorkspaceScan.Run(ws5); sw.Stop();
+    Check(string.Join(",", scan5.Files) == "a.cs" && sw.ElapsedMilliseconds < 500, $"a node_modules folder is never entered ({sw.ElapsedMilliseconds} ms)");
+
+    // the shadow's place is validated like a worktree path
+    var home6 = Fresh("home6");
+    Check((await new ShadowRepo(ws, Path.Combine(ws, "inside.shadow"), ws).EnsureAsync(default)) is not null, "a shadow inside the workspace is refused");
+    Check((await new ShadowRepo(ws, Path.Combine(home6, "sub", "k.shadow"), home6).EnsureAsync(default)) is not null, "a shadow that is not directly inside its home is refused");
+    Check((await new ShadowRepo(ws, Path.Combine(home6, "k.git"), home6).EnsureAsync(default)) is not null, "a folder not named .shadow is refused");
+    var target = Fresh("elsewhere");
+    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd", $"/c mklink /J \"{Path.Combine(home6, "l.shadow")}\" \"{target}\"") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true })!.WaitForExit();
+    Check((await new ShadowRepo(ws, Path.Combine(home6, "l.shadow"), home6).EnsureAsync(default)) is not null && !File.Exists(Path.Combine(target, "HEAD")), "a shadow that is a link is refused (nothing is created through it)");
+    Check((await repo.ChangedSinceAsync("--output=x", default)).Error is not null && (await repo.RestoreAsync("HEAD; rm", default)).Error is not null, "a commit id that is not a hash is refused (no option injection)");
+}
+
 try { Directory.Delete(temp, true); } catch (Exception) { /* the temp folder is left */ }
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
