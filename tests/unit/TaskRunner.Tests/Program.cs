@@ -396,6 +396,12 @@ Console.WriteLine("11. a contract answer gets ONE correction run, then the step 
     var r5 = await ContractStep.RunAsync(steps, "agent-2", a5, reformat, Task, info, null, null, default);
     Check(r5.Value is null && s5.Count == 2 && r5.Mismatch!.Contains("b.cs"), "a reformat that adds a file the answer never named is a mismatch: " + r5.Mismatch);
 
+    var claimsPass = JsonSerializer.Serialize(new { status = "done", summary = "done it", filesChanged = new[] { "src/a.cs" }, commands = new[] { new { command = "npm test", outcome = "passed", note = "" } },
+        decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+    var (a11, _) = Dev(new(["I changed src/a.cs.", claimsPass]), ran: p => p.Contains("Your previous answer:") ? [("npm test", 0)] : []);
+    var r11 = await ContractStep.RunAsync(steps, "agent-2", a11, reformat, Task, info, null, null, default);
+    Check(r11.Value is null && r11.Mismatch!.Contains("npm test"), "a command only the reformat run executed does not support what the corrected answer claims: " + r11.Mismatch);
+
     var (a6, s6) = Dev(new(["no json", "still {not json"]));
     var r6 = await ContractStep.RunAsync(steps, "agent-2", a6, spec, Task, info, null, null, default);
     Check(r6.Value is null && s6.Count == 2 && r6.Mismatch == Contracts.ParseDeveloper("still {not json").Error && r6.LastOutput == "still {not json", "invalid twice: two runs, the second error and answer are returned");
@@ -522,6 +528,16 @@ Console.WriteLine("12. the Project Manager covers every mandatory requirement, o
     Console.WriteLine("    a corrective plan covers what the final review found");
     var fix = new PlanContext(blueprint, new HashSet<string> { "R2" });
     Check(ApplyC(NewBoard(), PC([TC("f", "Fix payments", ["R2"])]), fix).Ok && !ApplyC(NewBoard(), PC([TC("f", "Fix login", ["R1"])]), fix).Ok, "a corrective plan must cover the requirements the final review named");
+    var dup = NewBoard();
+    var earlier = ApplyC(dup, PC([TC("p", "Fix payments", ["R2"])]), fix).Created[0];
+    earlier.State = TaskState.Completed;
+    var again = ApplyC(dup, PC([TC("f", "Fix payments", ["R2"])]), fix);
+    Check(!again.Ok && again.Errors.Any(e => e.Contains("R2") && e.Contains(earlier.Id)), "a duplicate of a Completed task covers nothing again (its work was found lacking): " + string.Join(" | ", again.Errors));
+    var open = NewBoard();
+    ApplyC(open, PC([TC("p", "Fix payments", ["R2"])]), fix).Created[0].State = TaskState.Pending;
+    Check(ApplyC(open, PC([TC("f", "Fix payments", ["R2"])]), fix).Ok, "a duplicate of a task still to run covers it (that task will build it)");
+    Check(ApplyC(NewBoard(), PC([TC("f", "Fix payments", ["R2"])]), new PlanContext(blueprint, new HashSet<string> { "R2", "R7" })).Ok,
+          "a requirement to cover that is no longer in the Requirements (edited since the final review) is not demanded");
 
     var prompt = ProjectManager.BuildPrompt("Users log in", "Architect", "PLAN", [("agent-2", "Dev", "builds")], "agent-3", [], context: ctx);
     Check(prompt.Contains("[R1] Users log in") && prompt.Contains("[R2] Users pay") && prompt.Contains("C1: Payments") && !prompt.Contains("charges cards") && prompt.Contains("Mandatory requirements: R1, R2, R3"), "the prompt lists the requirements and components (by name: the plan describes them) with their IDs, and the mandatory ones");

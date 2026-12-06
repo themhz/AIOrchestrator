@@ -86,11 +86,12 @@ public static class ContractStep
             if (first.Output.Length > MaxReformatInput)
                 return new(null, null, false, $"the answer is too long to reformat ({first.Output.Length:N0} characters, at most {MaxReformatInput:N0}): it is never cut. {errors}", first.Output, observed);
             var previous = first.Output;
+            var before = observed.ToList();   // what the reformat run itself executes supports nothing it claims (it must do no work)
             second = await Once(agent.AsReadOnly(), ReformatPrompt(previous, errors, [.. observed], instructions), output =>
             {
                 var (v, error) = spec.Parse(output, observed);
                 if (v is null) return (null, error);
-                var unsupported = check(v, previous, observed);
+                var unsupported = check(v, previous, before);
                 return unsupported.Count == 0 ? (v, null) : (null, "the corrected answer states what the previous one did not: " + string.Join("; ", unsupported) + ".");
             }, null, correction: true);
         }

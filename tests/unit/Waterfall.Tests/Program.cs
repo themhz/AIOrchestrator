@@ -282,7 +282,7 @@ try
         (board.Project.Plan, board.Project.PlanningDone, board.Project.Phase) = ("OLD PLAN", true, ProjectPhase.Execution);   // a project of the previous version, half done
         var r = await Run(dir);
         var m = store.Load("flow", folder);
-        Check(r.Status == ProjectStatus.Completed && m.Blueprint.Single().Id == "R1" && Last(m, "plan") is { Status: MemoryStatus.Approved, Text: "OLD PLAN" } && Last(m, "done:task-1") is { Status: MemoryStatus.Verified },
+        Check(r.Status == ProjectStatus.Completed && m.Blueprint.Single().Id == "R1" && Last(m, "plan") is { Status: MemoryStatus.Approved, Text: "OLD PLAN" } && Last(m, "done:task-1") is { Status: MemoryStatus.Assumed, Text: "task-1 completed (no Reviewer approval recorded): Old step" },
               "an old project gets its memory on its first run: R1, its (approved) plan, its completed task");
 
         Reset();

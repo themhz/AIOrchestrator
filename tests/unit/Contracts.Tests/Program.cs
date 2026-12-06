@@ -114,6 +114,14 @@ Console.WriteLine("5. observed evidence");
     Check(!Contracts.MatchesTest("npm test -- -u", "npm test"), "a command that runs less does not match");
     Check(!Contracts.MatchesTest("npm test", "npm testing"), "a longer word does not match");
     Check(!Contracts.MatchesTest("", "npm test"), "an empty test matches nothing");
+    Check(!Contracts.MatchesTest("npm test", "echo \"npm test\"") && !Contracts.MatchesTest("npm test", "echo npm test"), "a command that only prints the test does not run it");
+    Check(!Contracts.MatchesTest("npm test", "npm test || true") && !Contracts.MatchesTest("npm test", "npm test; exit 0") && !Contracts.MatchesTest("npm test", "npm test | tee log")
+          && !Contracts.MatchesTest("npm test", "bash -lc 'npm test || true'"), "a command whose exit code is not the test's does not count");
+    Check(!Contracts.MatchesTest("npm test", "npm test:unit"), "another script does not match");
+    Check(Contracts.MatchesTest("npm test", "cd app && npm test") && Contracts.MatchesTest("npm test", "bash -lc 'cd app && npm test'") && Contracts.MatchesTest("npm test", "npm test -- --watch=false")
+          && Contracts.MatchesTest("npm test", "cmd /c npm test"), "a test run after cd, through a shell, or with more arguments matches");
+    Check(Contracts.ParseReview(Review(true), criteria, tests, [Ran("npm test", 1, 1), Ran("npm test || true", 0, 2)]).Error is { } masked && masked.Contains("observed failing"),
+          "a masked exit code never turns an observed failure into a pass");
     var failed = Contracts.ParseReview(Review(true), criteria, tests, [Ran("bash -lc 'npm test'", 1, 1)]);
     Check(failed.Error is { } f && f.Contains("T1 (npm test) was observed failing (exit 1)"), "a reported pass contradicted by an observed failure: " + failed.Error);
     Check(Contracts.ParseReview(Review(true), criteria, tests, [Ran("npm test", 1, 1), Ran("npm test", 0, 2)]).Error is null, "failed, then passed: the latest result counts");
@@ -133,6 +141,9 @@ Console.WriteLine("6. a reformat invents nothing");
     Check(listed.Count == 2 && listed.Any(x => x.Contains("b.cs")) && listed.Any(x => x.Contains("dotnet test")), "an invented file and command are listed: " + string.Join("; ", listed));
     var notRun = Developer(); notRun["commands"] = new[] { new { command = "dotnet test", outcome = "not-run", note = "" } };
     Check(Contracts.Unsupported(Contracts.ParseDeveloper(J(notRun)).Value!, "src/cart.ts", none).Count == 0, "a command reported not-run claims nothing");
+    Check(Contracts.Unsupported(report, "I changed src/cart.ts and npm test passed.", [Ran("npm test", 1, 1)]) is [var against] && against.Contains("observed failing"),
+          "a reported outcome the app observed otherwise is unsupported: " + string.Join("; ", Contracts.Unsupported(report, "I changed src/cart.ts and npm test passed.", [Ran("npm test", 1, 1)])));
+    Check(Contracts.Unsupported(report, "I changed src/cart.ts.", [Ran("echo npm test", 0, 1)]).Count == 1, "a command that only names the test does not support it");
 }
 
 Console.WriteLine("7. the final review");

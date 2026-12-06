@@ -377,17 +377,22 @@ public static class ProjectManager
                 else if (reason.Length > Contracts.MaxName) Err($"deferred: the reason for {d.Requirement} is longer than {Contracts.MaxName} characters.");
                 else if (deferrals.All(x => x.Requirement != d.Requirement)) deferrals.Add(new Deferral { Requirement = d.Requirement!, Reason = reason });
             }
-            var covered = plan.Where(p => !dropped.ContainsKey(p.Key)).SelectMany(p => p.Requirements).Select(r => r.Trim()).ToHashSet();
+            // a duplicate of a Completed task covers nothing again: that task's work is done (or, in a corrective plan, was found lacking)
+            string? DoneTwin(PlannedTask p) => canonical.TryGetValue(p.Key, out var c) && board.Get(c) is { State: TaskState.Completed } t ? t.Id : null;
+            var covered = plan.Where(p => !dropped.ContainsKey(p.Key) && DoneTwin(p) is null).SelectMany(p => p.Requirements).Select(r => r.Trim()).ToHashSet();
             // the project keeps the earlier deferrals this plan neither covers nor defers again (see the end): together at most MaxList
             var named = plan.SelectMany(p => p.Requirements).Select(r => r.Trim()).ToHashSet();
             var stillDeferred = board.Project.Deferred.Count(d => !named.Contains(d.Requirement) && deferrals.All(x => x.Requirement != d.Requirement));
             if (stillDeferred + deferrals.Count > Contracts.MaxList)
                 Err($"deferred: with the {stillDeferred} earlier deferral(s) the project would have more than {Contracts.MaxList}: cover some of them with tasks.");
-            foreach (var id in context.MustCover.OrderBy(id => id.Length).ThenBy(id => id, StringComparer.Ordinal))
+            // (a requirement no longer in the Requirements - edited since the final review named it - is not demanded)
+            foreach (var id in context.MustCover.Where(requirementIds.Contains).OrderBy(id => id.Length).ThenBy(id => id, StringComparer.Ordinal))
                 if (!covered.Contains(id) && deferrals.All(d => d.Requirement != id))
                 {
                     var text = context.Blueprint.FirstOrDefault(i => i.Id == id)?.Text ?? "";
-                    Err($"{id} ({(text.Length > 80 ? text[..80] + "…" : text)}) is covered by no task and not deferred: put {id} in the requirements of a task, or defer it with a reason.");
+                    var twin = plan.Where(p => !dropped.ContainsKey(p.Key) && p.Requirements.Any(r => r.Trim() == id)).Select(DoneTwin).FirstOrDefault(t => t is not null);
+                    Err($"{id} ({(text.Length > 80 ? text[..80] + "…" : text)}) is covered by no task and not deferred: put {id} in the requirements of a task, or defer it with a reason."
+                        + (twin is null ? "" : $" (The task that names it has the title of {twin}, which is Completed: it would not run again - give the new task its own title.)"));
                 }
         }
         if (!outcome.Ok) return outcome;

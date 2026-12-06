@@ -315,15 +315,23 @@ public static partial class Contracts
     }
 
     // What a reformatted report states that the previous answer did not (a file, or a command it says passed or failed), unless the app
-    // observed that command: a correction may change the FORM, never add facts.
+    // observed that command: a correction may change the FORM, never add facts. An observed command's outcome is the app's: a report that
+    // says otherwise is unsupported. (observed = the commands of the runs before the correction: ContractStep.)
     public static IReadOnlyList<string> Unsupported(DeveloperReport r, string previousAnswer, IReadOnlyList<CommandEvidence> observed)
     {
         var previous = Plain(previousAnswer);
         var list = new List<string>();
         foreach (var f in r.FilesChanged) if (!previous.Contains(Plain(f))) list.Add($"the file {f} is not in your previous answer");
         foreach (var c in r.Commands.Where(c => c.Outcome is "passed" or "failed"))
-            if (!previous.Contains(Plain(c.Command)) && !observed.Any(o => Plain(o.Command).Contains(Plain(c.Command))))
+        {
+            if (LatestFor(new TaskCheck { Text = c.Command }, observed) is { } seen)
+            {
+                if ((seen.ExitCode == 0) != (c.Outcome == "passed"))
+                    list.Add($"the command {c.Command} is reported {c.Outcome}, but it was observed {(seen.ExitCode == 0 ? "passing" : $"failing (exit {seen.ExitCode})")}");
+            }
+            else if (!previous.Contains(Plain(c.Command)))
                 list.Add($"the command {c.Command} is neither in your previous answer nor among the observed commands");
+        }
         return list;
     }
 
@@ -398,13 +406,21 @@ public static partial class Contracts
         return contradictions.Count == 0 ? (report, null) : (null, "the assessment contradicts itself: " + string.Join("; ", contradictions) + ".");
     }
 
-    // A required test matches an observed command that contains it as whole words (case and whitespace aside).
+    // A required test matches an observed command that RUNS it, so that the command's exit code is the test's (case and whitespace aside):
+    // the test starts a command - the line itself, after && or ;, or after a shell's -c / -lc / -Command / /c - and ends at a word boundary
+    // (more arguments may follow), and nothing after it can replace its exit code (no |, || or ;). "echo npm test", "npm test || true",
+    // "npm test | tee log" and "npm test:unit" do not run "npm test".
     public static bool MatchesTest(string test, string command)
     {
         var t = Spaces().Replace(test.ToLowerInvariant(), " ").Trim();
         if (t.Length == 0) return false;
         var c = Spaces().Replace(command.ToLowerInvariant(), " ");
-        return Regex.IsMatch(c, $@"(?<![\w-]){Regex.Escape(t)}(?![\w-])");
+        foreach (Match m in Regex.Matches(c, $@"(?:^\s*|(?:&&|;)\s*|(?:^|\s)(?:-c|-lc|-command|/c)\s+[""']?\s*){Regex.Escape(t)}(?=$|[\s""'])"))
+        {
+            var rest = c[(m.Index + m.Length)..];
+            if (!rest.Contains('|') && !rest.Contains(';')) return true;
+        }
+        return false;
     }
 
     // The latest observed command that runs this test (by time; the later one on a tie), or null.

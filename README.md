@@ -143,7 +143,10 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   completes only on a valid, consistent approval - every criterion met, every required test passed and none observed failing - also in
   Economy mode. The commands the app saw Codex run, with their exit codes, are kept as the task's evidence, apart from what the agents
   report: the card shows each test as "passed (observed: exit 0)" or "(reported only)", never a report as an observation, and the
-  Reviewer is told not to run again a required test the app saw pass in the round. An answer that does not match gets ONE correction run with all the errors (for a Developer a read-only reformat of its
+  Reviewer is told not to run again a required test the app saw pass in the round. A command counts for a test only when it runs it and
+  its exit code is the test's (`echo npm test`, `npm test || true`, `npm test | tee log` and `npm test:unit` do not count for `npm test`).
+  In the project memory only a task the Reviewer approved is a Verified completion; one completed by hand or with its review left to
+  the final review is Assumed and says so. An answer that does not match gets ONE correction run with all the errors (for a Developer a read-only reformat of its
   whole answer that may invent nothing and does no work); after that the step fails clearly: a contradictory approval sends the task back,
   an invalid one blocks it. Manual task runs (Run tasks) are unchanged.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**

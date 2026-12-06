@@ -398,7 +398,13 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
                     if (p.Architecture is { } json && p.ArchitectId is { } architect)
                     {
                         var ids = active.Values.Where(i => i.Kind == BlueprintKind.Requirement).Select(i => i.Id).ToHashSet();
-                        if (Contracts.ParseArchitect(json, ids).Value is { } contract && CommitArchitecture(contract, $"{architect}/architect") is null) changed = true;
+                        if (Contracts.ParseArchitect(json, ids).Value is { } contract)
+                        {
+                            // the plan entry is recorded; items the blueprint refuses are reported (the director's MemoryProblem), never dropped in silence
+                            if (CommitArchitecture(contract, $"{architect}/architect") is { } refused)
+                                throw new InvalidOperationException("the Architect's components could not be recorded in the blueprint: " + refused);
+                            changed = true;
+                        }
                     }
                 }
                 if (executing && plan.Status == MemoryStatus.Proposed) Mark(plan, MemoryStatus.Approved, "user");
@@ -429,8 +435,15 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
                 var holding = board.Tasks.Where(t => t.State == state).ToList();
                 foreach (var t in holding)
                     if (Latest(prefix + TaskKey(t)) is not { Status: not MemoryStatus.Outdated })
-                        Add(state == TaskState.Completed ? MemoryLayer.Task : MemoryLayer.Knowledge, MemoryStatus.Verified,
-                            state == TaskState.Completed ? $"{t.Id} completed (approved by the Reviewer): {t.Title}" : $"{t.Id} is Blocked: {t.Note ?? "no reason given."}", prefix + TaskKey(t), t.Id);
+                    {
+                        // a completion is Verified only with the Reviewer's approval; completed by hand, or with its review left to the final
+                        // review, it is Assumed and says so
+                        var (status, text) = state != TaskState.Completed ? (MemoryStatus.Verified, $"{t.Id} is Blocked: {t.Note ?? "no reason given."}")
+                            : t.ReviewApproved ? (MemoryStatus.Verified, $"{t.Id} completed (approved by the Reviewer): {t.Title}")
+                            : t.ReviewDeferred ? (MemoryStatus.Assumed, $"{t.Id} completed (its review is left to the final review): {t.Title}")
+                            : (MemoryStatus.Assumed, $"{t.Id} completed (no Reviewer approval recorded): {t.Title}");
+                        Add(state == TaskState.Completed ? MemoryLayer.Task : MemoryLayer.Knowledge, status, text, prefix + TaskKey(t), t.Id);
+                    }
                 var current = holding.Select(t => prefix + TaskKey(t)).ToHashSet();
                 foreach (var e in entries.Where(e => e.Key.StartsWith(prefix, StringComparison.Ordinal) && e.Status != MemoryStatus.Outdated && !current.Contains(e.Key)).ToList())
                     Mark(e, MemoryStatus.Outdated, "app");

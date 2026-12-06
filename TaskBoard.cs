@@ -99,6 +99,7 @@ public sealed class TaskItem
     // Token economy (see ExecutionProfiles.cs)
     public TaskComplexity Complexity { get; set; } = TaskComplexity.Normal;   // set by the Project Manager (or by hand): chooses the reasoning effort in a project
     public bool ReviewDeferred { get; set; }                       // its own review was left to the project's final review (Economy, simple tasks)
+    public bool ReviewApproved { get; set; }                       // the Reviewer approved it (not set by hand): only this makes a completed task Verified in the memory
     public TaskCost? Cost { get; set; }                            // tokens and estimated cost of every agent run of this task (implementation and review)
     // Agent contracts (Phase 2). Stable IDs: AC1.. for the acceptance criteria (an unchanged criterion keeps its ID when the task is edited; a new
     // or changed one gets the next, never reused) and T1.. for the required tests the Project Manager gave.
@@ -280,7 +281,7 @@ public sealed class TaskBoard
     // A task the person moves back to Pending starts over: a new round 0, so the evidence and test results of the earlier attempt go
     // (otherwise its observed commands would count as the new round's).
     private static void StartOver(TaskItem task) =>
-        (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults) = (0, null, TaskIntegration.None, [], []);
+        (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults, task.ReviewApproved) = (0, null, TaskIntegration.None, [], [], false);
 
     private const string ProposedByHand = "Only a project's plan proposes tasks.", AwaitsApproval = "It is part of a plan that waits for your approval in Project.";
 
@@ -488,7 +489,7 @@ public sealed class TaskBoard
     public void ApproveForIntegration(string id)
     {
         var t = InState(id, TaskState.InReview);
-        (t.Integration, t.Note, t.UpdatedAt) = (TaskIntegration.Approved, null, DateTime.UtcNow);
+        (t.Integration, t.Note, t.ReviewApproved, t.UpdatedAt) = (TaskIntegration.Approved, null, true, DateTime.UtcNow);
     }
 
     // The merge succeeded: only now is the task Completed.
@@ -523,7 +524,7 @@ public sealed class TaskBoard
     public void Approve(string id)
     {
         var t = InState(id, TaskState.InReview);
-        (t.State, t.Note, t.UpdatedAt) = (TaskState.Completed, null, DateTime.UtcNow);
+        (t.State, t.Note, t.ReviewApproved, t.UpdatedAt) = (TaskState.Completed, null, true, DateTime.UtcNow);
     }
 
     // The reviewer sent the task back. It returns to the agent with the feedback, until the round limit: then it is blocked.

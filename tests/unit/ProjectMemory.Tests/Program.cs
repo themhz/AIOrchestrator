@@ -228,10 +228,12 @@ try
     Console.WriteLine("13. tasks");
     {
         var (b, m) = (NewBoard(), new ProjectMemory("wf", null));
-        b.Get("task-1")!.State = TaskState.Completed;
+        b.Start("task-1"); b.Submit("task-1", "done"); b.Approve("task-1");
         m.Observe(b);
-        Check(ByKey(m, "done:task-1") is { Layer: MemoryLayer.Task, Status: MemoryStatus.Verified, TaskId: "task-1", Text: "task-1 completed (approved by the Reviewer): Catalog page" }, "a Completed task is a Verified task entry");
-        b.Get("task-1")!.State = TaskState.Pending;
+        Check(ByKey(m, "done:task-1") is { Layer: MemoryLayer.Task, Status: MemoryStatus.Verified, TaskId: "task-1", Text: "task-1 completed (approved by the Reviewer): Catalog page" }, "a task the Reviewer approved is a Verified task entry");
+        b.SetState("task-1", TaskState.Pending);
+        Check(!b.Get("task-1")!.ReviewApproved, "a task started over loses its approval");
+        b.Get("task-1")!.ReviewApproved = true;
         m.Observe(b);
         Check(ByKey(m, "done:task-1") is { Status: MemoryStatus.Outdated }, "un-completed task: its entry is Outdated");
         b.Get("task-1")!.State = TaskState.Completed;
@@ -245,6 +247,15 @@ try
         b.Get("task-2")!.State = TaskState.Pending;
         m.Observe(b);
         Check(ByKey(m, "blocked:task-2") is { Status: MemoryStatus.Outdated }, "back to Pending: the issue is Outdated");
+
+        // no Reviewer approval: never Verified, and the text claims none
+        var (hb, hm) = (NewBoard(), new ProjectMemory("wf", null));
+        hb.SetState("task-1", TaskState.Completed);
+        hb.Start("task-2"); hb.Submit("task-2", "done"); hb.DeferReview("task-2", integrate: false);
+        hm.Observe(hb);
+        Check(ByKey(hm, "done:task-1") is { Status: MemoryStatus.Assumed, Text: "task-1 completed (no Reviewer approval recorded): Catalog page" }
+              && ByKey(hm, "done:task-2") is { Status: MemoryStatus.Assumed, Text: "task-2 completed (its review is left to the final review): Checkout" },
+              "a task completed by hand, or with its review deferred, is Assumed: " + string.Join(" | ", hm.Entries.Select(e => e.Status + " " + e.Text)));
     }
 
     Console.WriteLine("14. idempotent, and the project's own facts");
@@ -299,10 +310,10 @@ try
     Console.WriteLine("19. a task's entries belong to that task, not to its number");
     {
         var (b, m) = (NewBoard(), new ProjectMemory("wf", null));
-        (b.Get("task-1")!.State, b.Get("task-1")!.CreatedAt) = (TaskState.Completed, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        (b.Get("task-1")!.State, b.Get("task-1")!.CreatedAt, b.Get("task-1")!.ReviewApproved) = (TaskState.Completed, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc), true);
         m.Observe(b);
         var again = NewBoard();                                   // the board was deleted and made again: task-1 is another task
-        (again.Get("task-1")!.State, again.Get("task-1")!.CreatedAt, again.Get("task-1")!.Title) = (TaskState.Completed, new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc), "Login");
+        (again.Get("task-1")!.State, again.Get("task-1")!.CreatedAt, again.Get("task-1")!.Title, again.Get("task-1")!.ReviewApproved) = (TaskState.Completed, new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc), "Login", true);
         m.Observe(again);
         var entries = m.Entries.Where(e => Is(e, "done:task-1")).ToList();
         Check(entries.Count == 2 && entries[0].Status == MemoryStatus.Outdated && entries[1] is { Status: MemoryStatus.Verified } && entries[1].Text.EndsWith("Login"),
@@ -392,6 +403,16 @@ try
         (b2.Project.Architecture, b2.Project.Plan, b2.Project.Phase, b2.Project.Status) = (Contracts.ToJson(Arch("Basket")), Contracts.Render(Arch("Basket")), ProjectPhase.PlanApproval, ProjectStatus.AwaitingApproval);
         m2.Observe(b2);
         Check(Item(m2, "C2") is { Text: "Basket: holds items", Status: MemoryStatus.Proposed } && Item(m2, "C1") is null, "the next plan's items get new IDs");
+
+        // a contract on the board that the blueprint cannot record (a file changed by hand) is reported, never dropped in silence
+        var (bw, mw) = (NewBoard(), new ProjectMemory("wf", null));
+        mw.SyncRequirements("- Build the shop\n- Pay", "user");
+        var wide = Arch() with { Interfaces = [new ArchInterface("CartApi", [.. Enumerable.Range(0, 5).Select(i => $"P{i}" + new string('p', 250))], new string('d', 3000))] };
+        (bw.Project.Status, bw.Project.Phase, bw.Project.ArchitectId, bw.Project.Architecture, bw.Project.Plan) = (ProjectStatus.AwaitingApproval, ProjectPhase.PlanApproval, "agent-1", Contracts.ToJson(wide), Contracts.Render(wide));
+        Exception? refused = null;
+        try { mw.Observe(bw); } catch (Exception ex) { refused = ex; }
+        Check(refused is InvalidOperationException && refused.Message.Contains("4000") && ByKey(mw, "plan") is { Status: MemoryStatus.Proposed },
+              "the Architect's items that cannot be recorded are reported (the plan entry is kept): " + refused?.Message);
 
         // the rules hold at runtime
         Check(m2.Commit("app", ProjectMemory.ApprovedReason, [new() { Op = ChangeOp.Update, Kind = BlueprintKind.Component, Id = "C2", Text = "Basket: holds items", Status = MemoryStatus.Approved }]) is not null
