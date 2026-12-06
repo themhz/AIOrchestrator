@@ -672,6 +672,38 @@ try
         board.SetIsolation(false, 1);
         Check(!refused.Ok && refused.Message!.Contains("Parallel"), "a Parallel (worktree) project: restore refused with the reason");
     }
+
+    Console.WriteLine("Phase 4. test evidence: stored at the approval, reused only while it holds");
+    {
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp6")); var folder6 = NewFolder();
+        var gitTest = PlanT(("a", "Cart", ["adds items"], ["git --version"], "normal"));
+        var devRuns = 0;
+        string DevFiles(string p) => JsonSerializer.Serialize(new { status = "done", summary = "built", filesChanged = new[] { "task-1.txt" }, commands = Array.Empty<object>(), decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+        var (dir, board, folder) = await Approved(Team(pm: _ => gitTest, dev: DevFiles, devRan: _ => devRuns++ == 0 ? [("git --version", 0)] : [], review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true, checkpoints: store, folder: folder6));
+        var r = await Run(dir);
+        var ev = new TestEvidence(store.EvidencePath("flow", folder), folder);
+        Check(r.Status == ProjectStatus.Completed && ev.Load() is [{ TaskId: "task-1", TestId: "T1" }] && ev.Load()[0].Files.ContainsKey("task-1.txt"), "an approved task's observed, passed test is stored with its fingerprint");
+        var first = calls.First(c => c.Agent == "Reviewer" && c.Task == "task-1").Prompt;
+        Check(first.Contains("was observed passing in this round: do not run it again") && !first.Contains("passed earlier"), "(the first review had no earlier evidence)");
+
+        // the task is moved back to Pending by the person; nothing it depended on changed: the Reviewer is told the test passed earlier
+        Reset();
+        board.Project.Status = ProjectStatus.Stopped; board.Project.Phase = ProjectPhase.Execution;
+        Check(board.SetState("task-1", TaskState.Pending) is null, "(task-1 moved back to Pending)");
+        board.ResumeProject();
+        var again = await dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("flow", "Build the shop"), new AgentSessions(), null, CancellationToken.None);
+        var reviewAgain = calls.FirstOrDefault(c => c.Agent == "Reviewer" && c.Task == "task-1")?.Prompt ?? "";
+        var observed = board.Get("task-1")!.TestResults;
+        Check(again.Status == ProjectStatus.Completed && reviewAgain.Contains("T1 passed earlier (E1: git --version, exit 0)") && reviewAgain.Contains("do not run it again"), "reused: the Reviewer is told T1 passed earlier and nothing it depended on changed");
+
+        // a covered file changed: not reused
+        Reset();
+        File.WriteAllText(Path.Combine(folder, "task-1.txt"), "edited by hand");
+        Check(!(await Task.FromResult(ev.Reusable(board.Get("task-1")!))).ContainsKey("T1"), "after a change of a covered file the evidence is stale and not offered");
+        var status = ev.Status();
+        Check(status.Count == 1 && !status[0].Valid && status[0].Why!.Contains("task-1.txt"), "the panel's status says why: " + status[0].Why);
+    }
 }
 finally
 {

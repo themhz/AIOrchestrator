@@ -38,7 +38,7 @@ public sealed partial class CheckpointService
         var expected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var t in board.Tasks.Where(t => t.State != TaskState.Completed))
             foreach (var f in t.Files.Concat(t.Report?.FilesChanged ?? []))
-                if (CheckpointPolicy.SafeRelative(f.TrimStart('.', '/', '\\')) is { } rel) expected.Add(rel);
+                if (CheckpointPolicy.Listed(f) is { } rel) expected.Add(rel);
         return (null, all, [.. all.Where(f => !expected.Contains(f.Path))]);
     }
 

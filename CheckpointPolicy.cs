@@ -40,6 +40,14 @@ public static class CheckpointPolicy
         return string.Join('/', parts);
     }
 
+    // A path as a plan or a report lists it ("./src/a.cs", "src\a.cs", ".env"): only a leading ./ is dropped, never the dot of a dotfile. Null when it is not safe.
+    public static string? Listed(string? path)
+    {
+        var p = (path ?? "").Trim().Replace('\\', '/');
+        while (p.StartsWith("./", StringComparison.Ordinal)) p = p[2..];
+        return SafeRelative(p);
+    }
+
     // Where the app may keep checkpoint data of a workspace: <home>\<name><suffix> directly inside the app's own folder, never inside the workspace
     // (and the workspace never inside it), never through a link. Returns why not, or null. Used for the shadow repository and the snapshots.
     public static string? PlaceProblem(string workspace, string folder, string home, string suffix)
@@ -106,7 +114,7 @@ public static class CheckpointPolicy
         return string.Join('\n', lines) + "\n";
     }
 
-    private static Regex Glob(string pattern)
+    internal static Regex Glob(string pattern)
     {
         lock (Compiled)
         {

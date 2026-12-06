@@ -181,6 +181,78 @@ Console.WriteLine("5. file snapshots (no Git)");
     Check(!File.Exists(Path.Combine(dir, "manifests", "S1.json")) && File.Exists(Path.Combine(dir, "manifests", "S2.json")) && freed > 0 && blobs() == 3, "retain keeps the chosen snapshots and the blobs they use");
 }
 
+Console.WriteLine("6. test evidence and its reuse");
+{
+    void Write(string root, string rel, string text) { var f = Path.Combine(root, rel.Replace('/', '\\')); Directory.CreateDirectory(Path.GetDirectoryName(f)!); File.WriteAllText(f, text); }
+    var ws = Fresh("ev1"); var home = Fresh("evh1"); var file = Path.Combine(home, "k.evidence.json");
+    Write(ws, "src/a.cs", "A1"); Write(ws, "src/b.cs", "B1"); Write(ws, "package-lock.json", "{}"); Write(ws, "tsconfig.json", "{}"); Write(ws, ".env", "KEY");
+    TaskItem Task(string id, params string[] files) => new() { Id = id, Title = "t", Files = [.. files], Tests = [new TaskCheck { Id = "T1", Text = "git --version" }] };
+    var ev = new TestEvidence(file, ws);
+    var seen = new CommandEvidence { Command = "git --version password=hunter2secret", ExitCode = 0, Role = "review", Round = 0, At = DateTime.UtcNow };
+    var t1 = Task("task-1", "src/a.cs", "./src/b.cs", ".env");
+    Check(ev.Covered(t1).SequenceEqual(["src/a.cs", "src/b.cs"]), "the covered files: planned ones, a leading ./ dropped, an excluded one (.env) never read");
+    var (rec, why) = ev.Capture(t1, t1.Tests[0], seen);
+    Check(rec is not null && rec.Id == "E1" && rec.Files.Count == 2 && rec.Manifests.ContainsKey("package-lock.json") && rec.Config.ContainsKey("tsconfig.json") && rec.Tools.ContainsKey("git") && !rec.Command.Contains("hunter2secret"), $"evidence is stored with files, manifests, config and tool hashes, redacted: {why}");
+    Check(ev.Reusable(t1).ContainsKey("T1") && ev.Check(rec!).Valid, "unchanged: it is reused");
+    Check(ev.Reusable(Task("task-1", "src/a.cs")).ContainsKey("T1"), "a task whose files it covers can reuse it");
+    Check(!ev.Reusable(Task("task-2", "src/a.cs", "src/other.cs")).ContainsKey("T1") && ev.Reusable(Task("task-3")).Count == 0, "a task with a file the evidence did not cover, or with no known files: not reused");
+    Check(!ev.Reusable(new TaskItem { Id = "task-4", Title = "t", Files = ["src/a.cs"], Tests = [new TaskCheck { Id = "T1", Text = "git status" }] }).ContainsKey("T1"), "another test command: not reused");
+
+    Write(ws, "src/a.cs", "A2");
+    var c1 = ev.Check(rec!);
+    Check(!c1.Valid && c1.Why!.Contains("a file changed: src/a.cs") && ev.Reusable(t1).Count == 0, "a covered file changed: stale - " + c1.Why);
+    Write(ws, "src/a.cs", "A1");
+    Check(ev.Check(rec!).Valid, "(restored to the same bytes: valid again - the fingerprint is the content)");
+    Write(ws, "package-lock.json", "{ \"v\": 2 }");
+    Check(ev.Check(rec!) is { Valid: false, Why: var w2 } && w2!.Contains("dependency manifest changed: package-lock.json"), "a lock file changed: stale");
+    Write(ws, "package-lock.json", "{}"); Write(ws, "package.json", "{}");
+    Check(ev.Check(rec!) is { Valid: false, Why: var w3 } && w3!.Contains("package.json"), "a new manifest appeared: stale");
+    File.Delete(Path.Combine(ws, "package.json")); Write(ws, "tsconfig.json", "{ \"strict\": true }");
+    Check(ev.Check(rec!) is { Valid: false, Why: var w4 } && w4!.Contains("configuration file changed: tsconfig.json"), "a configuration file changed: stale");
+    Write(ws, "tsconfig.json", "{}"); File.Delete(Path.Combine(ws, "src", "b.cs"));
+    Check(ev.Check(rec!) is { Valid: false, Why: var w5 } && w5!.Contains("src/b.cs"), "a covered file was deleted: stale");
+    Write(ws, "src/b.cs", "B1");
+    Check(ev.Check(rec!).Valid && ev.Status().Count == 1 && ev.Status()[0].Valid, "(all back: valid; the panel's status lists it)");
+
+    // tools: found on the PATH only outside the workspace; a changed executable is a changed hash; an unknown tool means no evidence
+    var oldPath = Environment.GetEnvironmentVariable("PATH");
+    var bin = Fresh("evbin"); File.WriteAllBytes(Path.Combine(bin, "faketool.exe"), [1, 2, 3]);
+    var inside = Path.Combine(ws, "tools"); Directory.CreateDirectory(inside); File.WriteAllBytes(Path.Combine(inside, "insidetool.exe"), [9]);
+    Environment.SetEnvironmentVariable("PATH", bin + Path.PathSeparator + inside + Path.PathSeparator + oldPath);
+    try
+    {
+        var t5 = new TaskItem { Id = "task-5", Title = "t", Files = ["src/a.cs"], Tests = [new TaskCheck { Id = "T1", Text = "faketool run --all" }] };
+        var (r5, why5) = ev.Capture(t5, t5.Tests[0], seen);
+        Check(r5 is not null && r5.Tools.ContainsKey("faketool"), "a tool found on the PATH is fingerprinted by its executable's hash: " + why5);
+        File.WriteAllBytes(Path.Combine(bin, "faketool.exe"), [1, 2, 3, 4]);
+        Check(ev.Check(r5!) is { Valid: false, Why: var w6 } && w6!.Contains("a tool changed: faketool"), "the executable changed (same name): stale");
+        var t6 = new TaskItem { Id = "task-6", Title = "t", Files = ["src/a.cs"], Tests = [new TaskCheck { Id = "T1", Text = "insidetool go" }] };
+        var (r6, why6) = ev.Capture(t6, t6.Tests[0], seen);
+        Check(r6 is null && why6!.Contains("was not found"), "a tool that lives inside the workspace is never used: no evidence: " + why6);
+    }
+    finally { Environment.SetEnvironmentVariable("PATH", oldPath); }
+    var t7 = new TaskItem { Id = "task-7", Title = "t", Files = ["src/a.cs"], Tests = [new TaskCheck { Id = "T1", Text = "nosuchtool-xyz --run" }] };
+    Check(ev.Capture(t7, t7.Tests[0], seen).Record is null, "freshness cannot be established (tool not found): no evidence, the test is simply run again");
+    Check(TestEvidence.ToolsOf("cd app && npm test | tee out") is var tools && string.Join(",", tools) == "node,npm,tee", "the tools of a command line: " + string.Join(",", TestEvidence.ToolsOf("cd app && npm test | tee out")));
+
+    // a file too large to fingerprint, a damaged store
+    File.WriteAllBytes(Path.Combine(ws, "src", "huge.bin"), new byte[TestEvidence.MaxFileBytes + 1]);
+    var t8 = new TaskItem { Id = "task-8", Title = "t", Files = ["src/huge.bin"], Tests = [new TaskCheck { Id = "T1", Text = "git --version" }] };
+    Check(ev.Capture(t8, t8.Tests[0], seen).Record is null, "a covered file over 5 MB: freshness cannot be established, no evidence");
+    var before = ev.Load().Count;
+    File.WriteAllText(file, "{ damaged");
+    var ev2 = new TestEvidence(file, ws);
+    Check(ev2.Load().Count == 0 && ev2.Damaged && ev2.Capture(t1, t1.Tests[0], seen).Record is null && File.ReadAllText(file) == "{ damaged", "a damaged evidence file is ignored and never overwritten");
+
+    // the Reviewer's prompt
+    var task = new TaskItem { Id = "task-9", Title = "Cart", Description = "d", AcceptanceCriteria = ["works"], CriteriaIds = ["AC1"], Tests = [new TaskCheck { Id = "T1", Text = "git --version" }, new TaskCheck { Id = "T2", Text = "git status" }] };
+    var plain = TaskPrompts.Review("Reqs", task, "Dev", contract: true);
+    var withNull = TaskPrompts.Review("Reqs", task, "Dev", contract: true, reused: null);
+    var withReuse = TaskPrompts.Review("Reqs", task, "Dev", contract: true, reused: new Dictionary<string, EvidenceRecord> { ["T1"] = new() { Id = "E7", Command = "git --version" } });
+    Check(plain == withNull && plain.Contains("run the required tests T1, T2"), "without evidence the prompt is exactly as before");
+    Check(withReuse.Contains("run the required tests T2") && withReuse.Contains("T1 passed earlier (E7: git --version, exit 0)") && withReuse.Contains("do not run it again"), "with evidence still valid the Reviewer is told not to run that test again");
+}
+
 var removedAll = false;
 try { CheckpointStore.DeleteFolder(temp); removedAll = !Directory.Exists(temp); } catch (Exception ex) { Console.WriteLine("  (delete: " + ex.Message + ")"); }
 Check(removedAll, "a folder holding shadow repositories (read-only Git objects) is deleted completely");

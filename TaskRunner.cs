@@ -28,7 +28,7 @@ using System.Text.Json;
 // are kept as the task's evidence, and each required test's result records what was reported and what was observed. Without it (manual runs)
 // nothing of this applies.
 public sealed record TaskRunOptions(ExecutionProfile Profile, IReadOnlyList<ModelOption>? Models, bool Waterfall = false, bool Contracts = false, Func<ContractKind, string?>? Schemas = null,
-                                    ProjectMemory? Memory = null, Func<TaskItem, string?, CancellationToken, Task<string?>>? Checkpoint = null)
+                                    ProjectMemory? Memory = null, Func<TaskItem, string?, CancellationToken, Task<string?>>? Checkpoint = null, TestEvidence? Evidence = null)
 {
     public PromptLimits Limits => ExecutionProfiles.Limits(Profile);
 }
@@ -198,7 +198,8 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                 if (UseContracts)
                 {
                     string prompt;
-                    try { prompt = TaskPrompts.Review(requirements, task, ImplementerName(task), limits: options?.Limits, contract: true, context: Context); }
+                    var reused = options?.Evidence?.Reusable(task);   // required tests whose stored evidence still holds (TestEvidence.cs): the Reviewer is told not to run them again
+                    try { prompt = TaskPrompts.Review(requirements, task, ImplementerName(task), limits: options?.Limits, contract: true, context: Context, reused: reused); }
                     catch (ContextRefusedException refused)
                     {
                         board.Block(task.Id, Refused(refused));
@@ -217,7 +218,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                         break;
                     }
                     var sentBackBlocked = false;
-                    if (verdict.Approve) { WriteTestResults(task, reviewed.Report!); board.Approve(task.Id); }
+                    if (verdict.Approve) { WriteTestResults(task, reviewed.Report!, reused); board.Approve(task.Id); KeepEvidence(task); }
                     else sentBackBlocked = board.Reject(task.Id, verdict.Feedback!);
                     await Changed();
                     if (verdict.Approve && await TakeCheckpointAsync(task, null, ct) is { } cpFailed) { checkpointFailure = cpFailed; break; }
@@ -527,12 +528,27 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     }
 
     // Before an approval: each required test with what the Reviewer reported and the latest matching command observed in this round.
-    private static void WriteTestResults(TaskItem task, ReviewReport report)
+    // The passed, observed required tests of an approved task are stored as evidence (A5). It never breaks a run.
+    private void KeepEvidence(TaskItem task)
+    {
+        if (options?.Evidence is not { } evidence || board.UseWorktrees) return;
+        var round = task.Evidence.Where(e => e.Round == task.Rounds).ToList();
+        try
+        {
+            foreach (var test in task.Tests)
+                if (task.TestResults.FirstOrDefault(r => r.Id == test.Id) is { Reported: "passed" } && Contracts.LatestFor(test, round) is { ExitCode: 0 } seen) evidence.Capture(task, test, seen);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { /* evidence is an optimisation: the test is simply run again next time */ }
+    }
+
+    private static void WriteTestResults(TaskItem task, ReviewReport report, IReadOnlyDictionary<string, EvidenceRecord>? reused = null)
     {
         var round = task.Evidence.Where(e => e.Round == task.Rounds).ToList();
         task.TestResults = [.. task.Tests.Select(t =>
         {
             var seen = Contracts.LatestFor(t, round);
+            if (seen is null && reused?.GetValueOrDefault(t.Id) is { } old)   // not run again: the stored evidence still held
+                return new TaskTestResult { Id = t.Id, Text = t.Text, Reported = report.Tests.FirstOrDefault(x => x.Id == t.Id)?.Result ?? "not-run", ObservedCommand = $"{old.Command} (reused: {old.Id})", ObservedExit = 0 };
             return new TaskTestResult { Id = t.Id, Text = t.Text, Reported = report.Tests.FirstOrDefault(x => x.Id == t.Id)?.Result ?? "not-run", ObservedCommand = seen?.Command, ObservedExit = seen?.ExitCode };
         })];
     }
@@ -663,7 +679,7 @@ public static class TaskPrompts
 
     // contract: the criteria and tests with their IDs, the commands the app observed that run a required test, and the rule of an approval
     public static string Review(string requirements, TaskItem task, string implementerName, string? changes = null, string? branch = null, PromptLimits? limits = null, bool contract = false,
-                                PromptContext? context = null)
+                                PromptContext? context = null, IReadOnlyDictionary<string, EvidenceRecord>? reused = null)
     {
         var items = contract && context is not null ? ContextBuilder.Select("review", task, null, context.Memory) : null;
         var sb = new StringBuilder();
@@ -684,11 +700,14 @@ public static class TaskPrompts
             // no redundant test runs: a required test the app saw pass (its latest run) in this round is not run again
             var round = task.Evidence.Where(e => e.Round == task.Rounds).ToList();
             var passed = task.Tests.Where(t => Contracts.LatestFor(t, round) is { ExitCode: 0 }).Select(t => t.Id).ToList();
-            var toRun = task.Tests.Select(t => t.Id).Except(passed).ToList();
+            // a required test with stored evidence that still holds (nothing it depended on changed) is not run again either
+            var earlier = task.Tests.Where(t => !passed.Contains(t.Id) && reused?.ContainsKey(t.Id) == true).Select(t => t.Id).ToList();
+            var toRun = task.Tests.Select(t => t.Id).Except(passed).Except(earlier).ToList();
             sb.Append("\nCheck the work against every acceptance criterion");
             if (toRun.Count > 0) sb.Append(" and run the required tests ").Append(string.Join(", ", toRun));
             if (passed.Count > 0) sb.Append(passed.Count == 1 ? $". {passed[0]} was observed passing in this round: do not run it again"
                                                               : $". {string.Join(", ", passed)} were observed passing in this round: do not run them again");
+            foreach (var id in earlier) sb.Append($". {id} passed earlier ({reused![id].Id}: {reused[id].Command}, exit 0) and its files, dependency manifests, configuration and tools are unchanged since: do not run it again");
             sb.Append(". Report EVERY criterion and EVERY required test by its ID. Approve only when every criterion is met and every required test passed; otherwise list what must be fixed.");
         }
         else sb.Append("\nCheck the work against every acceptance criterion. Answer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what must be fixed (required when not approved)\"}");
