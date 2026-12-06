@@ -205,6 +205,46 @@ for (const m of instr.matchAll(/^STUBWRITE (\S+) (.*)$/gm)) {
   }
 }
 
+// Agent contracts: with --output-schema <file> the real Codex makes the final message fit the schema. This fake behaves like a COOPERATIVE model
+// with that enforcement, so fixtures written before the contracts keep working (the same rules as tests/unit/Shared/StructuredOutput.cs):
+// known values kept (enum values matched case-insensitively), unknown ones dropped, a legacy "notes" becomes "feedback", missing ones filled
+// ("" / [] / false / first enum value); a non-JSON final goes into "summary" (first 2,000 characters) when the contract has one, else stays as it
+// is (a mismatch, like an invalid answer before); review: missing criteria / tests from the prompt's [AC<n>] / [T<n>] IDs, met / passed when
+// approved; plan: a task without requirements gets every ID of the prompt's "Mandatory requirements:" line.
+// STUBSTRICT (contract tests): the final message is returned exactly as written - nothing is filled.
+const schemaPath = arg("--output-schema");
+if (schemaPath && !instr.includes("STUBSTRICT") && fs.existsSync(schemaPath)) {
+  const schema = JSON.parse(fs.readFileSync(schemaPath, "utf8"));
+  const kind = path.basename(schemaPath).split("-")[0];
+  let given = null;
+  const s = final.indexOf("{"), e = final.lastIndexOf("}");
+  if (s >= 0 && e > s) { try { const v = JSON.parse(final.slice(s, e + 1)); if (v && typeof v === "object" && !Array.isArray(v)) given = v; } catch {} }
+  if (!given && "summary" in schema.properties) given = { summary: final.slice(0, 2000) };
+  if (given) {
+    if ("feedback" in schema.properties && !("feedback" in given) && typeof given.notes === "string") given.feedback = given.notes;
+    const approved = String(given.approved).toLowerCase() === "true";
+    const ids = p => [...new Set([...stdin.matchAll(new RegExp(`\\[(${p}[1-9][0-9]*)\\]`, "g"))].map(m => m[1]))];
+    if (kind === "review") {
+      given.approved = approved;
+      if (!("criteria" in given)) given.criteria = ids("AC").map(id => ({ id, met: approved, details: "" }));
+      if (!("tests" in given)) given.tests = ids("T").map(id => ({ id, result: approved ? "passed" : "not-run", details: "" }));
+    }
+    if (kind === "plan" && Array.isArray(given.tasks)) {
+      const m = /Mandatory requirements: ([R0-9, ]+)/.exec(stdin);
+      const mandatory = m ? m[1].split(",").map(x => x.trim()).filter(Boolean) : [];
+      for (const t of given.tasks) if (t && typeof t === "object" && !("requirements" in t)) t.requirements = [...mandatory];
+    }
+    const fill = (sch, v) => {
+      if (sch.type === "object") return Object.fromEntries(Object.entries(sch.properties).map(([k, c]) => [k, fill(c, v && typeof v === "object" && !Array.isArray(v) ? v[k] : undefined)]));
+      if (sch.type === "array") return (Array.isArray(v) ? v : []).map(x => fill(sch.items, x));
+      if (sch.type === "boolean") return String(v).toLowerCase() === "true";
+      const text = typeof v === "string" ? v : "";
+      return sch.enum ? (sch.enum.find(c => c.toLowerCase() === text.toLowerCase()) ?? sch.enum[0]) : text;
+    };
+    final = JSON.stringify(fill(schema, given));
+  }
+}
+
 const err = /^STUBERROR (.*)$/m.exec(instr);
 if (err) { emit({ type: "error", message: err[1] }); emit({ type: "turn.failed", error: { message: err[1] } }); process.exit(1); }
 if (!instr.includes("STUBNOFINAL")) emit({ type: "item.completed", item: { id: "item_m", type: "agent_message", text: final } });

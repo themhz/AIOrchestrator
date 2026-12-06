@@ -362,6 +362,19 @@ static async Task<Exception?> Throws2(Func<Task> a) { try { await a(); return nu
 sealed class Fake(string name, Func<string, string> respond, List<string> log, bool reuse = false, bool hang = false, List<string?>? resumes = null)
     : Agent(name, "fake instructions", null, reuseSession: reuse)
 {
+    // Agent contracts: Strict = return the answer exactly (contract tests); otherwise it is made to fit the run's schema like a cooperative model
+    // (tests/unit/Shared/StructuredOutput.cs). Ran = the commands this run reports executing (observed evidence: command, exit code).
+    public bool Strict { get; init; }
+    public Func<string, IEnumerable<(string Command, int Exit)>>? Ran { get; init; }
+    private void Report(string prompt, Action<ActivityEvent>? onActivity)
+    {
+        if (Ran is null || onActivity is null) return;
+        var n = 0;
+        foreach (var (command, exit) in Ran(prompt))
+            onActivity(new ActivityEvent($"cmd-{++n}", ActivityKind.Command, command, exit == 0 ? ActivityStatus.Completed : ActivityStatus.Failed, DateTime.UtcNow.AddTicks(n), DateTime.UtcNow.AddTicks(n), null, exit));
+    }
+    public override Agent AsReadOnly() => new Fake(Name, respond, log, false, hang, resumes) { Strict = Strict, Ran = Ran };
+
     public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
                                                 CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
                                                 Action<ActivityEvent>? onActivity = null, CancellationToken ct = default)
@@ -372,7 +385,9 @@ sealed class Fake(string name, Func<string, string> respond, List<string> log, b
         onUsage?.Invoke(new TokenUsage(10, 0, 5));
         onSession?.Invoke(Guid.NewGuid().ToString());
         if (hang) await Task.Delay(Timeout.Infinite, ct);
-        return respond(prompt);
+        var answer = respond(prompt);
+        Report(prompt, onActivity);
+        return StructuredOutput.Fit(OutputSchema, answer, prompt, Strict);
     }
 }
 

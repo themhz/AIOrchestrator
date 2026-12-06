@@ -43,6 +43,8 @@ Console.WriteLine("1. every kind of event is reported as observed");
     Check(Get("r1") is { Kind: ActivityKind.Reasoning, Text: "Reasoning", Status: ActivityStatus.Completed }, "reasoning: only the fact, with no text");
     Check(Get("c1") is { Kind: ActivityKind.Command, Text: "dotnet test", Status: ActivityStatus.Completed, Detail: null }, "command: the command line, completed in place (one event)");
     Check(Get("c1")!.Duration is not null, "... with its duration (started -> completed)");
+    Check(Get("c1")!.ExitCode == 0, "... and its exit code (0)");
+    Check(Parse(Item("command_execution", new { id = "c9", type = "command_execution", command = "npm test", status = "in_progress" }, "item.started")).Events[0].ExitCode is null, "a command still running has no exit code");
     Check(Get("f1") is { Kind: ActivityKind.FileChange, Text: "update src/a.cs · add b.txt" }, "file change: kind and path of every change");
     Check(Get("m1") is { Kind: ActivityKind.Message, Text: "I changed two files." }, "agent message: its text");
     Check(Get("w1") is { Kind: ActivityKind.Search, Text: "dotnet 10 release notes" }, "web search: the query");
@@ -77,6 +79,7 @@ Console.WriteLine("3. failures and edge cases");
         Item("something_new", new { id = "x1", type = "something_new", payload = "SECRET-PAYLOAD" }),
         Item("file_change", new { id = "f2", type = "file_change", changes = new[] { new { path = "1", kind = "add" }, new { path = "2", kind = "add" }, new { path = "3", kind = "add" }, new { path = "4", kind = "add" }, new { path = "5", kind = "add" }, new { path = "6", kind = "add" } } }));
     Check(events.First(e => e.Id == "c1") is { Status: ActivityStatus.Failed, Detail: "exit code 2" }, "a command that exits with a non-zero code is Failed, with the code");
+    Check(events.First(e => e.Id == "c1").ExitCode == 2, "the exit code itself is kept on the event (observed evidence for the agent contracts)");
     Check(events.Count(e => e.Kind == ActivityKind.Error) == 1 && parser.Errors.Count == 2, "the same error reported twice (error + turn.failed) is shown once (both are still recorded as errors)");
     Check(events.First(e => e.Id == "x1") is { Kind: ActivityKind.Other, Text: "something_new" } && !JsonSerializer.Serialize(events).Contains("SECRET"), "an unknown kind of item: only the fact that it happened, never its content");
     Check(events.First(e => e.Id == "f2").Text == "add 1 · add 2 · add 3 · add 4 (+2 more)", "many file changes: the first four and a count");

@@ -409,7 +409,18 @@ sealed class LossyStore(string root) : ProjectMemoryStore(root)
 sealed class Fake(string name, Func<string, string, string> work, List<Call> calls, Action enter, Action leave, SandboxMode sandbox)
     : Agent(name, "fake", null, sandbox: sandbox)
 {
-    public override Agent AsReadOnly() => new Fake(Name, work, calls, enter, leave, SandboxMode.ReadOnly);
+    // Agent contracts: Strict = return the answer exactly (contract tests); otherwise it is made to fit the run's schema like a cooperative model
+    // (tests/unit/Shared/StructuredOutput.cs). Ran = the commands this run reports executing (observed evidence: command, exit code).
+    public bool Strict { get; init; }
+    public Func<string, IEnumerable<(string Command, int Exit)>>? Ran { get; init; }
+    private void Report(string prompt, Action<ActivityEvent>? onActivity)
+    {
+        if (Ran is null || onActivity is null) return;
+        var n = 0;
+        foreach (var (command, exit) in Ran(prompt))
+            onActivity(new ActivityEvent($"cmd-{++n}", ActivityKind.Command, command, exit == 0 ? ActivityStatus.Completed : ActivityStatus.Failed, DateTime.UtcNow.AddTicks(n), DateTime.UtcNow.AddTicks(n), null, exit));
+    }
+    public override Agent AsReadOnly() => new Fake(Name, work, calls, enter, leave, SandboxMode.ReadOnly) { Strict = Strict, Ran = Ran };
 
     public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
                                                 CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
@@ -422,7 +433,9 @@ sealed class Fake(string name, Func<string, string, string> work, List<Call> cal
         {
             onSession?.Invoke(Guid.NewGuid().ToString());
             await Task.Delay(20, ct);
-            return work(workspace ?? "", prompt);
+            var answer = work(workspace ?? "", prompt);
+            Report(prompt, onActivity);
+            return StructuredOutput.Fit(OutputSchema, answer, prompt, Strict);
         }
         finally { leave(); }
     }
@@ -431,12 +444,14 @@ sealed class Fake(string name, Func<string, string, string> work, List<Call> cal
 // The Project Manager: answers with the plan that <answer> makes of the prompt.
 sealed class PmFake(Func<string, string> answer, List<Call> calls) : Agent("Project Manager", "pm")
 {
+    public bool Strict { get; init; }
+
     public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
                                                 CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
                                                 Action<ActivityEvent>? onActivity = null, CancellationToken ct = default)
     {
         lock (calls) calls.Add(new Call("Project Manager", workspace ?? "", "", prompt, Sandbox));
         await Task.Delay(20, ct);
-        return answer(prompt);
+        return StructuredOutput.Fit(OutputSchema, answer(prompt), prompt, Strict);
     }
 }

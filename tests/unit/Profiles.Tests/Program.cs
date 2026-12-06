@@ -168,6 +168,6 @@ sealed class Fake(string name, List<(string Agent, string? Effort, string Prompt
         log.Add((Name, ReasoningEffort, prompt, resume?.Id));
         onUsage?.Invoke(new TokenUsage(100, 0, 10));
         onSession?.Invoke(Guid.NewGuid().ToString());
-        return Task.FromResult(answer());
+        return Task.FromResult(StructuredOutput.Fit(OutputSchema, answer(), prompt));
     }
 }

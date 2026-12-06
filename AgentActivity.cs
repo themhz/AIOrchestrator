@@ -16,7 +16,8 @@ public enum ActivityKind { Session, Turn, Message, Reasoning, Command, FileChang
 public enum ActivityStatus { Info, Running, Completed, Failed, Cancelled, Interrupted }
 
 // One observed event. Id is the item id Codex gave it (events with the same id are updates of one another: started -> completed).
-public sealed record ActivityEvent(string Id, ActivityKind Kind, string Text, ActivityStatus Status, DateTime At, DateTime? EndedAt = null, string? Detail = null)
+// ExitCode: a finished command's exit code as Codex reported it (observed evidence for the agent contracts; null for everything else).
+public sealed record ActivityEvent(string Id, ActivityKind Kind, string Text, ActivityStatus Status, DateTime At, DateTime? EndedAt = null, string? Detail = null, int? ExitCode = null)
 {
     public TimeSpan? Duration => EndedAt is { } end ? end - At : null;
 }
