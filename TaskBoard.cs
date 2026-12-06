@@ -49,6 +49,7 @@ public sealed class ProjectInfo
     public int? ContextTokens { get; set; }                                            // the context budget in estimated tokens (null: the profile's; see ContextBuilder.cs)
     public int? CheckpointKeep { get; set; }                                           // how many checkpoints are kept, 5 to 100 (null: 20; see CheckpointStore.cs)
     public int? StallRounds { get; set; }                                              // identical failures in a row with no progress that stop a task: 0 (off) or 2 to 5 (null: 2; see ProgressTracker.cs)
+    public string? ExternalNotice { get; set; }                                        // files that changed outside the app since the last checkpoint, seen before a task started (see CheckpointRestore.cs)
     public List<string> CheckpointExcludes { get; set; } = [];                         // patterns a checkpoint never captures, in addition to the defaults (see CheckpointPolicy.cs)
     public Dictionary<string, TaskCost> PhaseCosts { get; set; } = [];                  // tokens and estimated cost per phase (architect, plan, implement, review, final-review)
     public ProjectMode? Mode { get; set; }                         // null = not chosen (see TaskBoard.EffectiveMode)
@@ -856,6 +857,7 @@ public sealed class TaskBoard
         project.DeveloperIds ??= [];
         project.PhaseCosts ??= [];
         project.CheckpointExcludes ??= [];
+        if (project.ExternalNotice is { } notice && (notice.Length > 2000 || notice.Any(c => char.IsControl(c) && c != '\n'))) throw Bad("the notice about outside changes is invalid.");
         if (project.CheckpointKeep is { } keep && (keep < CheckpointStore.MinKeep || keep > CheckpointStore.MaxKeep)) throw Bad("the number of checkpoints kept is invalid.");
         if (project.StallRounds is { } stall && stall != 0 && (stall < 2 || stall > 5)) throw Bad("the no-progress limit is invalid.");
         if (CheckpointPolicy.ValidateUser(project.CheckpointExcludes) is not null) throw Bad("the checkpoint exclude patterns are invalid.");

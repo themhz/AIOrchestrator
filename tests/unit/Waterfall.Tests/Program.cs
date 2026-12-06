@@ -733,6 +733,41 @@ try
         // a person moving the task back to Pending starts over
         Check(boardA.SetState("task-1", TaskState.Pending) is null && boardA.Get("task-1")!.Progress is null && boardA.Get("task-1")!.Rounds == 0, "moving the task back to Pending clears the counters");
     }
+
+    Console.WriteLine("Phase 4. changes made outside the app");
+    {
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp7")); var mem = new ProjectMemoryStore(Path.Combine(temp, "cpm7")); var folder7 = NewFolder();
+        using var stop = new CancellationTokenSource();
+        string DevFiles(string p) => JsonSerializer.Serialize(new { status = "done", summary = "built", filesChanged = new[] { p.Contains("task-2") ? "task-2.txt" : "task-1.txt" }, commands = Array.Empty<object>(), decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+        var (dir, board, folder) = await Approved(Team(checkpoints: store, memory: mem, folder: folder7, pm: _ => twoTasks, dev: DevFiles, strict: true,
+            review: p => { if (p.Contains("task-1")) stop.Cancel(); return ReviewJson(p); }, final: _ => FinalJson(true)));
+        var first = await dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("flow", "Build the shop"), new AgentSessions(), null, stop.Token);
+        Check(first.Status == ProjectStatus.Stopped && board.Get("task-1")!.State == TaskState.Completed && board.Get("task-2")!.State == TaskState.Pending && board.Project.ExternalNotice is null, "(stopped between the two tasks, task-1 Completed and checkpointed)");
+        // the person works in the folder while the project is stopped
+        File.WriteAllText(Path.Combine(folder, "notes.txt"), "my notes"); File.WriteAllText(Path.Combine(folder, "local.cfg"), "mine"); File.WriteAllText(Path.Combine(folder, ".env"), "KEY=2");
+        Reset();
+        board.ResumeProject();
+        var second = await Run(dir);
+        var notice = board.Project.ExternalNotice ?? "";
+        Check(second.Status == ProjectStatus.Completed && notice.Contains("notes.txt") && notice.Contains("local.cfg") && !notice.Contains(".env") && !notice.Contains("task-1.txt"), "when the project continues the outside changes are noted and shown (the excluded .env is not): [" + second.Status + " " + second.Message + "] " + notice);
+        var ids0 = 1;
+        Check(first.Status == ProjectStatus.Stopped && ids0 == 1, "(task-1's own checkpoint had not been taken when the run stopped, and the catch-up does not mistake its work for an outside change)");
+        var ids = store.List("flow", folder);
+        Check(ids.Last().TaskId == "task-2" && ids.Count(c => c.TaskId == "task-1") == 1, "the work went on; the next checkpoint includes the outside changes");
+    }
+    {
+        // changes of a task that is not finished are expected, never reported
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "cp8")); var folder8 = NewFolder();
+        var (dir, board, folder) = await Approved(Team(checkpoints: store, folder: folder8));
+        var svc = new CheckpointService(store, board, folder, () => null);
+        Check(await svc.EnsureAsync(CancellationToken.None) is null, "(a baseline checkpoint)");
+        board.Get("task-1")!.Files = ["src/wanted.cs"];
+        File.WriteAllText(Path.Combine(folder, "unclaimed.txt"), "x"); Directory.CreateDirectory(Path.Combine(folder, "src")); File.WriteAllText(Path.Combine(folder, "src", "wanted.cs"), "y");
+        var (error, changedAll, external) = await svc.ChangesSinceLastAsync(CancellationToken.None);
+        Check(error is null && changedAll.Count == 2 && external.Count == 1 && external[0].Path == "unclaimed.txt", "a file an unfinished task is expected to touch is not external: " + string.Join(",", external.Select(f => f.Path)));
+    }
 }
 finally
 {

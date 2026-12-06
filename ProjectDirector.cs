@@ -351,13 +351,33 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         var waterfall = board.EffectiveMode == ProjectMode.Waterfall;
                         // Parallel: always in worktrees, nothing touches the user's branch before the approval. Waterfall: one task at a time in the folder itself.
                         board.SetIsolation(!waterfall, board.ParallelTasks);
-                        // checkpoints (when kept): the baseline before the first task, and the one a completed task still lacks (after a failed one or a restart)
+                        // checkpoints (when kept): outside changes are looked for FIRST (a catch-up checkpoint would otherwise swallow them), then the baseline
+                        // before the first task, and the one a completed task still lacks (after a failed one or a restart)
                         CheckpointService? checkpoints = checkpointStore is null ? null : new(checkpointStore, board, workspace, () => { lock (memoryGate) return memory?.ToJson(); });
+                        // what changed in the workspace since the last checkpoint that no task accounts for is noted, its memory made Outdated and shown (the notice
+                        // stays until the person dismisses it)
+                        async Task CheckOutsideChanges(string? before, CancellationToken token)
+                        {
+                            if (checkpoints is null || checkpoints.List().Count == 0) return;
+                            var (error, _, external) = await checkpoints.ChangesSinceLastAsync(token);
+                            string? notice = null;
+                            if (error is not null) notice = "Changes made outside the app could not be checked: " + error;
+                            else if (external.Count > 0)
+                            {
+                                var last = checkpoints.List().LastOrDefault(c => c.Kind != CheckpointKind.Integration);
+                                lock (memoryGate) if (memory is not null && memory.MarkOutdatedForFiles(external.Select(f => f.Path), "changed outside the app since checkpoint " + last?.Id) > 0) unsaved = true;
+                                notice = $"{external.Count} file(s) changed outside the app since checkpoint {last?.Id}, seen before {before ?? "the project continued"}: {string.Join(", ", external.Take(5).Select(f => f.Status + " " + f.Path))}{(external.Count > 5 ? ", …" : "")}. The memory about them is marked Outdated; the next checkpoint includes them.";
+                            }
+                            notice = ExecutionStore.Clean(notice);   // (it names files: redacted and cleaned like every message)
+                            if (notice is not null && notice != p.ExternalNotice) { p.ExternalNotice = notice; await Save(); }
+                        }
+                        if (checkpoints is not null) await CheckOutsideChanges(null, ct);
                         if (checkpoints is not null && await checkpoints.EnsureAsync(ct) is { } notTaken)
                             return await End(ProjectStatus.NeedsAttention, CheckpointPause(notTaken));
                         CheckpointProblem = null;
                         var runner = new TaskRunner(board, agents, requirements, workspace, SaveAll, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall, Contracts: true, Schemas: Schemas, Memory: memory, Checkpoint: checkpoints is null ? null : checkpoints.TakeAsync,
-                            Evidence: checkpointStore is null || !waterfall ? null : new TestEvidence(checkpointStore.EvidencePath(workflow, board.Workspace), workspace, board.Project.CheckpointExcludes)));
+                            Evidence: checkpointStore is null || !waterfall ? null : new TestEvidence(checkpointStore.EvidencePath(workflow, board.Workspace), workspace, board.Project.CheckpointExcludes),
+                            BeforeTask: checkpointStore is null || !waterfall ? null : (next, token) => CheckOutsideChanges(next.Id, token)));
                         if (runner.Validate() is { } cannot)
                         {
                             var blocked = board.Tasks.Count(t => t.State == TaskState.Blocked);

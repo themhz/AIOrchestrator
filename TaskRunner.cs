@@ -28,7 +28,8 @@ using System.Text.Json;
 // are kept as the task's evidence, and each required test's result records what was reported and what was observed. Without it (manual runs)
 // nothing of this applies.
 public sealed record TaskRunOptions(ExecutionProfile Profile, IReadOnlyList<ModelOption>? Models, bool Waterfall = false, bool Contracts = false, Func<ContractKind, string?>? Schemas = null,
-                                    ProjectMemory? Memory = null, Func<TaskItem, string?, CancellationToken, Task<string?>>? Checkpoint = null, TestEvidence? Evidence = null)
+                                    ProjectMemory? Memory = null, Func<TaskItem, string?, CancellationToken, Task<string?>>? Checkpoint = null, TestEvidence? Evidence = null,
+                                    Func<TaskItem, CancellationToken, Task>? BeforeTask = null)
 {
     public PromptLimits Limits => ExecutionProfiles.Limits(Profile);
 }
@@ -145,6 +146,8 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
             {
                 var agentId = task.AssignedAgentId!;
                 var previous = task.State;
+                // before a NEW task (not a correction, not the resumption of one that was under way): the director looks for changes made outside the app
+                if (previous == TaskState.Pending && task.Rounds == 0 && options?.BeforeTask is { } before && !board.Tasks.Any(t => t.State is TaskState.InProgress or TaskState.InReview)) await before(task, ct);
                 board.Start(task.Id);
                 await Changed();
                 if (UseContracts)
