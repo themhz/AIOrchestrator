@@ -651,6 +651,19 @@ public sealed class TaskBoard
 
     public static readonly string[] ProjectPhaseNames = ["architect", "plan", "implement", "review", "final-review"];
 
+    // Everything the tasks spent (every run: retries, corrections and reviews, also of tasks that were never verified) per task the Reviewer
+    // approved (A4): the app's estimate of the prompts it sent and the tokens Codex reported, side by side. null while none is verified.
+    public sealed record VerifiedCost(int Verified, double EstimatedPrompt, double Input, double Cached, double Output, double Runs, double Credits);
+
+    public VerifiedCost? PerVerifiedTask()
+    {
+        var verified = tasks.Count(t => t.State == TaskState.Completed && t.ReviewApproved);
+        if (verified == 0) return null;
+        var costs = tasks.Select(t => t.Cost).OfType<TaskCost>().ToList();
+        double Per(Func<TaskCost, double> f) => costs.Sum(f) / verified;
+        return new(verified, Per(c => c.EstimatedPrompt), Per(c => c.Input), Per(c => c.Cached), Per(c => c.Output), Per(c => c.Runs), Per(c => c.Credits));
+    }
+
     // The project's context budget in estimated tokens (null: the profile's own). Returns why it is refused, or null.
     public string? SetContextTokens(int? tokens)
     {

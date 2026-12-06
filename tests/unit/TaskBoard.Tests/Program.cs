@@ -367,6 +367,24 @@ try
         Check(refused is IOException && refused.Message.Contains("too large") && refused.Message.Contains("not saved"), "the save is refused with a clear message: " + refused?.Message);
         Check(Throws(() => TaskStore.Load("big", WsA)) is null && TaskStore.Load("big", WsA).Count == 1, "the board saved before is still there and loads");
     }
+
+    Console.WriteLine("14. per verified task: the app's estimate of the prompts it sent, and the tokens Codex reported, apart (retries and cached included)");
+    {
+        var b = new TaskBoard("wf", null);
+        var (t1, t2, t3, t4) = (Add(b, In("one")), Add(b, In("two")), Add(b, In("three")), Add(b, In("four")));
+        Check(b.PerVerifiedTask() is null, "nothing verified: no figure");
+        StepRecord Run(TaskItem t, int attempt = 1) => new() { Type = "agent", TaskId = t.Id, Input = new string('a', 400), Usage = new TokenUsage(1_000, 400, 200), Attempt = attempt > 1 ? attempt : null,
+                                                              Cost = new RunCost("m", "high", null, 0.5, 0.01, null) };
+        foreach (var s in new[] { Run(t1), Run(t1, 2), Run(t2), Run(t3), Run(t4) }) b.AddStepUsage(s);
+        (t1.State, t1.ReviewApproved, t2.State, t2.ReviewApproved, t3.State, t4.State) = (TaskState.Completed, true, TaskState.Completed, true, TaskState.Blocked, TaskState.Completed);
+        Check(t1.Cost!.EstimatedPrompt == 200 && t1.Cost.Input == 2_000 && t1.Cost.Runs == 2, "a task's cost holds the estimated prompt tokens of every run (a retry too) next to the reported ones");
+        var per = b.PerVerifiedTask()!;
+        Check(per is { Verified: 2, EstimatedPrompt: 250, Input: 2_500, Cached: 1_000, Output: 500, Runs: 2.5 } && Math.Abs(per.Credits - 1.25) < 1e-9,
+              "everything spent (the blocked task and the one completed without review too) over the 2 verified tasks: " + per);
+        var back = TaskBoard.Parse(b.ToJson(), "wf", null);
+        Check(back.Get(t1.Id)!.Cost!.EstimatedPrompt == 200 && back.PerVerifiedTask() == per, "kept in the board file");
+        Check(Throws(() => TaskBoard.Parse(b.ToJson().Replace("\"estimatedPrompt\": 200", "\"estimatedPrompt\": -1"), "wf", null)) is InvalidDataException, "a negative estimate is refused on load");
+    }
 }
 finally
 {

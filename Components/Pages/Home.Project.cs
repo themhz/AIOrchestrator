@@ -118,6 +118,17 @@ public partial class Home
         if (TrySaveBoard()) (projNotice, projNoticeIsError) = ($"Profile: {profile}. {ProfileText(profile)}", false);
     }
 
+    // the context budget (estimated tokens; empty = the profile's own): see ContextBuilder.cs
+    private void SetContextTokens(ChangeEventArgs e)
+    {
+        if (running || board is null || board.Project.Status == ProjectStatus.Running) return;
+        var text = e.Value?.ToString()?.Trim();
+        int? tokens = string.IsNullOrEmpty(text) ? null : int.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : -1;
+        if (board.SetContextTokens(tokens) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (TrySaveBoard())
+            (projNotice, projNoticeIsError) = (tokens is { } t ? $"Context budget: {t:N0} estimated tokens." : $"Context budget: the {board.Project.Profile} profile's own ({ContextBudget.For(board.Project.Profile).Tokens:N0} estimated tokens).", false);
+    }
+
     private static string ProfileText(ExecutionProfile p) => p switch
     {
         ExecutionProfile.Economy => "Least tokens: low reasoning effort for simple work, short prompts and reports; simple tasks are checked by the final review instead of a review of their own.",

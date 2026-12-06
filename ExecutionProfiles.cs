@@ -132,14 +132,16 @@ public sealed class TaskCost
     public double Credits { get; set; }
     public int Runs { get; set; }
     public int Unpriced { get; set; }          // runs whose cost could not be estimated (their tokens still count)
+    public long EstimatedPrompt { get; set; }  // the APP's estimate of the prompts it sent (ContextBuilder.EstimateTokens of every run's prompt): never mixed with what Codex reported
 
     public void Add(StepRecord s)
     {
         if (s.Type != "agent") return;
         Runs++;
+        EstimatedPrompt += ContextBuilder.EstimateTokens(s.Input ?? "");
         if (s.Usage is { } u) (Input, Cached, Output) = (Input + u.InputTokens, Cached + u.CachedInputTokens, Output + u.OutputTokens);
         if (s.Cost?.Credits is { } c) Credits += c; else if (s.Usage is not null || s.Status is "Completed" or "Interrupted") Unpriced++;
     }
 
-    [System.Text.Json.Serialization.JsonIgnore] public bool Valid => Input >= 0 && Cached >= 0 && Output >= 0 && Runs >= 0 && Unpriced >= 0 && double.IsFinite(Credits) && Credits >= 0;
+    [System.Text.Json.Serialization.JsonIgnore] public bool Valid => EstimatedPrompt >= 0 && Input >= 0 && Cached >= 0 && Output >= 0 && Runs >= 0 && Unpriced >= 0 && double.IsFinite(Credits) && Credits >= 0;
 }

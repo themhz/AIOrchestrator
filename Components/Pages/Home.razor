@@ -652,6 +652,12 @@
                     </label>
                     <span class="mcp-meta proj-profile-text">@ProfileText(pj.Profile)</span>
                 </div>
+                <div class="task-pm-row proj-context-row">
+                    <label class="task-inline" title="What a Developer and the Reviewer are given from the approved blueprint and the project memory, at most. Requirements, security and global constraints and acceptance criteria are never cut: a task whose essentials do not fit is blocked with the reason.">Context budget
+                        <input class="proj-context" type="number" min="@ContextBudget.MinTokens" max="@ContextBudget.MaxTokens" step="100" placeholder="@ContextBudget.For(pj.Profile).Tokens" value="@pj.ContextTokens" @onchange="SetContextTokens" disabled="@(running || pj.Status == ProjectStatus.Running)" />
+                    </label>
+                    <span class="mcp-meta">estimated tokens per prompt (empty: the profile's @ContextBudget.For(pj.Profile).Tokens.ToString("N0"))</span>
+                </div>
                 @if (!TeamHasModels && pjDevs.Count > 0)
                 {
                     <p class="mcp-meta proj-profile-hint">The agents of the team use Codex's Default model: the profile still keeps prompts and reports short, but it can only choose reasoning efforts for agents with a model set (Agent Settings → Model).</p>
@@ -745,6 +751,10 @@
                 @if (runUsage is { } projectUsage)
                 {
                     <div class="wf-usage proj-usage"><span class="usage-label">Project</span>@UsageView((projectUsage, runWallMs is { } wall ? FormatDuration(TimeSpan.FromMilliseconds(wall)) : "running…"))@CostView(projectUsage)<p class="cost-note">Estimates only: not your actual subscription charges.</p></div>
+                }
+                @if (board.PerVerifiedTask() is { } perVerified)
+                {
+                    <p class="mcp-meta proj-per-verified">Per verified task (@perVerified.Verified approved by the Reviewer; everything spent, retries included): ≈ @Tokens((long)Math.Round(perVerified.EstimatedPrompt)) estimated prompt tokens sent (the app's estimate) · reported by Codex: @Tokens((long)Math.Round(perVerified.Input)) input (@Tokens((long)Math.Round(perVerified.Cached)) cached), @Tokens((long)Math.Round(perVerified.Output)) output · @perVerified.Runs.ToString("0.#") runs · ≈ @Credits2(perVerified.Credits) credits</p>
                 }
                 @if (pj.PhaseCosts.Count > 0)
                 {

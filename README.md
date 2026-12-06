@@ -149,6 +149,17 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   the final review is Assumed and says so. An answer that does not match gets ONE correction run with all the errors (for a Developer a read-only reformat of its
   whole answer that may invent nothing and does no work); after that the step fails clearly: a contradictory approval sends the task back,
   an invalid one blocks it. Manual task runs (Run tasks) are unchanged.
+- **Context Builder** (project runs): a Developer's and the Reviewer's prompts no longer carry an excerpt of the whole Requirements and the
+  dependencies' free-text results. Deterministic C# (no AI call) builds them from the *approved* blueprint and the project memory, each line
+  by its ID: the task's requirements, every security or global constraint, the decisions, components and interfaces that concern it, its
+  dependencies' reports (direct and indirect; never their raw output) and the known issues that concern it. Every memory line carries its
+  status ("reported by its Developer", "Assumed", "its files changed since its review"): nothing assumed or outdated reads as verified. The
+  **context budget** (estimated tokens; set it next to the profile, or leave it empty for the profile's 1,500 / 3,000 / 6,000) caps the whole
+  prompt: lower-priority items shrink to their ID line first. Requirements, constraints, acceptance criteria, required tests and feedback
+  are never cut: a task whose essentials do not fit is blocked with the reason before any run. A completed task's open issues and
+  limitations become Assumed knowledge, and a verified completion keeps its files' hashes: when one of those files changes it becomes
+  Outdated. The panel shows the cost **per verified task**: the app's estimate of the prompt tokens it sent, apart from the tokens Codex
+  reported (input, cached, output), retries included.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
   merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->
@@ -345,7 +356,7 @@ SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enf
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
 tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles)
-tests/e2e                    41 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
+tests/e2e                    45 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README
@@ -430,6 +441,7 @@ What was built and fixed on the way to v1.0, in order. Every step was tested aga
 - **Runs outlive the browser** - closing or refreshing the page never stops a run; a page opened again (or a second tab) shows the run in progress with its controls; a workflow never runs twice at once.
 - **Waterfall projects and plan approval** - a project's plan waits for your approval before anything reaches the backlog (reject it with feedback and the Architect plans again); Waterfall mode builds one task at a time in the folder itself, without Git; a blocked task stops the project. Every running agent shows its last 5 events on its node.
 - **Project memory** - a versioned Blueprint (requirements with stable IDs, revisions that are never rewritten) and a memory of the plan, the tasks and the known issues, kept by the app beside the board and shown in the Project panel. No new AI calls.
+- **Context Builder** - project prompts are built from the approved blueprint and the memory within a configurable budget (essentials never cut); memory updates only from validated reports; freshness by file hashes; cost per verified task, estimated apart from reported.
 - **Agent contracts** - every project role answers a JSON contract the app validates (one correction run, never a loop); every mandatory requirement is covered by a task or deferred with a reason; stable criterion and test IDs; a task completes only on a valid, consistent review, also in Economy; observed command evidence kept apart from what agents report.
 
 **Fixes before the release**
