@@ -319,7 +319,7 @@ try
         }
         var proposal = new TaskBoard("wf", WsA);
         proposal.Project.Deferred = [new Deferral { Requirement = "R2", Reason = "later" }];
-        proposal.Project.Status = ProjectStatus.AwaitingApproval;
+        (proposal.Project.Status, proposal.Project.Phase) = (ProjectStatus.AwaitingApproval, ProjectPhase.PlanApproval);
         proposal.RejectPlan("no");
         Check(proposal.Project.Deferred.Count == 0, "a rejected plan's deferrals go with it");
     }

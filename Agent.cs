@@ -48,6 +48,10 @@ public class Agent(string name, string instructions, IReadOnlyDictionary<string,
         return copy;
     }
 
+    // The project chat's "Ask with AI" (Phase 5): the same model and effort, but read-only, no MCP tools, no memory, no session and instructions that only answer from the data given.
+    public const string ChatInstructions = "Project Chat\nYou answer ONE question of the person who owns a project, using ONLY the project data in this message. Do not run commands, do not read, create or change files, do not use any tool or the network. If the data does not contain the answer, say so briefly. Answer in the language of the question, in a few sentences.";
+    public virtual Agent AsAnswerOnly() => new("Project Chat", ChatInstructions, null, false, false, false, SandboxMode.ReadOnly, false, Model, ReasoningEffort);
+
     public virtual Agent AsReadOnly() => new(Name, Instructions, McpPermissions, false, false, false, SandboxMode.ReadOnly, false, Model, ReasoningEffort);
 
     // (virtual only so that tests can replace the Codex run with a fake: the real run below keeps every check.)

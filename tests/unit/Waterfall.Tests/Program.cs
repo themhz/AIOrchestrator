@@ -22,6 +22,7 @@ void Leave() { lock (calls) active--; }
 string PlanJson(params (string Key, string Title, string[] Deps)[] tasks) =>
     JsonSerializer.Serialize(new { tasks = tasks.Select(t => new { key = t.Key, title = t.Title, description = "d", priority = t.Key == "b" ? "Critical" : "Low", acceptanceCriteria = new[] { "works" }, dependsOn = t.Deps, agent = "agent-2" }) });
 var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
+Action<ApprovalMode>? sw = null;
 
 // The team: the Architect answers "PLAN #n", the Developer writes task-N.txt into the folder it runs in, the Reviewer answers with <review> (task reviews) or
 // <final> (the final review). The Project Manager answers with <pm>.
@@ -768,6 +769,147 @@ try
         var (error, changedAll, external) = await svc.ChangesSinceLastAsync(CancellationToken.None);
         Check(error is null && changedAll.Count == 2 && external.Count == 1 && external[0].Path == "unclaimed.txt", "a file an unfinished task is expected to touch is not external: " + string.Join(",", external.Select(f => f.Path)));
     }
+
+    Console.WriteLine("Phase 5. approval modes");
+    {
+        // Autonomous: a validated plan is approved by the app, which says so (memory: Approved by app, never by the person); the project then goes on to the end
+        Reset();
+        var mem = new ProjectMemoryStore(Path.Combine(temp, "ap1"));
+        var (dir, board, folder) = Team(memory: mem, pm: _ => twoTasks, dev: p => DevJson("built " + p.Length), review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true);
+        board.SetApproval(ApprovalMode.Autonomous);
+        board.BeginProject();
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Completed && board.Tasks.All(t => t.State == TaskState.Completed), "Autonomous: the plan is approved and the project completes without a single approval: " + r.Status + " " + r.Message);
+        Check(board.Project.PlanApprovedBy?.StartsWith("automatically") == true, "the plan says it was approved automatically: " + board.Project.PlanApprovedBy);
+        var m = mem.Load("flow", folder);
+        var planEntry = m.Entries.FirstOrDefault(e => e.Key == "plan" && e.Status == MemoryStatus.Approved);
+        Check(planEntry is { StatusBy: "app" } && !m.Revisions.Any(x => x.Author == "user" && x.Reason == ProjectMemory.ApprovedReason), "the memory records the approval as the app's, not the person's: " + string.Join(" | ", m.Revisions.Select(x => x.Author + ":" + x.Reason)) + " / " + string.Join(" | ", m.Entries.Where(e => e.Key == "plan").Select(e => e.Status + ":" + e.StatusBy)));
+        Check(ProjectMemory.Parse(m.ToJson(), "flow", folder).Revisions.Count == m.Revisions.Count, "(the file replays)");
+    }
+    {
+        // Supervised: the plan waits, tasks go on after their review
+        Reset();
+        var (dir, board, _) = Team(pm: _ => twoTasks, dev: _ => DevJson("built"), review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true);
+        board.BeginProject();
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.AwaitingApproval && board.Project.Phase == ProjectPhase.PlanApproval && board.Project.Approval == ApprovalMode.Supervised, "Supervised: the plan waits for the person");
+        board.ApprovePlan();
+        Check((await Run(dir)).Status == ProjectStatus.Completed && board.Project.PlanApprovedBy == "you" && board.AwaitingAcceptance.Count == 0, "... and the tasks go on after their review");
+    }
+    {
+        // Manual: every approved task waits for the person's acceptance; accepting takes its checkpoint; sending back costs a round and the feedback reaches the Developer
+        Reset();
+        var store = new CheckpointStore(Path.Combine(temp, "ap2"));
+        var (dir, board, folder) = Team(checkpoints: store, pm: _ => twoTasks, dev: p => DevJson("built"), review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true);
+        board.SetApproval(ApprovalMode.Manual);
+        board.BeginProject(); await Run(dir);
+        Check(board.Project.Status == ProjectStatus.AwaitingApproval && board.Project.Phase == ProjectPhase.PlanApproval, "Manual: the plan waits too");
+        board.ApprovePlan();
+        var r = await Run(dir);
+        var t1 = board.Get("task-1")!;
+        Check(r.Status == ProjectStatus.AwaitingApproval && t1.State == TaskState.InReview && t1.AwaitingAcceptance && t1.ReviewApproved && board.Get("task-2")!.State == TaskState.Pending && !Names().Contains("DevOne:task-2"),
+              "Manual: task-1 is approved by the Reviewer and waits; task-2 has not started: " + r.Status + " " + r.Message);
+        Check(!store.List("flow", folder).Any(c => c.TaskId == "task-1") && board.ResumeProject() is not null, "no checkpoint yet and Continue is refused until the person decides");
+        Check(board.ApprovePlan() is not null, "(the plan approval cannot be used for a task)");
+        Check(await dir.AcceptTaskAsync("task-1", CancellationToken.None) is null && board.Get("task-1")!.State == TaskState.Completed && store.List("flow", folder).Any(c => c.TaskId == "task-1"), "accepting completes the task and takes its checkpoint");
+        Check(board.Project.Status == ProjectStatus.Stopped && board.ResumeProject() is null, "then Continue is possible");
+        Reset();
+        var r2 = await Run(dir);
+        Check(r2.Status == ProjectStatus.AwaitingApproval && board.Get("task-2")!.AwaitingAcceptance && !Names().Contains("DevOne:task-1"), "the next task waits as well, and the finished one is not repeated");
+        Check(dir.SendBackTask("task-2", "") is not null, "sending back needs the person's words");
+        Check(dir.SendBackTask("task-2", "use better names") is null && board.Get("task-2")!.State == TaskState.InProgress && board.Get("task-2")!.Rounds == 1 && !board.Get("task-2")!.AwaitingAcceptance, "sending back returns the task to its Developer and counts a round");
+        board.ResumeProject(); Reset();
+        var r3 = await Run(dir);
+        var devPrompt = calls.First(c => c.Agent == "DevOne" && c.Task == "task-2").Prompt;
+        Check(devPrompt.Contains("use better names") && r3.Status == ProjectStatus.AwaitingApproval && board.Get("task-2")!.AwaitingAcceptance, "the person's feedback reached the Developer, and the corrected task waits again");
+        Check(await dir.AcceptTaskAsync("task-2", CancellationToken.None) is null, "(task-2 accepted)");
+        board.ResumeProject(); Reset();
+        Check((await Run(dir)).Status == ProjectStatus.Completed, "after the last acceptance the final review runs and the project completes");
+    }
+    {
+        // switching the mode while the project runs: every gate reads the mode when it is reached
+        Reset();
+        var (dir, board, _) = Team(pm: _ => twoTasks, dev: _ => DevJson("built"), final: _ => FinalJson(true), strict: true,
+            review: p => { if (p.Contains("task-1")) board_Switch(ApprovalMode.Supervised); return ReviewJson(p); });
+        void board_Switch(ApprovalMode m) => sw?.Invoke(m);
+        board.SetApproval(ApprovalMode.Manual);
+        sw = m => board.SetApproval(m);
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var r = await Run(dir);
+        Check(board.Get("task-1")!.State == TaskState.Completed && r.Status == ProjectStatus.Completed, "Manual -> Supervised during task-1's review: its approval is not held, and the rest goes on: " + r.Status);
+        sw = null;
+    }
+    {
+        // a request for an architecture change: applied at the boundary after the running task, the project stops there; its plan needs the person even in Autonomous; completed work stays
+        Reset();
+        var mem = new ProjectMemoryStore(Path.Combine(temp, "ap3"));
+        int planned = 0;
+        TaskBoard? bd = null;
+        var (dir, board, folder) = Team(memory: mem, pm: _ => ++planned == 1 ? twoTasks : PlanJson(("c", "Third step", [])), dev: p => { if (p.Contains("task-1") && bd!.Project.Interventions.Count == 0) bd.QueueIntervention(InterventionKind.Architecture, null, null, "use a message queue", null); return DevJson("built"); },
+            review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true);
+        bd = board;
+        board.SetApproval(ApprovalMode.Autonomous);
+        board.BeginProject();
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Stopped && r.Message!.Contains("architecture change") && board.Get("task-1")!.State == TaskState.Completed && board.Project.Phase == ProjectPhase.Architect && !Names().Contains("DevOne:task-2"),
+              "the request is applied between tasks (task-1 stays Completed, task-2 has not started): " + r.Status + " " + r.Message);
+        Check(board.Project.Interventions[0].Status == InterventionStatus.Applied && board.Project.ArchitectureChange, "the request is recorded as Applied");
+        board.ResumeProject(); Reset();
+        var r2 = await Run(dir);
+        Check(r2.Status == ProjectStatus.AwaitingApproval && board.Project.Phase == ProjectPhase.PlanApproval, "even in Autonomous the plan of an architecture change waits for the person: " + r2.Status + " " + r2.Message);
+        Check(calls.Any(c => c.Agent == "Architect" && c.Prompt.Contains("use a message queue")), "the Architect was given the change");
+        board.ApprovePlan();
+        Check(board.Project.PlanApprovedBy == "you" && !board.Project.ArchitectureChange && board.Get("task-1")!.State == TaskState.Completed, "approved by the person; the completed work is untouched");
+        Reset();
+        var r3 = await Run(dir);
+        Check(r3.Status == ProjectStatus.Completed && !Names().Contains("DevOne:task-1"), "the project goes on and completes without repeating task-1: " + r3.Status + " " + r3.Message);
+    }
+
+    Console.WriteLine("Phase 5. requests at a boundary, external actions, Ask with AI");
+    {
+        Reset();
+        var mem = new ProjectMemoryStore(Path.Combine(temp, "ap4"));
+        TaskBoard? bd = null;
+        var (dir, board, folder) = Team(memory: mem, pm: _ => twoTasks, dev: p => { if (p.Contains("task-1") && bd!.Project.Interventions.Count == 0) bd.QueueIntervention(InterventionKind.Feedback, "task-2", null, "name the files in English", null); return DevJson("built"); },
+            review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true);
+        bd = board;
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var r = await Run(dir);
+        var p2 = calls.First(c => c.Agent == "DevOne" && c.Task == "task-2").Prompt;
+        Check(r.Status == ProjectStatus.Completed && p2.Contains("name the files in English") && board.Project.Interventions[0].Status == InterventionStatus.Applied, "feedback asked for during task-1 reaches task-2's prompt, and is recorded as Applied");
+        // not running: applied at once
+        board.QueueIntervention(InterventionKind.Priority, "task-2", "Low", "", null);
+        Check(dir.ApplyRequests().Applied == 1 && board.Project.Interventions[^1].Status == InterventionStatus.Refused, "when no agent runs a request is applied at once (here refused: task-2 is Completed): " + board.Project.Interventions[^1].Result);
+    }
+    {
+        Reset();
+        var plan = PlanJson(("a", "Deploy to production with kubectl apply", []), ("b", "Write the docs", []));
+        var (dir, board, _) = Team(pm: _ => plan, dev: _ => DevJson("built"), review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true);
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var r = await Run(dir);
+        var t1 = board.Get("task-1")!;
+        Check(r.Status == ProjectStatus.NeedsAttention && t1.State == TaskState.Blocked && t1.Note!.StartsWith(TaskBoard.AuthorizationNote) && !Names().Contains("DevOne:task-1"), "a task that names a deployment does not start without the person's authorization: " + t1.Note);
+        board.Authorize("task-1", ExternalAction.Deploy, "kubectl apply");
+        Check(t1.State == TaskState.Pending, "authorizing it releases the task");
+        board.ResumeProject(); Reset();
+        Check((await Run(dir)).Status == ProjectStatus.Completed && Names().Contains("DevOne:task-1"), "then it runs, and the authorization covered only that task");
+    }
+    {
+        Reset();
+        var (dir, board, _) = Team(pm: _ => twoTasks, dev: _ => DevJson("built"), review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true,
+            devRan: p => p.Contains("task-1") ? [("git push origin main", 0)] : []);
+        board.BeginProject(); await Run(dir); board.ApprovePlan();
+        var r = await Run(dir);
+        var t1 = board.Get("task-1")!;
+        Check(r.Status == ProjectStatus.NeedsAttention && t1.State == TaskState.Blocked && t1.Note!.Contains("a Git push") && !Names().Contains("Reviewer:task-1"), "a command that pushed, reported by the Developer, blocks the task before its review: " + t1.Note);
+    }
+    {
+        Reset();
+        var (dir, board, _) = Team(pm: _ => twoTasks, dev: _ => DevJson("built"), review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true);
+        var (a2, e2) = await dir.AskAsync("what is the plan?", "Project data", CancellationToken.None);
+        var asked = calls.Where(c => c.Agent == "Project Chat").ToList();
+        Check(asked.Count == 1 && asked[0].Sandbox == SandboxMode.ReadOnly && asked[0].Prompt.Contains("Project data") && a2 is not null, "Ask with AI is ONE read-only run with only the given data: " + e2);
+    }
 }
 finally
 {
@@ -821,6 +963,7 @@ sealed class Fake(string name, Func<string, string, string> work, List<Call> cal
             onActivity(new ActivityEvent($"cmd-{++n}", ActivityKind.Command, command, exit == 0 ? ActivityStatus.Completed : ActivityStatus.Failed, DateTime.UtcNow.AddTicks(n), DateTime.UtcNow.AddTicks(n), null, exit));
     }
     public override Agent AsReadOnly() => new Fake(Name, work, calls, enter, leave, SandboxMode.ReadOnly) { Strict = Strict, Ran = Ran };
+    public override Agent AsAnswerOnly() => new Fake("Project Chat", (_, _) => "An answer.", calls, enter, leave, SandboxMode.ReadOnly) { Strict = true };
 
     public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
                                                 CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,

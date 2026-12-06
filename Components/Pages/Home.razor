@@ -652,6 +652,14 @@
                     </label>
                     <span class="mcp-meta proj-profile-text">@ProfileText(pj.Profile)</span>
                 </div>
+                <div class="task-pm-row proj-approval-row">
+                    <label class="task-inline" title="How much the project asks you. Manual: you approve the plan and every task. Supervised: you approve the plan. Autonomous: a validated plan is approved by the app and the project goes on after every successful review. In every mode the merge into your branch, architecture changes, pushes, deployments and anything outside the project are yours. You can switch at any time; it counts from the next gate.">Approval
+                        <select class="proj-approval-mode" value="@pj.Approval" @onchange="SetApproval">
+                            @foreach (var m in Enum.GetValues<ApprovalMode>()) { <option value="@m">@m</option> }
+                        </select>
+                    </label>
+                    <span class="mcp-meta proj-approval-text">@ApprovalGates.Label(pj.Approval)</span>
+                </div>
                 <div class="task-pm-row proj-context-row">
                     <label class="task-inline" title="What a Developer and the Reviewer are given from the approved blueprint and the project memory, at most. Requirements, security and global constraints and acceptance criteria are never cut: a task whose essentials do not fit is blocked with the reason.">Context budget
                         <input class="proj-context" type="number" min="@ContextBudget.MinTokens" max="@ContextBudget.MaxTokens" step="100" placeholder="@ContextBudget.For(pj.Profile).Tokens" value="@pj.ContextTokens" @onchange="SetContextTokens" disabled="@(running || pj.Status == ProjectStatus.Running)" />
@@ -698,7 +706,38 @@
                     }
                     @if (board.EffectiveMode == ProjectMode.Parallel) { <li class="proj-phase proj-phase-approval" data-state="@ApprovalState">Your approval</li> }
                 </ol>
-                @if (pj.Status == ProjectStatus.AwaitingApproval)
+                @if (pj.Status == ProjectStatus.AwaitingApproval && pj.Phase != ProjectPhase.PlanApproval)
+                {
+                    <div class="proj-accept-box">
+                        <p class="proj-await"><b>Manual mode: @(board.AwaitingAcceptance.Count == 1 ? "a task waits" : "tasks wait") for your acceptance.</b> The Reviewer approved @(board.AwaitingAcceptance.Count == 1 ? "it" : "them"); nothing later runs until you accept, or send it back with what should change.</p>
+                        @foreach (var held in board.AwaitingAcceptance)
+                        {
+                            var heldId = held.Id;
+                            <div class="proj-accept-task" data-task="@held.Id">
+                                <b>@held.Id @held.Title</b>
+                                @if (held.Report?.Summary is { Length: > 0 } heldSummary) { <div class="mcp-meta">@heldSummary</div> }
+                                <div class="task-pm-row">
+                                    <button class="proj-accept" data-task="@held.Id" @onclick="() => AcceptTaskAsync(heldId)" disabled="@ProjectActive">Accept</button>
+                                    <button class="secondary proj-sendback" data-task="@held.Id" @onclick="() => SendBackTaskAsync(heldId)" disabled="@(ProjectActive || string.IsNullOrWhiteSpace(projSendBackText))">Send back</button>
+                                </div>
+                            </div>
+                        }
+                        <textarea class="proj-sendback-text" rows="2" placeholder="What should change? (needed to send a task back)" @bind="projSendBackText" @bind:event="oninput"></textarea>
+                    </div>
+                }
+                @foreach (var needy in board.Tasks.Where(t => t.State == TaskState.Blocked && t.Note?.StartsWith(TaskBoard.AuthorizationNote, StringComparison.Ordinal) == true))
+                {
+                    var needyId = needy.Id;
+                    <div class="proj-authorize-box" data-task="@needy.Id">
+                        <p class="hint">@needy.Note</p>
+                        @foreach (var need in board.NeedsAuthorization(needy, true))
+                        {
+                            var (needAction, needEvidence) = need;
+                            <button class="secondary proj-authorize" data-task="@needy.Id" data-action="@needAction" @onclick="() => AuthorizeAction(needyId, needAction, needEvidence)" disabled="@ProjectActive">Authorize @ExternalActions.Name(needAction) for @needy.Id</button>
+                        }
+                    </div>
+                }
+                @if (pj.Status == ProjectStatus.AwaitingApproval && pj.Phase == ProjectPhase.PlanApproval)
                 {
                     var proposed = board.Proposed;
                     <div class="proj-plan-approval">
@@ -706,6 +745,13 @@
                         @if (pj.FinalRounds > 0 && pj.FinalFeedback is not null)
                         {
                             <p class="hint proj-plan-final-feedback">These tasks correct what the final review found: @pj.FinalFeedback</p>
+                        }
+                        @if (pj.ArchitectureChange)
+                        {
+                            <div class="proj-arch-diff">
+                                <p class="hint"><b>This plan answers your architecture change request</b> (@pj.ArchitectureRequest). In every mode only you approve it; completed work stays as it is.</p>
+                                <ul class="proj-arch-diff-list">@foreach (var line in ArchitectureDiff.Compute(pj.PreviousArchitecture, pj.Architecture)) { <li><code>@line</code></li> }</ul>
+                            </div>
                         }
                         <details class="proj-plan-box" open>
                             <summary>The Architect's plan</summary>
@@ -897,6 +943,86 @@
                         }
                     </details>
                 }
+                <details class="proj-steer" open>
+                    <summary>Steer the project — requests are accepted at any time and applied at the earliest safe boundary@(pj.Interventions.Count(i => i.Status == InterventionStatus.Queued) is var queuedCount and > 0 ? $" ({queuedCount} queued)" : "")</summary>
+                    <div class="task-pm-row proj-req-row">
+                        <select class="proj-req-kind" value="@projReqKind" @onchange="SetReqKind">
+                            <option value="Feedback">Instruction for a task</option>
+                            <option value="Priority">Change a task's priority</option>
+                            <option value="Requirement">Requirement (blueprint revision)</option>
+                            <option value="Memory">Project memory</option>
+                            <option value="Architecture">Architecture change (you approve the result)</option>
+                        </select>
+                        @if (projReqKind is "Feedback" or "Priority")
+                        {
+                            <select class="proj-req-target" value="@projReqTarget" @onchange="SetReqTarget">
+                                <option value="">Task…</option>
+                                @foreach (var t in board.Tasks.Where(t => t.State != TaskState.Completed && t.State != TaskState.Proposed)) { <option value="@t.Id">@t.Id @t.Title</option> }
+                            </select>
+                        }
+                        @if (projReqKind == "Priority")
+                        {
+                            <select class="proj-req-priority" value="@projReqPriority" @onchange="SetReqPriority">
+                                @foreach (var pr in Enum.GetValues<TaskPriority>()) { <option value="@pr">@pr</option> }
+                            </select>
+                        }
+                        @if (projReqKind == "Requirement")
+                        {
+                            <select class="proj-req-op" value="@projReqOp" @onchange="SetReqOp">
+                                <option value="add">Add</option><option value="modify">Change</option><option value="withdraw">Withdraw</option>
+                            </select>
+                            @if (projReqOp != "add")
+                            {
+                                <select class="proj-req-target" value="@projReqTarget" @onchange="SetReqTarget">
+                                    <option value="">Requirement…</option>
+                                    @foreach (var r in (projMemory?.Blueprint ?? []).Where(i => i.Kind == BlueprintKind.Requirement)) { <option value="@r.Id">@r.Id @MemoryExcerpt(r.Text)</option> }
+                                </select>
+                            }
+                        }
+                        @if (projReqKind == "Memory")
+                        {
+                            <select class="proj-req-op" value="@projReqOp" @onchange="SetReqOp">
+                                <option value="note">Add a note</option><option value="outdate">Mark an entry Outdated</option>
+                            </select>
+                            @if (projReqOp == "outdate")
+                            {
+                                <select class="proj-req-target" value="@projReqTarget" @onchange="SetReqTarget">
+                                    <option value="">Entry…</option>
+                                    @foreach (var en in (projMemory?.Entries ?? []).Where(en => en.Status != MemoryStatus.Outdated).TakeLast(30)) { <option value="@en.Id">@en.Id @MemoryExcerpt(en.Text)</option> }
+                                </select>
+                            }
+                        }
+                    </div>
+                    @if (!(projReqKind == "Priority" || projReqKind == "Requirement" && projReqOp == "withdraw" || projReqKind == "Memory" && projReqOp == "outdate"))
+                    {
+                        <textarea class="proj-req-text" rows="2" placeholder="@(projReqKind == "Architecture" ? "What should change in the architecture? The Architect plans it against the approved one and you approve the result; completed work stays." : "What do you want?")" @bind="projReqText" @bind:event="oninput"></textarea>
+                    }
+                    <div class="task-pm-row"><button class="proj-req-send" @onclick="SendRequest" disabled="@(!ReqReady)">Send request</button></div>
+                    @if (projSteerNotice is not null) { <p class="hint proj-steer-notice">@projSteerNotice</p> }
+                    @if (pj.Interventions.Count > 0)
+                    {
+                        <ul class="proj-requests">
+                            @foreach (var i in pj.Interventions.TakeLast(8).Reverse())
+                            {
+                                <li class="proj-request" data-id="@i.Id" data-status="@i.Status"><b>@i.Id</b> @i.Kind @(i.Target is null ? "" : i.Target) — <span class="proj-request-status">@i.Status</span>@(i.Result is null ? "" : ": " + i.Result)</li>
+                            }
+                        </ul>
+                    }
+                </details>
+                <details class="proj-chat" open>
+                    <summary>Project Chat — answers from the stored data, with no AI call unless you ask for one</summary>
+                    <div class="proj-chat-log">
+                        @foreach (var line in ChatSnapshot())
+                        {
+                            <div class="proj-chat-line proj-chat-@(line.Who.StartsWith("You") ? "you" : "project")"><b>@line.Who</b> <span class="proj-chat-text">@line.Text</span>@if (line.Source is not null) { <span class="mcp-meta"> (@line.Source)</span> }</div>
+                        }
+                    </div>
+                    <div class="task-pm-row">
+                        <input class="proj-chat-input" placeholder="Progress, what runs now, a task (task-2), a requirement (R3), what is blocked or waits for me…" @bind="projChatInput" @bind:event="oninput" @onkeydown="ChatKey" />
+                        <button class="proj-chat-send" @onclick="SendChat" disabled="@(string.IsNullOrWhiteSpace(projChatInput))">Ask</button>
+                        <button class="secondary proj-chat-ai" @onclick="AskAiAsync" disabled="@(projAsking || (string.IsNullOrWhiteSpace(projChatInput) && projChatPending.Length == 0))" title="One read-only run of the Reviewer's model with only the stored data that concerns the question: no tools, no changes. It uses the usage budget.">@(projAsking ? "Asking…" : "Ask with AI")</button>
+                    </div>
+                </details>
                 @if (pj.ExternalNotice is { } outside)
                 {
                     <p class="hint proj-external">@outside <button class="secondary proj-external-dismiss" @onclick="DismissExternalNotice">Dismiss</button></p>
