@@ -27,6 +27,8 @@ items C1–C3 (contracts) and S1–S4 (project state) are folded into phases 1�
 - **A8.** No-progress detection is configurable and counts meaningful progress, not just activity.
 - **A9.** Every existing security control and backward compatibility are preserved.
 
+**Implementation status (2026-12-06): all seven phases are implemented and merged locally into `main` (not pushed). Feature freeze: only fixes from release verification, no new features, no refactoring.** Known limitations and what is still to verify: `docs/RELEASE.md`.
+
 ## Where we are (gap analysis)
 
 | # | Requirement | Today | Status |
@@ -48,7 +50,7 @@ items C1–C3 (contracts) and S1–S4 (project state) are folded into phases 1�
 
 Each phase ships on its own, keeps every existing test green, and has its own plan, its own branch and the same TDD process as Part 1.
 
-### Phase 1 — Project store, blueprint and memory model (foundation)
+### Phase 1 — Project store, blueprint and memory model (foundation) — **implemented**
 
 - **What it builds**
   - A `ProjectStore` per project (`tasks\<workflow>\<hash>.project.json`).
@@ -66,7 +68,7 @@ Each phase ships on its own, keeps every existing test green, and has its own pl
 - **Security**: everything stored goes through `Redaction`. Size caps apply per layer. The file lives outside the workspace, so agents can't write it.
 - **Tests**: unit tests for the store, revision immutability, caps, redaction and migration of an old board.
 
-### Phase 2 — Validated agent contracts (Architect, Developer, Reviewer)
+### Phase 2 — Validated agent contracts (Architect, Developer, Reviewer) — **implemented**
 
 - **What it builds**
   - Built-in JSON schemas for each role:
@@ -84,7 +86,7 @@ Each phase ships on its own, keeps every existing test green, and has its own pl
   - The old `approved`/`feedback` review still parses.
 - **Tests**: unit tests for each schema, the one retry, the completion rule and the PM's references to the blueprint. One e2e run with the fake Codex where the Developer first answers in the wrong shape.
 
-### Phase 3 — Context Builder and memory updates (the token win)
+### Phase 3 — Context Builder and memory updates (the token win) — **implemented**
 
 - **What it builds**
   - **Context Builder**: deterministic C# that, for a role and task, selects:
@@ -106,7 +108,7 @@ Each phase ships on its own, keeps every existing test green, and has its own pl
   - token-size regression tests comparing prompts before and after on a fixed fixture;
   - tokens and cost per verified task, recorded and shown (A4).
 
-### Phase 4 — Checkpoints, verification reuse and no-progress detection
+### Phase 4 — Checkpoints, verification reuse and no-progress detection — **implemented**
 
 - **What it builds**
   - **Checkpoints after every approved task.**
@@ -129,7 +131,7 @@ Each phase ships on its own, keeps every existing test green, and has its own pl
   build output and temp folders, plus a user-editable exclude list (A6).
 - **Tests**: unit tests for checkpoint, restore, evidence invalidation and stall detection. One e2e restore in a Waterfall project.
 
-### Phase 5 — Approval modes and interventions
+### Phase 5 — Approval modes and interventions — **implemented**
 
 - **What it builds**
   - **Approval modes**, independent of Waterfall and Parallel:
@@ -149,7 +151,7 @@ Each phase ships on its own, keeps every existing test green, and has its own pl
   - Autonomous never pushes or merges into the user's branch: the Parallel merge stays a human approval.
 - **Tests**: unit tests for each mode's gates and for a mode switch mid-run. An e2e with Manual approval of one task.
 
-### Phase 6 — Change management (bugs and changes after completion)
+### Phase 6 — Change management (bugs and changes after completion) — **implemented**
 
 - **What it builds**
   - **Report bug** and **change request**, also on a Completed project.
@@ -162,7 +164,7 @@ Each phase ships on its own, keeps every existing test green, and has its own pl
   - The impact list is shown before any work starts.
 - **Tests**: unit tests for impact analysis on a fixture graph. One e2e for a bug on a finished Waterfall project.
 
-### Phase 7 — Live project dashboard
+### Phase 7 — Live project dashboard — **implemented**
 
 - **What it builds**: extend the Project panel, all from authoritative state:
   - phase and iteration;
