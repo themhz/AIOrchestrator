@@ -102,7 +102,7 @@ public static class ProjectManager
     }
 
     // A component item is "<name>: <responsibility>" (ProjectMemory.CommitArchitecture): its name, at most 80 characters.
-    private static string ComponentName(string text)
+    internal static string ComponentName(string text)
     {
         var name = text.Split(": ", 2)[0].Trim();
         return name.Length <= 80 ? name : name[..80] + "…";

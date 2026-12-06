@@ -83,5 +83,74 @@ public static partial class ContextBuilder
         return sb.ToString();
     }
 
+    // What a role needs for a task (role: implement or review), or null when the task names no requirement (a manual task, a board from before the
+    // contracts): its prompt stays as it was. Only APPROVED blueprint items are used for the architecture; never the plan text or an agent's prose.
+    public static IReadOnlyList<ContextItem>? Select(string role, TaskItem task, TaskBoard board, ProjectMemory memory)
+    {
+        if (task.Requirements.Count == 0) return null;
+        var blueprint = memory.Blueprint;
+        var byId = blueprint.ToDictionary(i => i.Id);
+        var reqs = task.Requirements.ToHashSet();
+        var items = new List<ContextItem>();
+        foreach (var id in task.Requirements.Distinct())
+            if (byId.TryGetValue(id, out var r) && r.Kind == BlueprintKind.Requirement) items.Add(new(id, "Requirements", r.Text, "", ContextKeep.Essential, 0));
+
+        var approved = blueprint.Where(i => i.Status == MemoryStatus.Approved).ToList();
+        bool Touches(BlueprintItem i) => i.Refs.Count == 0 || i.Refs.Any(r => reqs.Contains(r) || task.Components.Contains(r));
+        // the Architect's constraints name no requirement: each one holds for the whole project, so each is essential (a security one too)
+        foreach (var k in approved.Where(i => i.Kind == BlueprintKind.Constraint && (i.Essential || Touches(i))))
+            items.Add(new(k.Id, "Constraints", k.Text, "", ContextKeep.Essential, 0, k.Essential ? "security" : null));
+        foreach (var d in approved.Where(i => i.Kind == BlueprintKind.Decision && Touches(i)))
+            items.Add(Split(d.Id, "Decisions", d.Text, ContextKeep.Optional, 2));
+        var components = task.Components.Distinct().Select(id => byId.GetValueOrDefault(id)).Where(c => c is { Kind: BlueprintKind.Component, Status: MemoryStatus.Approved }).ToList();
+        foreach (var c in components)
+            items.Add(new(c!.Id, "Components", ProjectManager.ComponentName(c.Text), c.Text + (c.Files.Count > 0 ? "\nFiles: " + string.Join(", ", c.Files) : ""), ContextKeep.Keep, 4));
+        var names = components.Select(c => ProjectManager.ComponentName(c!.Text)).ToList();
+        foreach (var x in approved.Where(i => i.Kind == BlueprintKind.Interface && names.Any(n => i.Text.Contains(n, StringComparison.Ordinal))))
+            items.Add(Split(x.Id, "Interfaces", x.Text, ContextKeep.Optional, 1));
+
+        // the dependencies, direct and indirect (every task the task builds on): their reports, labelled as reports - never their raw results
+        var closure = new List<(TaskItem Task, bool Direct)>();
+        var seen = new HashSet<string> { task.Id };
+        var queue = new Queue<(string Id, bool Direct)>(task.Dependencies.Select(d => (d, true)));
+        while (queue.Count > 0)
+        {
+            var (id, direct) = queue.Dequeue();
+            if (!seen.Add(id) || board.Get(id) is not { } dep) continue;
+            closure.Add((dep, direct));
+            foreach (var next in dep.Dependencies) queue.Enqueue((next, false));
+        }
+        if (role == "implement")
+            foreach (var (dep, direct) in closure)
+                items.Add(new(dep.Id, "Dependencies", dep.Title, dep.Report is { } rep ? ReportText(rep) : "", ContextKeep.Keep, direct ? 5 : 3,
+                              (direct ? "" : "indirect dependency; ") + ReportLabel(dep, memory)));
+
+        // the knowledge that concerns it (its requirements, its files, its dependencies), with its status; Outdated knowledge is left out
+        var related = closure.Select(c => c.Task.Id).Append(task.Id).ToHashSet();
+        foreach (var e in memory.Entries.Where(e => e.Layer == MemoryLayer.Knowledge && e.Status != MemoryStatus.Outdated
+                                                     && (e.Refs.Any(reqs.Contains) || e.Files.Any(task.Files.Contains) || e.TaskId is { } t && related.Contains(t))))
+            items.Add(Split(e.Id, "Knowledge", e.Text, ContextKeep.Optional, 0) with { Label = e.Status.ToString() });
+        return items;
+    }
+
+    private static string ReportText(DeveloperReport r)
+    {
+        var sb = new StringBuilder("Summary: ").Append(r.Summary);
+        if (r.FilesChanged.Count > 0) sb.Append("\nFiles: ").Append(string.Join(", ", r.FilesChanged));
+        if (r.NotesForNext.Length > 0) sb.Append("\nNotes for the next task: ").Append(r.NotesForNext);
+        return sb.ToString();
+    }
+
+    // What a dependency's report is worth: a report is the Developer's claim; the Reviewer's approval is what the app recorded
+    private static string ReportLabel(TaskItem dep, ProjectMemory memory) =>
+        (dep.Report is null ? "no report; " : "reported by its Developer; ") + (dep.ReviewApproved ? "approved by the Reviewer" : "not reviewed");
+
+    // A long text: its first 100 characters as the title, the whole text as the body (shown when it fits)
+    private static ContextItem Split(string id, string section, string text, ContextKeep keep, int priority)
+    {
+        var line = OneLine(text);
+        return line.Length <= 100 ? new(id, section, line, "", keep, priority) : new(id, section, line[..100].TrimEnd() + "…", text, keep, priority);
+    }
+
     private static string OneLine(string s) => s.Replace("\r", " ").Replace("\n", " ").Trim();
 }

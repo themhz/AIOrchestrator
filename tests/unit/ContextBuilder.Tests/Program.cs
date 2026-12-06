@@ -44,5 +44,72 @@ Console.WriteLine("1. the budget and the fitting");
     Check(ContextBuilder.Fit([It("E4", "Knowledge", 0, label: "Assumed")], new ContextBudget(10_000, 40_000)).Text.Contains("[E4] title E4 (Assumed)"), "a label stays on the ID line");
 }
 
+Console.WriteLine("2. the selection per role: the approved blueprint, the dependencies' reports, the relevant knowledge");
+{
+    var agents = new HashSet<string> { "agent-1", "agent-2", "agent-3" };
+    var arch = new ArchitectContract("A shop.", [new ArchComponent("Login", "signs users in", ["R1"], ["src/login.ts"]), new ArchComponent("Payments", "charges cards", ["R2"], ["src/pay.ts"])],
+        [new ArchInterface("PayApi", ["Payments", "Bank"], "REST"), new ArchInterface("AuthApi", ["Login"], "OAuth")], [new ArchDataItem("User", "id")],
+        [new ArchDecision("Use JWT", "stateless", ["R1"]), new ArchDecision("Stripe for cards", "cards", ["R2"]), new ArchDecision("TypeScript everywhere", "one language", [])],
+        [new ArchConstraint("No secrets in the client", "security"), new ArchConstraint("ESLint on every file", "convention")], new ArchCommands("", "npm test", ""), [], []);
+    (TaskBoard Board, ProjectMemory Memory) Project(bool approved = true)
+    {
+        var b = new TaskBoard("wf", null);
+        b.SetTeam("agent-1", ["agent-2"], "agent-3", agents);
+        TaskItem Add(string title, string[] reqs, string[] comps, string[] deps)
+        {
+            b.Add(new TaskInput(title, "", TaskPriority.Medium, ["it works"], deps, "agent-2", TaskState.Pending), agents, out var t);
+            (t!.Requirements, t.Components) = ([.. reqs], [.. comps]);
+            return t;
+        }
+        var login = Add("Login", ["R1"], ["C1"], []);
+        var session = Add("Session", ["R1"], ["C1"], [login.Id]);
+        Add("Pay", ["R2"], ["C2"], [session.Id]);
+        var other = Add("Logout", ["R3"], [], []);
+        DeveloperReport Report(string what) => new("done", what + " summary", ["src/" + what + ".ts"], [], [], [], [], what + " notes for next");
+        foreach (var t in new[] { login, session, other }) (t.State, t.Result, t.Report, t.ReviewApproved) = (TaskState.Completed, "RAW-OUTPUT of " + t.Title, Report(t.Title), true);
+        var m = new ProjectMemory("wf", null);
+        m.SyncRequirements("- Users log in\n- Users pay\n- Users log out", "user");
+        (b.Project.Status, b.Project.Phase, b.Project.ArchitectId, b.Project.Architecture, b.Project.Plan) =
+            (approved ? ProjectStatus.Running : ProjectStatus.AwaitingApproval, approved ? ProjectPhase.Execution : ProjectPhase.PlanApproval, "agent-1", Contracts.ToJson(arch), Contracts.Render(arch));
+        m.Observe(b);
+        return (b, m);
+    }
+    string Show(IReadOnlyList<ContextItem>? items) => items is null ? "(null)" : ContextBuilder.Fit(items, new ContextBudget(50_000, 200_000)).Text;
+
+    var (board, memory) = Project();
+    var pay = board.Get("task-3")!;
+    var dev = ContextBuilder.Select("implement", pay, board, memory)!;
+    var text = Show(dev);
+    string[] Ids(IEnumerable<ContextItem> xs) => [.. xs.Select(x => x.Id)];
+    Check(dev.Any(x => x is { Id: "R2", Keep: ContextKeep.Essential } && x.Title == "Users pay") && !Ids(dev).Contains("R1") && !Ids(dev).Contains("R3"), "the task's requirements by ID, essential; no other requirement:\n" + text);
+    Check(dev.Count(x => x.Section == "Constraints" && x.Keep == ContextKeep.Essential) == 2, "every approved constraint is global (the Architect's constraints name no requirement): essential, the security one too");
+    Check(Ids(dev).Contains("D2") && Ids(dev).Contains("D3") && !Ids(dev).Contains("D1"), "the decisions that refer to its requirements, and the project-wide ones");
+    Check(dev.Any(x => x is { Id: "C2", Keep: ContextKeep.Keep, Title: "Payments" }) && !Ids(dev).Contains("C1") && Ids(dev).Contains("I1") && !Ids(dev).Contains("I2"), "its components (kept), and the interfaces that name them");
+    Check(dev.Any(x => x.Id == "task-2" && x.Keep == ContextKeep.Keep && x.Body.Contains("Session summary") && x.Body.Contains("Session notes for next") && x.Body.Contains("src/Session.ts") && x.Label == "reported by its Developer; approved by the Reviewer"),
+          "a dependency's report: summary, files and notes, labelled as reported:\n" + text);
+    Check(dev.Any(x => x.Id == "task-1" && x.Keep == ContextKeep.Keep && x.Label!.StartsWith("indirect dependency")), "an indirect dependency is kept too, and says it is indirect");
+    Check(!text.Contains("RAW-OUTPUT") && !Ids(dev).Contains("task-4") && !text.Contains("Logout"), "never a raw result, never a task it does not depend on");
+
+    var session = board.Get("task-2")!;
+    (session.Report, session.ReviewApproved) = (null, false);
+    Check(ContextBuilder.Select("implement", pay, board, memory)!.Single(x => x.Id == "task-2") is { Body: "", Label: "no report; not reviewed" }, "a dependency completed by hand: its title only, and what it lacks");
+
+    memory.Remember(MemoryLayer.Knowledge, MemoryStatus.Assumed, "Card refunds fail on weekends", "app", "note1", refs: ["R2"]);
+    memory.Remember(MemoryLayer.Knowledge, MemoryStatus.Assumed, "Old note about payments", "app", "note2", refs: ["R2"]);
+    memory.Remember(MemoryLayer.Knowledge, MemoryStatus.Assumed, "Login is slow", "app", "note3", refs: ["R1"]);
+    memory.SetStatus(memory.Entries.Single(e => e.Key == "note2").Id, MemoryStatus.Outdated, "app");
+    var known = ContextBuilder.Select("implement", pay, board, memory)!.Where(x => x.Section == "Knowledge").ToList();
+    Check(known.Count == 1 && known[0] is { Label: "Assumed", Keep: ContextKeep.Optional } && known[0].Title.Contains("Card refunds"), "relevant knowledge with its status; Outdated and unrelated entries are left out");
+
+    var rev = ContextBuilder.Select("review", pay, board, memory)!;
+    Check(!rev.Any(x => x.Section == "Dependencies") && rev.Any(x => x.Id == "R2") && rev.Any(x => x.Id == "C2"), "the Reviewer gets no dependency reports");
+
+    var (pb, pm) = Project(approved: false);
+    var proposed = ContextBuilder.Select("implement", pb.Get("task-3")!, pb, pm)!;
+    Check(proposed.All(x => x.Section is "Requirements" or "Dependencies"), "items the person has not approved are not used (the approved blueprint is the source)");
+    pay.Requirements = [];
+    Check(ContextBuilder.Select("implement", pay, board, memory) is null, "a task without requirement IDs: no context (today's prompt)");
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASSED" : $"{failures} FAILED");
 return failures == 0 ? 0 : 1;
