@@ -184,6 +184,19 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   **no AI call**; for anything else, *Ask with AI* is one read-only run of the Reviewer's model with only the stored data that concerns the question, no tools
   and no changes. The chat history (last 200 messages, redacted) is kept with the project and never sent to an agent on its own. A task whose plan or reported commands name an external action (a Git push, a deployment, publishing, a network or system change) does not
   start, or is blocked, until you **authorize that action for that task** (not inherited, not widening any sandbox); the app itself never pushes or deploys.
+- **Bug reports and change requests** (during or after the project, in *Steer the project*; as many cycles as you like, the project is never restarted): the report is
+  **analysed without an AI call** from requirement IDs, components, task ids, files and the task dependencies (an ID or a path of the project is matched exactly; words
+  are never interpreted). The impact is shown **before any work starts**: the completed tasks it touches, the dependents that stay **At risk**, the memory entries and
+  evidence that would become invalid. Nothing is guessed: when nothing reliable is found, or a hint names something that does not exist, the report asks you (add a
+  hint and analyse again, or dismiss it). A focused **corrective task** is made from a template (the touched tasks' requirements, components, files and required tests
+  carried over as the regression), approved by you (Manual, Supervised) or automatically (Autonomous, when the analysis was reliable and no external action is named).
+  Approving a *change request* that rewrites a requirement records a **versioned blueprint revision** (refused if the blueprint moved on since you looked); only the
+  touched tasks' memory becomes Outdated and only their evidence invalid. After the fix, what it **really changed** decides the dependents: a file they own, or an
+  interface, database, configuration or dependency file, makes them **re-checked** (a tests-only task, at most two rounds); otherwise they are **Cleared**; when the fix
+  reports no changed files the dependents stay At risk and you decide. A touched task is **Verified again only after** the corrective task passed the Reviewer and its
+  copy of that task's required tests passed. The project returns to Completed **only when nothing is unverified** (no dependent still At risk, every touched task verified again); otherwise it stops with Needs attention and names them, and you re-check them or accept the change without full re-verification (recorded as Accepted, never Verified); the **final review is repeated only** for a significant cross-component change
+  (interface, database or dependency files, or several components) or when you ask. Unaffected tasks keep their state, memory, evidence and checkpoints. A Parallel
+  project already merged into your branch is not reopened.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
   merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->
@@ -372,6 +385,7 @@ Agent.cs                     one `codex exec` run, with every security check
 ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, MCP calls and the live agent activity (redaction, limits)
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
+Changes.cs   bug reports and change requests (Phase 6): impact analysis, corrective tasks, invalidation, re-check and verification
 Approval.cs, Interventions.cs, ProjectChat.cs, ChatStore.cs, ProjectMemoryPerson.cs   approval modes, the person's requests, external-action authorizations, the Project Chat and the person's blueprint revisions (Phase 5)
 CheckpointService.cs, CheckpointRestore.cs, CheckpointStore.cs, ShadowRepo.cs, FileSnapshots.cs, RestoreWriter.cs, CheckpointPolicy.cs, TestEvidence.cs, ProgressTracker.cs   checkpoints, restore, test evidence and no-progress detection (Phase 4)
 ProjectDirector.cs, AgentSteps.cs   the autonomous team (phases, correction limits, the approval merge) and the shared "run an agent as a step"
@@ -469,6 +483,7 @@ What was built and fixed on the way to v1.0, in order. Every step was tested aga
 - **Project memory** - a versioned Blueprint (requirements with stable IDs, revisions that are never rewritten) and a memory of the plan, the tasks and the known issues, kept by the app beside the board and shown in the Project panel. No new AI calls.
 - **Context Builder** - project prompts are built from the approved blueprint and the memory within a configurable budget (essentials never cut); memory updates only from validated reports; freshness by file hashes; cost per verified task, estimated apart from reported.
 - **Approval modes and interventions** - Manual / Supervised / Autonomous at project level, switchable at safe boundaries; requests applied between agent runs; versioned requirement and architecture changes with completed work kept; a read-only Project Chat answering from stored data (optional *Ask with AI*); external actions blocked until explicitly authorized.
+- **Change management** - bug reports and change requests on a running or finished project: deterministic impact analysis (requirement IDs, components, task ids, files, dependencies; no AI call), the impact shown before any work, focused corrective tasks from a template, versioned requirement changes, selective invalidation of memory and evidence, dependents At risk until the fix's real effect (files, interface, database, configuration, dependency) is known, re-verification only after the Reviewer and the tests, the final review repeated only for significant changes, repeated cycles without a restart.
 - **Checkpoints and recovery** - a checkpoint (files, board, memory) after every approved task, restore with typed confirmation and Undo, outside changes never overwritten silently, secrets never captured; test evidence reused only while its files, manifests, configuration and tool executables are unchanged; no-progress detection.
 - **Agent contracts** - every project role answers a JSON contract the app validates (one correction run, never a loop); every mandatory requirement is covered by a task or deferred with a reason; stable criterion and test IDs; a task completes only on a valid, consistent review, also in Economy; observed command evidence kept apart from what agents report.
 

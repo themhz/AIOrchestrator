@@ -57,6 +57,21 @@ public sealed partial class ProjectMemory
         }
     }
 
+    // A touched task is Verified again (by the app, never by a person or an agent) after the corrective work passed the Reviewer and its own required tests (ChangeFlow.Finish).
+    // The files' hashes are taken again, so that freshness compares with the files as they are now. False when the task has no Reviewer-approved completion entry.
+    public bool ReverifyTask(TaskItem t, string reason, bool hashFiles)
+    {
+        lock (gate)
+        {
+            if (!t.ReviewApproved || CompletionOf(t) is not { } e || e.Status is MemoryStatus.Assumed or MemoryStatus.Proposed or MemoryStatus.Approved) return false;
+            if (e.Status == MemoryStatus.Verified) return true;
+            if (SetStatus(e.Id, MemoryStatus.Verified, "app") is not null) return false;
+            e.OutdatedBecause = null;
+            if (hashFiles && Workspace is { } ws && HashesOf(ws, e.Files) is { Count: > 0 } hashes) e.Hashes = hashes;
+            return true;
+        }
+    }
+
     // The completion entries of these tasks become Outdated (the requirement they built was changed after their verification). Returns how many did.
     public int MarkTasksOutdated(IEnumerable<TaskItem> tasks, string reason)
     {

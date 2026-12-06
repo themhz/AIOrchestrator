@@ -1,0 +1,175 @@
+// Bug reports and change requests (Phase 6; fake Codex, waterfall projects): a bug on a FINISHED project is analysed without an AI call and the impact (what it touches, what is
+// at risk) is shown before anything runs; approving runs only a corrective task and its review - the touched task's memory is Outdated and Verified again after the Reviewer, the
+// dependent is Cleared from what the fix really changed, nothing unaffected runs again, the final review is not repeated; a second cycle with a rewritten requirement (a blueprint
+// revision) and the final review requested; a report whose impact cannot be determined asks the person; Autonomous goes on by itself. No AI requests.
+const target = await (await fetch("http://localhost:9333/json")).json();
+const ws = new WebSocket(target.find(t => t.type === "page").webSocketDebuggerUrl);
+await new Promise(r => (ws.onopen = r));
+let id = 0; const pending = new Map();
+ws.onmessage = m => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
+const send = (method, params = {}) => new Promise(r => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+const ev = async expr => { const r = (await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true })).result; if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails)); return r.result.value; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const q = s => JSON.stringify(s);
+const center = sel => ev(`(()=>{const e=document.querySelector(${q(sel)}); if(!e) return null; const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+const mouse = (type, x, y, clickCount = 1) => send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount, buttons: type === "mouseReleased" ? 0 : 1 });
+const clickAt = async (x, y) => { await mouse("mouseMoved", x, y); await mouse("mousePressed", x, y); await mouse("mouseReleased", x, y); await sleep(400); };
+const click = async sel => { await ev(`document.querySelector(${q(sel)})?.scrollIntoView({block:"center"})`); await sleep(150); const c = await center(sel); if (!c) throw new Error("nothing to click: " + sel); await clickAt(c.x, c.y); };
+const type = async (sel, text) => { await ev(`(()=>{const e=document.querySelector(${q(sel)});e.value=${q(text)};e.dispatchEvent(new Event('input',{bubbles:true}))})()`); await sleep(300); };
+const pick = async (sel, value) => { await ev(`(()=>{const e=document.querySelector(${q(sel)});e.value=${q(value)};e.dispatchEvent(new Event('change',{bubbles:true}))})()`); await sleep(450); };
+const check = (label, cond, extra) => { console.log((cond ? "PASS" : "FAIL") + "  " + label + (extra ? "  " + extra : "")); if (!cond) process.exitCode = 1; };
+const txt = sel => ev(`document.querySelector(${q(sel)})?.innerText ?? null`);
+const disabled = sel => ev(`document.querySelector(${q(sel)})?.disabled ?? null`);
+const exists = sel => ev(`!!document.querySelector(${q(sel)})`);
+
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+const E = process.env;
+const LOG = E.STUBLOG, WDIR = E.AIORCHESTRATOR_WORKFLOWS, HDIR = E.AIORCHESTRATOR_HISTORY, TDIR = E.AIORCHESTRATOR_TASKS, PMFILE = E.STUBPMFILE, WS = E.AIORCHESTRATOR_WSROOT, EXECLOG = E.STUBEXECLOG,
+  TRUST = E.STUBTRUSTFILE, CFGMODE = E.STUBCONFIGMODEFILE, USERCFG = E.STUBCONFIGFILE;
+const names = () => (fs.existsSync(LOG) ? fs.readFileSync(LOG, "utf8") : "").split("===CALL===").slice(1).map(s => s.replace(/^\r?\n/, "").split(/\r?\n/)[0].trim());
+const calls = () => (fs.existsSync(LOG) ? fs.readFileSync(LOG, "utf8") : "").split("===CALL===").slice(1).map(s => s.replace(/^\r?\n/, ""));
+const execs = () => (fs.existsSync(EXECLOG) ? fs.readFileSync(EXECLOG, "utf8") : "").split(String.fromCharCode(10)).filter(Boolean).map(l => JSON.parse(l));
+const cdOf = x => x.argv[x.argv.indexOf("--cd") + 1];
+const sandboxOf = x => x.argv[x.argv.indexOf("--sandbox") + 1];
+const git = (cwd, ...args) => { try { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); } catch (e) { return "ERR:" + (e.stderr ?? e.message); } };
+const fresh = async () => { await send("Page.navigate", { url: "http://localhost:5199/" }); await sleep(3500); };
+const loadFile = async name => { await click(".wfbar .wf-load-btn"); await sleep(500); const pt = await ev(`(()=>{const r=[...document.querySelectorAll('.wf-row')].find(r=>r.querySelector('.wf-row-name').innerText===${q(name)});const b=r?.querySelector('.wf-load');if(!b)return null;const x=b.getBoundingClientRect();return{x:x.left+x.width/2,y:x.top+x.height/2}})()`); if (!pt) throw new Error("not listed: " + name); await clickAt(pt.x, pt.y); await sleep(800); if (await ev(`!!document.querySelector(".wf-confirm")`)) { await click(".wf-confirm"); await sleep(700); } };
+const records = () => fs.readdirSync(HDIR).filter(f => f.endsWith(".json")).sort().map(f => JSON.parse(fs.readFileSync(path.join(HDIR, f), "utf8")));
+const boardOf = wf => { const d = path.join(TDIR, wf); return JSON.parse(fs.readFileSync(path.join(d, fs.readdirSync(d).find(f => f.endsWith(".json"))), "utf8")); };
+const idle = async (seconds = 240) => { for (let i = 0; i < seconds * 5; i++) { await sleep(200); if (!(await exists(".proj-running")) && (await disabled(".proj-stop")) === true) { await sleep(400); return true; } } return false; };
+const waitFor = async (cond, seconds = 120) => { for (let i = 0; i < seconds * 5; i++) { if (await cond()) return true; await sleep(200); } return false; };
+const status = () => txt(".proj-status-text");
+const phases = () => ev(`JSON.stringify([...document.querySelectorAll('.proj-phase')].map(p=>p.innerText+':'+p.dataset.state))`).then(JSON.parse);
+const editAgent = async (n, instr) => { await click(`#node-${n} button.settings`); await sleep(600); await type(".form-panel textarea", instr); await click(".form-panel button:not(.secondary)"); await sleep(400); };
+
+const Rq = { id: "requirements", type: "requirements", x: 40, y: 100, slot: 0 };
+const wf = (name, workspace, ns, connections = [], requirements = "build a small shop") => fs.writeFileSync(path.join(WDIR, name + ".json"), JSON.stringify({ version: 1, requirements, workspace, nodes: ns, connections }));
+const folder = name => { const d = path.join(WS, name); fs.mkdirSync(d, { recursive: true }); return d; };
+fs.mkdirSync(WDIR, { recursive: true });
+
+await send("Page.enable");
+await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 1700, deviceScaleFactor: 1, mobile: false });
+
+
+const J = o => JSON.stringify(o);
+const ARCH = { summary: "PLAN: the catalog first, then the checkout",
+  components: [{ name: "CatalogPage", responsibility: "lists the products", requirements: ["R1"], files: ["src/catalog.js"] },
+               { name: "CheckoutFlow", responsibility: "takes the payment", requirements: ["R2"], files: ["src/checkout.js"] }],
+  interfaces: [], dataModel: [], decisions: [{ decision: "Prices are integer cents", reason: "no rounding errors", requirements: ["R2"] }],
+  constraints: [{ constraint: "Never store card numbers", kind: "security" }], commands: { build: "", test: "", run: "" }, risks: [], order: ["CatalogPage", "CheckoutFlow"] };
+const report = (summary, files, openIssues, notesForNext) => ({ status: "done", summary, filesChanged: files, commands: [], decisions: [], limitations: [], openIssues, notesForNext });
+const task = (key, title, agent, requirements, components, dependsOn) => ({ key, title, description: "d", priority: "Medium", complexity: "normal",
+  acceptanceCriteria: [title + " works"], dependsOn, agent, requirements, components, files: [], tests: [], risk: "low", deliverables: [] });
+
+
+const read = (d, f) => (fs.existsSync(path.join(d, f)) ? fs.readFileSync(path.join(d, f), "utf8") : null);
+const shadowOf = () => { const all = []; const walk = d => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) { if (e.name.endsWith(".shadow")) all.push(p); else if (!e.name.endsWith(".checkpoints")) walk(p); } } }; walk(TDIR); return all[0]; };
+const openPanel = async () => { await ev(`document.querySelector('.proj-checkpoints')?.setAttribute('open','')`); await sleep(300); };
+
+
+const readF = (d, f) => (fs.existsSync(path.join(d, f)) ? fs.readFileSync(path.join(d, f), "utf8") : null);
+const setup = async (name, tasks, mode, devBLines = "") => {
+  const dir = folder(name);
+  wf(name, dir, [Rq,
+    { id: "agent-1", type: "agent", x: 460, y: 100, slot: 1, name: "Architect", instructions: "ARCH\nSTUBFINAL " + J(ARCH) },
+    { id: "agent-2", type: "agent", x: 40, y: 700, slot: 2, name: "DevA", instructions: "DEVA\nSTUBFINAL " + J(report("catalog built", ["src/catalog.js"], [], "")) + "\nSTUBWRITE src/catalog.js catalog-v1", sandbox: "workspace-write" },
+    { id: "agent-4", type: "agent", x: 460, y: 700, slot: 3, name: "DevB", instructions: "DEVB\nSTUBFINAL " + J(report("checkout built", ["src/checkout.js"], [], "")) + "\nSTUBWRITE src/checkout.js checkout-v1" + devBLines, sandbox: "workspace-write" },
+    { id: "agent-3", type: "agent", x: 900, y: 100, slot: 4, name: "Reviewer", instructions: "REV\nSTUBFINAL {\"approved\":true}" }],
+    [], "- Users browse the catalog\n- Users pay at checkout");
+  fs.writeFileSync(PMFILE, J({ tasks, deferred: [] }));
+  for (const f of [LOG, EXECLOG, E.STUBFAILFILE]) fs.rmSync(f, { force: true });
+  await fresh(); await loadFile(name); await click(".proj-open"); await sleep(1200);
+  await pick(".proj-architect", "agent-1"); await pick(".proj-reviewer", "agent-3");
+  await click('.proj-dev-check[data-agent="agent-2"]'); await click('.proj-dev-check[data-agent="agent-4"]'); await sleep(400);
+  await pick(".proj-approval-mode", mode);
+  return dir;
+};
+const twoTasks = [task("a", "Build the catalog", "agent-2", ["R1"], ["C1"], []), task("b", "Build the checkout", "agent-4", ["R2"], ["C2"], ["a"])];
+const waitIdle = async (label, seconds = 150) => check(label, await idle(seconds), await status());
+const count = n => names().filter(x => x === n).length;
+const memoryOf = name => { const dir = path.join(TDIR, name, "project"); const f = fs.readdirSync(dir).filter(x => x.endsWith(".json") && !x.endsWith(".checkpoints.json") && !x.endsWith(".chat.json"))[0]; return JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")); };
+const completionOf = (name, taskId) => memoryOf(name).entries.filter(e => e.key.startsWith("done:") && e.taskId === taskId).at(-1);
+const finalReviews = () => calls().filter(c => c.startsWith("REV") && c.includes("Final review")).length;
+const report2 = async (kind, text, hints) => { await pick(".proj-req-kind", kind); await type(".proj-chg-hints", hints ?? ""); await type(".proj-req-text", text); await click(".proj-req-send"); };
+const ask = async question => { await type(".proj-chat-input", question); await click(".proj-chat-send"); return await txt(".proj-chat-log"); };
+const openChanges = async () => { await ev(`document.querySelector('.proj-changes')?.setAttribute('open','')`); await sleep(300); };
+
+console.log("-- 1: a bug on a finished project: the impact first (no AI call), then only the corrective work");
+{
+  await setup("chg", twoTasks, "Supervised");
+  await click(".proj-start");
+  check("the plan waits for approval", await waitFor(async () => (await disabled(".proj-approve-plan")) === false, 90), await status());
+  await click(".proj-approve-plan");
+  await waitIdle("the project is built");
+  check("the project is Completed (two tasks, one final review)", (await status()) === "Completed" && boardOf("chg").tasks.length === 2 && finalReviews() === 1, await status());
+  const before = names().length, devA = count("DEVA"), devB = count("DEVB");
+  const memBefore = completionOf("chg", "task-2");
+  await report2("Bug", "The catalog page shows no prices", "task-1");
+  check("the report is analysed at once: a change waits for approval", await waitFor(async () => await exists('.proj-change[data-id="CH1"][data-status="Planned"]'), 30), await txt(".proj-changes"));
+  await openChanges();
+  const panel = (await txt(".proj-changes")) ?? "";
+  check("the impact is listed before any work: task-1 is touched, task-2 (which depends on it) is At risk", /Touches \(re-opened\): task-1/.test(panel) && (await exists('.proj-atrisk[data-task="task-2"][data-state="At risk"]')), panel);
+  check("no agent ran for the analysis, the project is still Completed, completed work is untouched", names().length === before && (await status()) === "Completed" && boardOf("chg").tasks.filter(t => t.state === "Completed").length === 2, await status());
+  check("the corrective task is Proposed (not Pending)", boardOf("chg").tasks.some(t => t.state === "Proposed" && /^Fix CH1/.test(t.title)));
+  check("nothing is invalidated yet", completionOf("chg", "task-1").status === "Verified" && completionOf("chg", "task-2").status === memBefore.status);
+  const answer = await ask("what does CH1 affect?");
+  check("the chat answers from the stored data (no agent call): what it touches and what is at risk", /CH1/.test(answer ?? "") && /task-1/.test(answer ?? "") && /task-2 \(At risk\)/.test(answer ?? "") && names().length === before, answer?.slice(-300));
+  check("what waits for me names the change", /CH1/.test(await ask("what waits for me?")) && names().length === before);
+  await click(".proj-change-approve");
+  check("approved: only the corrective task runs (the project goes on by itself)", await waitFor(async () => count("DEVA") === devA + 1, 180), String(count("DEVA")));
+  await waitIdle("the project ends");
+  check("Completed again, without a restart", (await status()) === "Completed" && boardOf("chg").tasks.length === 3 && boardOf("chg").tasks.every(t => t.state === "Completed"), await status());
+  check("nothing unaffected ran again: task-2's Developer did not run, one more review only, no repeated final review", count("DEVB") === devB && names().length === before + 2 && finalReviews() === 1, `${count("DEVB")}/${devB} ${names().length - before} ${finalReviews()}`);
+  const b = boardOf("chg"), ch = b.project.changes[0];
+  check("the change is Verified; the dependent was Cleared because the fix changed no file it owns", ch.status === "Verified" && ch.atRisk[0].state === "Cleared" && ch.reVerified.includes("task-1"), JSON.stringify(ch.atRisk));
+  check("the touched task is Verified again by the app; the dependent's memory was never touched", completionOf("chg", "task-1").status === "Verified" && completionOf("chg", "task-1").statusBy === "app" && completionOf("chg", "task-2").status === memBefore.status && completionOf("chg", "task-2").updatedAt === memBefore.updatedAt);
+  await openChanges();
+  check("the panel shows it Verified", await exists('.proj-change[data-id="CH1"][data-status="Verified"]'));
+  check("the answer to 'what was re-verified' comes from the stored data", /Verified again: task-1/.test(await ask("what was re-verified for CH1?")));
+  await openPanel();
+  check("every earlier checkpoint is kept and the fix has its own", await ev(`['task-1','task-2','task-3'].every(t => [...document.querySelectorAll('.proj-checkpoint')].some(r=>r.children[1].innerText===t))`));
+
+  console.log("-- 2: a second cycle: a change request that rewrites a requirement (a blueprint revision) and asks for the final review again");
+  const revisions = memoryOf("chg").revisions.length, devB2 = count("DEVB"), devA2 = count("DEVA");
+  await pick(".proj-req-kind", "Change");
+  await type(".proj-chg-hints", "R2");
+  await pick(".proj-chg-req", "R2");
+  await type(".proj-chg-reqtext", "Users pay at checkout with a card or a voucher");
+  await click(".proj-chg-final");
+  await type(".proj-req-text", "Vouchers must work at the checkout");
+  await click(".proj-req-send");
+  check("CH2 is analysed (ids are never reused): the checkout task is touched", await waitFor(async () => await exists('.proj-change[data-id="CH2"][data-status="Planned"]'), 30) && /CH2[\s\S]*task-2/.test((await txt(".proj-changes")) ?? ""), await txt(".proj-changes"));
+  check("the blueprint is not changed before the approval", memoryOf("chg").revisions.length === revisions);
+  await click('.proj-change[data-id="CH2"] .proj-change-approve');
+  check("approved: the requirement is a new blueprint revision by the person", await waitFor(async () => memoryOf("chg").revisions.length === revisions + 1, 60) && memoryOf("chg").revisions.at(-1).author === "user" && /voucher/.test(JSON.stringify(memoryOf("chg").revisions.at(-1))), JSON.stringify(memoryOf("chg").revisions.at(-1)).slice(0, 200));
+  await waitFor(async () => count("DEVB") === devB2 + 1, 180);
+  await waitIdle("the project ends again");
+  check("Completed again; the final review ran again because it was asked for; the first task's Developer did not run", (await status()) === "Completed" && finalReviews() === 2 && count("DEVA") === devA2 && boardOf("chg").project.changes[1].status === "Verified", `${await status()} ${finalReviews()}`);
+  check("the checkout task is Verified again by the app after the Reviewer", completionOf("chg", "task-2").status === "Verified" && completionOf("chg", "task-2").statusBy === "app", JSON.stringify(completionOf("chg", "task-2")));
+
+  console.log("-- 3: an impact that cannot be determined reliably asks the person (nothing is guessed)");
+  const tasksNow = boardOf("chg").tasks.length, callsNow = names().length;
+  await report2("Bug", "the whole page feels slow and ugly", "");
+  check("the report needs the person: nothing was made, no agent ran", await waitFor(async () => await exists('.proj-change[data-id="CH3"][data-status="NeedsPerson"]'), 30) && boardOf("chg").tasks.length === tasksNow && names().length === callsNow, await txt(".proj-changes"));
+  await click('.proj-change[data-id="CH3"] .proj-change-dismiss');
+  check("dismissing it changes nothing", await waitFor(async () => await exists('.proj-change[data-id="CH3"][data-status="Dismissed"]'), 20) && boardOf("chg").tasks.length === tasksNow && (await status()) === "Completed");
+  const unknownHint = await (async () => { await pick(".proj-req-kind", "Bug"); await type(".proj-chg-hints", "task-99"); await type(".proj-req-text", "broken"); await click(".proj-req-send"); return await waitFor(async () => await exists('.proj-change[data-id="CH4"][data-status="NeedsPerson"]'), 30); })();
+  check("a hint that names something that does not exist is not guessed around", unknownHint && /does not exist/.test((await txt('.proj-change[data-id="CH4"]')) ?? ""));
+}
+
+console.log("-- 4: Autonomous: a reliable impact is approved by the app and the project goes on to Completed by itself");
+{
+  await setup("chgauto", twoTasks, "Autonomous");
+  await click(".proj-start");
+  check("the project completes by itself", await waitFor(async () => (await status()) === "Completed", 240), await status());
+  const devA = count("DEVA"), before = names().length;
+  await report2("Bug", "The catalog page shows no prices", "task-1");
+  check("approved automatically, run, and Completed again with no click", await waitFor(async () => count("DEVA") === devA + 1, 120) && await waitFor(async () => (await status()) === "Completed" && boardOf("chgauto").project.changes[0]?.status === "Verified", 180), await status());
+  check("the plan of the change says it was approved automatically", boardOf("chgauto").project.changes[0].approvedBy === "automatically (Autonomous mode)");
+  check("only the corrective task and its review ran", names().length === before + 2 && count("DEVB") === 1, `${names().length - before}`);
+}
+
+ws.close();
+process.exit(process.exitCode ?? 0);

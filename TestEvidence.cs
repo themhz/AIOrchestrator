@@ -21,6 +21,7 @@ public sealed class EvidenceRecord
     public string TestId { get; set; } = "";             // T1
     public string Test { get; set; } = "";               // the required test as the plan wrote it
     public string Command { get; set; } = "";            // the command Codex reported running (redacted)
+    public string? InvalidatedBy { get; set; }           // a change (CH2) that made the record untrustworthy without changing a file: it is kept for the history, never reused
     public DateTime At { get; set; }
     public string Os { get; set; } = "";
     public Dictionary<string, string> Files { get; set; } = [];
@@ -188,7 +189,7 @@ public sealed partial class TestEvidence(string path, string workspace, IReadOnl
 
     private static bool Valid(EvidenceRecord r) =>
         r is not null && Regex.IsMatch(r.Id ?? "", @"^E\d{1,7}$") && Regex.IsMatch(r.TaskId ?? "", @"^task-\d{1,6}$") && Regex.IsMatch(r.TestId ?? "", @"^T\d{1,6}$")
-        && (r.Test?.Length ?? 0) is > 0 and <= 500 && (r.Command?.Length ?? 0) <= 4000 && r.Files is { Count: <= 2000 } && r.Manifests is { Count: <= 500 } && r.Config is { Count: <= 500 } && r.Tools is { Count: > 0 and <= 20 } && (r.Os?.Length ?? 0) <= 200
+        && (r.InvalidatedBy is null || Regex.IsMatch(r.InvalidatedBy, @"^CH\d{1,6}$")) && (r.Test?.Length ?? 0) is > 0 and <= 500 && (r.Command?.Length ?? 0) <= 4000 && r.Files is { Count: <= 2000 } && r.Manifests is { Count: <= 500 } && r.Config is { Count: <= 500 } && r.Tools is { Count: > 0 and <= 20 } && (r.Os?.Length ?? 0) <= 200
         && r.Files.Concat(r.Manifests).Concat(r.Config).All(kv => CheckpointPolicy.SafeRelative(kv.Key) == kv.Key && (kv.Value == Absent || Regex.IsMatch(kv.Value ?? "", "^[0-9a-f]{64}$")))
         && r.Tools.All(kv => Regex.IsMatch(kv.Value ?? "", "^[0-9a-f]{64}$"));
 
@@ -225,6 +226,7 @@ public sealed partial class TestEvidence(string path, string workspace, IReadOnl
     // Is this record still true NOW? Every part of its fingerprint is computed again and compared.
     public (bool Valid, string? Why) Check(EvidenceRecord record)
     {
+        if (record.InvalidatedBy is { } by) return (false, $"invalidated by change {by}");
         var (now, why) = Fingerprint([.. record.Files.Keys.Order(StringComparer.Ordinal)], record.Test);
         if (now is null) return (false, "freshness cannot be established: " + why);
         string? Differs(string what, Dictionary<string, string> then, Dictionary<string, string> current)
@@ -253,6 +255,24 @@ public sealed partial class TestEvidence(string path, string workspace, IReadOnl
             if (candidate is not null && Check(candidate).Valid) result[test.Id] = candidate;
         }
         return result;
+    }
+
+    // A change (Phase 6) makes the evidence of the tasks it touches untrustworthy even though no file changed (a rewritten requirement): those records stay for the history and are never reused,
+    // so exactly those tests run again. Returns how many records were invalidated. Evidence is an optimisation: a damaged or unwritable file changes nothing.
+    public int Invalidate(IEnumerable<string> taskIds, string change)
+    {
+        var ids = taskIds.ToHashSet();
+        lock (Gate)
+        {
+            var index = Read();
+            if (Damaged) return 0;
+            var hit = index.Items.Where(r => ids.Contains(r.TaskId) && r.InvalidatedBy is null).ToList();
+            if (hit.Count == 0) return 0;
+            foreach (var r in hit) r.InvalidatedBy = change;
+            try { AtomicFile.WriteAllText(path, JsonSerializer.Serialize(index)); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
+            return hit.Count;
+        }
     }
 
     // For the panel: every record with whether it still holds, and why not.

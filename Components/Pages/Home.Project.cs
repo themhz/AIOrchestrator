@@ -307,7 +307,7 @@ public partial class Home
             if (director.MemoryProblem is { } memoryProblem) report.Add(memoryProblem);   // the work went on; the memory catches up at the next save or run
             return new ExecutionOutcome(report, result.Status is ProjectStatus.Failed or ProjectStatus.NeedsAttention ? result.Message : null);
         });
-        if (board is { } ended && ended.QueuedInterventions.Count > 0) ApplyRequestsNow();   // requests that arrived where no boundary came (e.g. during the final review)
+        if (board is { } ended && ended.QueuedInterventions.Count > 0) await ApplyRequestsNow();   // requests that arrived where no boundary came (e.g. during the final review)
         foreach (var page in rs.Viewers())   // on every page that shows the run (also one opened after it started)
         {
             _ = page.InvokeAsync(() => { page.LoadProjectMemory(); page.LoadEvidence(); page.StateHasChanged(); });
@@ -321,6 +321,9 @@ public partial class Home
     private string projReqKind = "Feedback", projReqTarget = "", projReqOp = "add", projReqText = "", projReqPriority = "High", projSendBackText = "", projChatInput = "", projChatPending = "";
     private bool projAsking;
     private string? projSteerNotice;
+    private string projChgHints = "", projChgReqId = "", projChgReqText = "";   // a bug report / change request in the making (Phase 6)
+    private bool projChgFinal;
+    private readonly Dictionary<string, string> projChangeHints = [];            // per change: the hints for "Analyse again"
     // The chat of a project is kept (last 200 messages, redacted) in ChatStore.cs: it survives a reload of the page and a restart of the app. It is shown, never sent to an agent.
     private static readonly Dictionary<string, List<ChatMessage>> chats = [];   // per workflow and workspace: the loaded copy
     private string? projChatProblem;
@@ -363,7 +366,10 @@ public partial class Home
 
     private int BlueprintRevision => projMemory?.Revisions.Count ?? 0;
 
-    private void SetReqKind(ChangeEventArgs e) { projReqKind = e.Value?.ToString() ?? "Feedback"; projReqTarget = ""; projReqOp = projReqKind == "Memory" ? "note" : "add"; }
+    private void SetReqKind(ChangeEventArgs e) { projReqKind = e.Value?.ToString() ?? "Feedback"; projReqTarget = ""; projReqOp = projReqKind == "Memory" ? "note" : "add"; (projChgHints, projChgReqId, projChgReqText, projChgFinal) = ("", "", "", false); }
+    private void SetChgReq(ChangeEventArgs e) { projChgReqId = e.Value?.ToString() ?? ""; projChgReqText = projChgReqId.Length > 0 ? (projMemory?.Blueprint.FirstOrDefault(i => i.Id == projChgReqId)?.Text ?? "") : ""; }
+    private void SetChgFinal(ChangeEventArgs e) => projChgFinal = e.Value is true;
+    private void SetChangeHints(string id, ChangeEventArgs e) => projChangeHints[id] = e.Value?.ToString() ?? "";
     private void SetReqTarget(ChangeEventArgs e) => projReqTarget = e.Value?.ToString() ?? "";
     private void SetReqPriority(ChangeEventArgs e) => projReqPriority = e.Value?.ToString() ?? "High";
     private void SetReqOp(ChangeEventArgs e) { projReqOp = e.Value?.ToString() ?? "add"; projReqTarget = ""; }
@@ -373,14 +379,25 @@ public partial class Home
     {
         InterventionKind.Feedback => projReqTarget.Length > 0 && !string.IsNullOrWhiteSpace(projReqText),
         InterventionKind.Priority => projReqTarget.Length > 0,
+        InterventionKind.Bug => !string.IsNullOrWhiteSpace(projReqText),
+        InterventionKind.Change => !string.IsNullOrWhiteSpace(projReqText) && (projChgReqId.Length == 0 || !string.IsNullOrWhiteSpace(projChgReqText)),
         InterventionKind.Requirement => projReqOp == "add" ? !string.IsNullOrWhiteSpace(projReqText) : projReqTarget.Length > 0 && (projReqOp == "withdraw" || !string.IsNullOrWhiteSpace(projReqText)),
         InterventionKind.Memory => projReqOp == "outdate" ? projReqTarget.Length > 0 : !string.IsNullOrWhiteSpace(projReqText),
         _ => !string.IsNullOrWhiteSpace(projReqText),
     };
 
-    private void SendRequest()
+    private async Task SendRequest()
     {
         if (board is null || !Enum.TryParse<InterventionKind>(projReqKind, out var kind)) return;
+        if (kind is InterventionKind.Bug or InterventionKind.Change)
+        {
+            var (report, reportError) = board.QueueChange(kind, projReqText, projChgHints, kind == InterventionKind.Change ? projChgReqId : null, kind == InterventionKind.Change ? projChgReqText : null, projChgFinal, BlueprintRevision);
+            if (reportError is not null) { projSteerNotice = reportError; return; }
+            (projReqText, projChgHints, projChgReqId, projChgReqText, projChgFinal) = ("", "", "", "", false);
+            if (ProjectActive) { projSteerNotice = $"{report!.Id} is queued: it is analysed between agent runs, at the earliest safe boundary (nothing that runs is interrupted)."; return; }
+            await ApplyRequestsNow();
+            return;
+        }
         string? target = null, op = null; var text = projReqText;
         switch (kind)
         {
@@ -393,11 +410,11 @@ public partial class Home
         if (error is not null) { projSteerNotice = error; return; }
         projReqText = "";
         if (ProjectActive) { projSteerNotice = $"{request!.Id} is queued: it is applied between agent runs, at the earliest safe boundary."; return; }
-        ApplyRequestsNow();
+        await ApplyRequestsNow();
     }
 
     // No agent runs: the queued requests are applied at once.
-    private void ApplyRequestsNow()
+    private async Task ApplyRequestsNow()
     {
         if (board is null || wfName is null || workspace is null || ProjectActive) return;
         try
@@ -409,6 +426,61 @@ public partial class Home
             else if (board.QueuedInterventions.Count > 0) projSteerNotice = "Queued: an architecture change waits until no task is under way.";
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or ArgumentException) { projSteerNotice = "The request could not be applied: " + ex.Message; }
+        await ContinueAfterChangeAsync();   // (Autonomous: an approved corrective plan goes on by itself)
+    }
+
+    // ---- Phase 6: bug reports and change requests (Changes.cs): approve, dismiss, analyse again, decide what is at risk ----
+
+    // A change is being fixed and the project only waits for Continue (it was reopened, or stopped for the approval): it goes on, in every mode (the approval was given).
+    private async Task ContinueAfterChangeAsync()
+    {
+        if (board is not { Project.Status: ProjectStatus.Stopped } || !board.Project.Changes.Any(c => c.Status == ChangeStatus.Fixing) || board.ResumeBlocker is not null || ProjectBlocker() is not null) return;
+        await ContinueProjectAsync();
+    }
+
+    private async Task ApproveChangeAsync(string id)
+    {
+        if (ProjectActive || board is null) return;
+        var error = NewDirector().ApproveChange(id);
+        LoadProjectMemory(); LoadEvidence();
+        if (error is not null) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (!TrySaveBoard()) return;
+        projNotice = null;
+        await ContinueAfterChangeAsync();
+    }
+
+    private async Task AcceptChangeAsync(string id)
+    {
+        if (ProjectActive || board is null) return;
+        var error = NewDirector().AcceptChange(id);
+        if (error is not null) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (board.Project.Status is ProjectStatus.NeedsAttention && board.ResumeBlocker is null && ProjectBlocker() is null) await ContinueProjectAsync();   // (it asked for this decision: the project can be Completed now)
+    }
+
+    private void DismissChange(string id)
+    {
+        if (ProjectActive || board is null) return;
+        var error = NewDirector().DismissChange(id);
+        if (error is not null) (projNotice, projNoticeIsError) = (error, true);
+        LoadProjectMemory();
+    }
+
+    private async Task ReanalyseChangeAsync(string id)
+    {
+        if (ProjectActive || board is null) return;
+        var error = NewDirector().ReanalyseChange(id, projChangeHints.GetValueOrDefault(id));
+        LoadProjectMemory(); LoadEvidence();
+        if (error is not null) { (projNotice, projNoticeIsError) = (error, true); return; }
+        projChangeHints.Remove(id);
+        await ContinueAfterChangeAsync();
+    }
+
+    private async Task SetAtRiskAsync(string id, string taskId, bool recheck)
+    {
+        if (ProjectActive || board is null) return;
+        var error = NewDirector().SetAtRisk(id, taskId, recheck);
+        if (error is not null) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (board.Project.Status is ProjectStatus.NeedsAttention && board.ResumeBlocker is null && ProjectBlocker() is null) await ContinueProjectAsync();   // (it asked for this decision: now it can go on)
     }
 
     private async Task AcceptTaskAsync(string id)
