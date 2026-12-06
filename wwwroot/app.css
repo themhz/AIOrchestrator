@@ -485,3 +485,13 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .proj-chat-line { margin: .25rem 0; }
 .proj-chat-text { white-space: pre-wrap; }
 .proj-chat-input { flex: 1; min-width: 12rem; }
+
+/* Phase 6: bug reports and change requests */
+.proj-changes { margin-top: .6rem; }
+.proj-change { border: 1px solid var(--border, #ccc); border-radius: 6px; padding: .5rem .7rem; margin: .4rem 0; }
+.proj-change[data-status="Planned"], .proj-change[data-status="NeedsPerson"] { border-color: #b7791f; }
+.proj-change[data-status="Verified"] { border-color: #2f855a; }
+.proj-atrisk { margin-left: 1rem; font-size: .9em; }
+.proj-atrisk[data-state="Cleared"] { opacity: .7; }
+.proj-chg-hints, .proj-change-hints { min-width: 20rem; flex: 1; }
+.proj-chg-reqtext { width: 100%; margin-top: .3rem; }

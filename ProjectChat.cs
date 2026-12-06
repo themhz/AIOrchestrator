@@ -12,6 +12,11 @@ public sealed record SnapshotTask(string Id, string Title, string State, string 
 
 public sealed record SnapshotLine(string Layer, string Id, string Status, string Text);
 
+// A bug report or change request and what it led to (Phase 6): everything the chat says about it comes from here.
+public sealed record SnapshotChange(string Id, string Kind, string Status, string Text, string? Note, IReadOnlyList<string> Direct, IReadOnlyList<string> Open, IReadOnlyList<string> AtRisk,
+                                    int Entries, int Evidence, IReadOnlyList<string> Corrective, IReadOnlyList<string> Rechecks, IReadOnlyList<string> ReVerified, IReadOnlyList<string> NotReVerified,
+                                    bool Significant, bool FinalReview);
+
 public sealed class ProjectSnapshot
 {
     public DateTime At { get; init; } = DateTime.Now;
@@ -30,6 +35,7 @@ public sealed class ProjectSnapshot
     public IReadOnlyDictionary<string, TaskCost> PhaseCosts { get; init; } = new Dictionary<string, TaskCost>();
     public IReadOnlyList<string> Requests { get; init; } = [];            // the person's queued and recent requests
     public IReadOnlyList<string> Authorizations { get; init; } = [];
+    public IReadOnlyList<SnapshotChange> Changes { get; init; } = [];
 
     public static ProjectSnapshot Build(TaskBoard board, ProjectMemory? memory, IReadOnlyList<Checkpoint> checkpoints, IReadOnlyList<string>? live)
     {
@@ -47,6 +53,8 @@ public sealed class ProjectSnapshot
             PhaseCosts = new Dictionary<string, TaskCost>(p.PhaseCosts),
             Requests = [.. p.Interventions.TakeLast(10).Select(i => $"{i.Id} {i.Kind} {i.Status}: {Short(i.Text, 80)}{(i.Result is null ? "" : " → " + Short(i.Result, 120))}")],
             Authorizations = [.. p.Authorizations.Select(a => $"{a.TaskId}: {ExternalActions.Name(a.Action)}")],
+            Changes = [.. p.Changes.TakeLast(20).Select(c => new SnapshotChange(c.Id, c.Kind == ChangeKind.Bug ? "Bug report" : "Change request", c.Status.ToString(), c.Text, c.Note, [.. c.Direct], [.. c.Open],
+                [.. c.AtRisk.Select(r => $"{r.TaskId} ({r.State}): {r.Why}")], c.Entries.Count, c.Evidence.Count, [.. c.Corrective], [.. c.Rechecks.Select(x => x.Split('=').Last())], [.. c.ReVerified], [.. c.NotReVerified], c.Significant, c.FinalReview))],
         };
     }
 
@@ -55,7 +63,7 @@ public sealed class ProjectSnapshot
 
 public static partial class ProjectChat
 {
-    public const string Help = "I answer from the stored project data, without an AI call: progress, what runs now, what is next, what is blocked or waits for you, a task (task-2), a requirement (R3), decisions, constraints, open issues, cost, checkpoints, what changed, the approval mode and your requests. Anything else: \"Ask with AI\".";
+    public const string Help = "I answer from the stored project data, without an AI call: progress, what runs now, what is next, what is blocked or waits for you, a task (task-2), a requirement (R3), decisions, constraints, open issues, cost, checkpoints, what changed, the approval mode, your requests, and your bug reports and change requests (CH1: what it touches, what is at risk, what was re-verified). Anything else: \"Ask with AI\".";
 
     // null Answer = not a question this engine can answer from the data.
     public static (string? Answer, string Source) Answer(string? question, ProjectSnapshot s)
@@ -63,11 +71,13 @@ public static partial class ProjectChat
         var q = Plain(question);
         var source = $"from the board and the project memory, {s.At:HH:mm:ss}";
         if (q.Length == 0) return (Help, "help");
+        if (ChangeRef().Match(question ?? "") is { Success: true } cm && s.Changes.FirstOrDefault(c => c.Id.Equals("CH" + cm.Groups[1].Value, StringComparison.OrdinalIgnoreCase)) is { } chg) return (ChangeAnswer(chg), source);
         if (TaskRef().Match(q) is { Success: true } tm && s.Tasks.FirstOrDefault(t => t.Id == "task-" + tm.Groups[1].Value) is { } task) return (TaskAnswer(task, s), source);
         if (ReqRef().Match(question ?? "") is { Success: true } rm && s.Blueprint.FirstOrDefault(i => i.Layer == "Requirement" && string.Equals(i.Id, rm.Groups[1].Value, StringComparison.OrdinalIgnoreCase)) is { } req) return (RequirementAnswer(req, s), source);
         bool Has(params string[] words) => words.Any(w => q.Contains(w, StringComparison.Ordinal));
         if (Has("help", "what can you", "voitheia", "τι μπορεις", "βοηθεια")) return (Help, "help");
         if (Has("waiting for me", "waits for me", "need from me", "wait for me", "waiting for", "needs me", "my approval", "approve", "περιμενει", "εγκριση", "χρειαζεται")) return (WaitingAnswer(s), source);
+        if (Has("change request", "bug", "at risk", "at-risk", "re-verif", "reverif", "invalidat", "affected", "regression", "σφαλμα", "αιτημα", "επηρεαζ")) return (ChangesAnswer(s), source);
         if (Has("blocked", "stuck", "failed", "why did", "μπλοκαρ", "κολλησ", "απετυχ")) return (BlockedAnswer(s), source);
         if (Has("what is running", "running now", "working on", "current", "right now", "now?", "τρεχει", "τωρα", "τι κανει")) return (CurrentAnswer(s), source);
         if (Has("next", "επομεν")) return (NextAnswer(s), source);
@@ -117,9 +127,29 @@ public static partial class ProjectChat
         return string.Join("\n", blocked.Select(t => $"{t.Id} {t.Title} is Blocked: {t.Note ?? "(no note)"}"));
     }
 
+    private static string ChangeAnswer(SnapshotChange c)
+    {
+        var sb = new StringBuilder($"{c.Id} ({c.Kind}, {c.Status}): {SnapshotShort(c.Text)}");
+        if (c.Note is not null) sb.Append('\n').Append(c.Note);
+        if (c.Direct.Count > 0) sb.Append("\nCompleted work it touches: ").Append(string.Join(", ", c.Direct)).Append($". Memory made Outdated: {c.Entries} entr{(c.Entries == 1 ? "y" : "ies")}; evidence invalidated: {c.Evidence} record(s).");
+        if (c.Open.Count > 0) sb.Append("\nUnfinished tasks that got it as an instruction: ").Append(string.Join(", ", c.Open)).Append('.');
+        if (c.AtRisk.Count > 0) sb.Append("\nDependents: ").Append(string.Join("; ", c.AtRisk)).Append('.');
+        if (c.Corrective.Count > 0) sb.Append("\nCorrective task(s): ").Append(string.Join(", ", c.Corrective)).Append(c.Rechecks.Count > 0 ? "; re-checks: " + string.Join(", ", c.Rechecks) : "").Append('.');
+        if (c.ReVerified.Count > 0) sb.Append("\nVerified again: ").Append(string.Join(", ", c.ReVerified)).Append('.');
+        if (c.NotReVerified.Count > 0) sb.Append("\nNot re-verified: ").Append(string.Join(", ", c.NotReVerified)).Append('.');
+        if (c.Status == "Verified" || c.Status == "Fixing") sb.Append(c.Significant || c.FinalReview ? "\nThe final review is repeated for it." : "\nThe final review is not repeated (not a significant cross-component change).");
+        return sb.ToString();
+    }
+
+    private static string ChangesAnswer(ProjectSnapshot s) =>
+        s.Changes.Count == 0 ? "No bug reports or change requests yet."
+        : "Bug reports and change requests (ask about one, e.g. CH1, for its impact):\n" + string.Join("\n", s.Changes.Select(c => $"- {c.Id} {c.Kind}, {c.Status}: {SnapshotShort(c.Text)}" + (c.AtRisk.Count(r => r.Contains("(At risk)")) is var risk and > 0 ? $" ({risk} dependent(s) still At risk)" : "")));
+
     private static string WaitingAnswer(ProjectSnapshot s)
     {
         var lines = new List<string>();
+        lines.AddRange(s.Changes.Where(c => c.Status == "Planned").Select(c => $"{c.Id} ({c.Kind}) waits for your approval: its corrective task and the list of what it touches are in the Changes panel."));
+        lines.AddRange(s.Changes.Where(c => c.Status == "NeedsPerson" || c.Status == "Fixing" && c.AtRisk.Any(r => r.Contains("(At risk)"))).Select(c => $"{c.Id} needs your help: {SnapshotShort(c.Note ?? "its impact is not established")}"));
         if (s.Status == "AwaitingApproval" && s.Phase == "PlanApproval") lines.Add("The plan waits for your approval.");
         lines.AddRange(s.Tasks.Where(t => t.AwaitingAcceptance).Select(t => $"{t.Id} {t.Title} is approved by the Reviewer and waits for your acceptance."));
         lines.AddRange(s.Tasks.Where(t => t.Note?.StartsWith(TaskBoard.AuthorizationNote, StringComparison.Ordinal) == true).Select(t => $"{t.Id} needs your authorization: {t.Note![TaskBoard.AuthorizationNote.Length..].Trim()}"));
@@ -174,10 +204,11 @@ public static partial class ProjectChat
     {
         var words = Words(question);
         var sb = new StringBuilder($"Project {s.Status}, phase {s.Phase}, approval mode {s.Approval}. {s.Tasks.Count(t => t.State == "Completed")} of {s.Tasks.Count} tasks Completed.{(string.IsNullOrWhiteSpace(s.Message) ? "" : " " + s.Message)}\n");
-        var ids = Regex.Matches(question ?? "", @"\b(?:task-\d{1,6}|[ORKDCIM]\d{1,6})\b", RegexOptions.IgnoreCase).Select(m => m.Value.ToLowerInvariant()).ToHashSet();
+        var ids = Regex.Matches(question ?? "", @"\b(?:task-\d{1,6}|CH\d{1,6}|[ORKDCIM]\d{1,6})\b", RegexOptions.IgnoreCase).Select(m => m.Value.ToLowerInvariant()).ToHashSet();
         var lines = new List<(int Score, string Text)>();
         foreach (var t in s.Tasks) lines.Add((Score($"{t.Id} {t.Title} {string.Join(" ", t.Requirements)}", words, ids, t.Id), $"Task {t.Id} {t.Title}: {t.State}, {t.Rounds} round(s){(t.Note is null ? "" : ", " + SnapshotShort(t.Note))}; builds {string.Join(",", t.Requirements)}"));
         foreach (var b in s.Blueprint) lines.Add((Score(b.Text + " " + b.Id, words, ids, b.Id), $"{b.Layer} {b.Id} ({b.Status}): {SnapshotShort(b.Text)}"));
+        foreach (var c in s.Changes) lines.Add((Score($"{c.Id} {c.Text} {string.Join(" ", c.Direct)} {string.Join(" ", c.Corrective)}", words, ids, c.Id) + (c.Status is "Fixing" or "Planned" or "NeedsPerson" ? 1 : 0), $"Change {c.Id} ({c.Kind}, {c.Status}): {SnapshotShort(c.Text)}; touches {string.Join(",", c.Direct)}; at risk {c.AtRisk.Count}; corrective {string.Join(",", c.Corrective)}"));
         foreach (var k in s.Knowledge) lines.Add((Score(k.Text, words, ids, k.Id), $"Memory {k.Id} ({k.Status}): {SnapshotShort(k.Text)}"));
         foreach (var line in lines.Where(l => l.Score > 0).OrderByDescending(l => l.Score))
         {
@@ -207,4 +238,5 @@ public static partial class ProjectChat
 
     [GeneratedRegex(@"\btask[\s-]*(\d{1,6})\b")] private static partial Regex TaskRef();
     [GeneratedRegex(@"\b(R\d{1,6})\b", RegexOptions.IgnoreCase)] private static partial Regex ReqRef();
+    [GeneratedRegex(@"\bCH(\d{1,6})\b", RegexOptions.IgnoreCase)] private static partial Regex ChangeRef();
 }
