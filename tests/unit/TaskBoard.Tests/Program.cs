@@ -282,6 +282,91 @@ try
         var bad = JsonNode.Parse(Proposing().ToJson())!; bad["project"]!["mode"] = "Sideways";
         Check(Throws(() => TaskBoard.Parse(bad.ToJsonString(), "wf", WsA)) is InvalidDataException, "an unknown mode in a file is refused");
     }
+
+    Console.WriteLine("11. stable acceptance-criterion and test IDs; the contract fields of a task round-trip");
+    {
+        var b = new TaskBoard("wf", WsA);
+        var t = Add(b, In("Cart", criteria: ["adds items", "removes items", "shows a total"]));
+        Check(t.CriteriaIds.SequenceEqual(["AC1", "AC2", "AC3"]) && t.NextCheck == 4, "a new task's criteria are AC1..AC3");
+        Check(b.Update(t.Id, In("Cart", criteria: ["shows a total", "removes items quickly", "adds items"]), null) is null && t.CriteriaIds.SequenceEqual(["AC3", "AC4", "AC1"]) && t.NextCheck == 5,
+              "reordered and the 2nd edited: the unchanged keep their IDs, the edited one is AC4 (never reused): " + string.Join(",", t.CriteriaIds));
+        (t.Requirements, t.Components, t.Files, t.Deliverables, t.Risk) = (["R1"], ["C2"], ["src/cart.ts"], ["cart page"], "medium");
+        t.Tests = [new TaskCheck { Id = "T1", Text = "npm test" }];
+        t.Evidence = [new CommandEvidence { Command = "npm test", ExitCode = 1, Role = "implement", Round = 0, At = DateTime.UtcNow }];
+        t.TestResults = [new TaskTestResult { Id = "T1", Text = "npm test", Reported = "passed", ObservedCommand = "npm test", ObservedExit = 1 }];
+        t.Report = new DeveloperReport("done", "built it", ["src/cart.ts"], [new CommandRun("npm test", "passed", "")], [], [], [], "");
+        b.Project.Deferred = [new Deferral { Requirement = "R2", Reason = "later" }];
+        b.Project.FinalRequirements = ["R1"];
+        var back = TaskBoard.Parse(b.ToJson(), "wf", WsA);
+        var u = back.Get(t.Id)!;
+        Check(u.CriteriaIds.SequenceEqual(["AC3", "AC4", "AC1"]) && u.NextCheck == 5 && u.Requirements.SequenceEqual(["R1"]) && u.Components.SequenceEqual(["C2"]) && u.Files.SequenceEqual(["src/cart.ts"])
+              && u.Deliverables.SequenceEqual(["cart page"]) && u.Risk == "medium" && u.Tests is [{ Id: "T1", Text: "npm test" }] && u.Evidence is [{ ExitCode: 1 }]
+              && u.TestResults is [{ Reported: "passed", ObservedExit: 1 }] && u.Report is { Summary: "built it", Commands: [{ Outcome: "passed" }] }
+              && back.Project.Deferred is [{ Requirement: "R2", Reason: "later" }] && back.Project.FinalRequirements.SequenceEqual(["R1"]), "every new field survives a save and a load");
+
+        var old = JsonNode.Parse(b.ToJson())!;
+        var item = old["tasks"]![0]!.AsObject();
+        item.Remove("criteriaIds"); item.Remove("nextCheck");
+        Check(TaskBoard.Parse(old.ToJsonString(), "wf", WsA).Get(t.Id) is { NextCheck: 4 } o && o.CriteriaIds.SequenceEqual(["AC1", "AC2", "AC3"]), "a board of the previous version gets AC1..n when it is loaded");
+        item["criteriaIds"] = new JsonArray("AC1", "AC1", "AC2");
+        Check(TaskBoard.Parse(old.ToJsonString(), "wf", WsA).Get(t.Id)!.CriteriaIds.SequenceEqual(["AC1", "AC2", "AC3"]), "repeated criterion IDs are given fresh ones");
+        foreach (var (field, value) in new (string, JsonNode)[] { ("requirements", new JsonArray("X1")), ("risk", JsonValue.Create("huge")), ("files", new JsonArray("..\\x")),
+                                                                  ("tests", new JsonArray(new JsonObject { ["id"] = "Q1", ["text"] = "x" })) })
+        {
+            var badFile = JsonNode.Parse(b.ToJson())!;
+            badFile["tasks"]![0]![field] = value;
+            Check(Throws(() => TaskBoard.Parse(badFile.ToJsonString(), "wf", WsA)) is InvalidDataException, $"a file with an invalid {field} is refused");
+        }
+        var proposal = new TaskBoard("wf", WsA);
+        proposal.Project.Deferred = [new Deferral { Requirement = "R2", Reason = "later" }];
+        proposal.Project.Status = ProjectStatus.AwaitingApproval;
+        proposal.RejectPlan("no");
+        Check(proposal.Project.Deferred.Count == 0, "a rejected plan's deferrals go with it");
+    }
+
+    Console.WriteLine("12. every contract answer the app accepts reloads; a task started over drops the evidence of its earlier attempt");
+    {
+        string Dev(string summary, string[]? decisions = null, string[]? openIssues = null) => JsonSerializer.Serialize(new { status = "done", summary, filesChanged = Array.Empty<string>(),
+            commands = Array.Empty<object>(), decisions = decisions ?? [], limitations = Array.Empty<string>(), openIssues = openIssues ?? [], notesForNext = "" }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });   // UTF-8 as Codex writes it
+        bool Reloads(DeveloperReport r) { var b = new TaskBoard("wf", WsA); var t = Add(b, In("one")); t.Report = r; return Throws(() => TaskBoard.Parse(b.ToJson(), "wf", WsA)) is null; }
+        var greek = string.Concat(Enumerable.Repeat("Ελληνικό κείμενο ", 60))[..900];
+        foreach (var (what, answer, mustAccept) in new (string, string, bool)[]
+        {
+            ("a summary near its limit with a secret in it", Dev(new string('a', 3985) + " token=abcd"), false),
+            ("an open issue near its limit with a secret in it", Dev("ok", openIssues: [new string('b', 985) + " password: abcd"]), false),
+            ("a long Greek report (48 decisions of 900 characters)", Dev("έγινε", decisions: [.. Enumerable.Repeat(greek, 48)]), true),
+        })
+        {
+            var (report, error) = Contracts.ParseDeveloper(answer);
+            Check(report is null ? !mustAccept : Reloads(report), $"{what}: refused as a mismatch, or stored so that the board reloads (accepted {report is not null}; {error})");
+        }
+
+        var b2 = new TaskBoard("wf", WsA);
+        var t2 = Add(b2, In("rework"));
+        t2.Evidence = [new CommandEvidence { Command = "npm test", ExitCode = 0, Role = "implement", Round = 0, At = DateTime.UtcNow }];
+        t2.TestResults = [new TaskTestResult { Id = "T1", Text = "npm test", Reported = "passed", ObservedCommand = "npm test", ObservedExit = 0 }];
+        b2.SetState(t2.Id, TaskState.Blocked);
+        Check(b2.SetState(t2.Id, TaskState.Pending) is null && t2.Evidence.Count == 0 && t2.TestResults.Count == 0,
+              "moved back to Pending by the person: the earlier attempt's evidence and test results are gone (its round 0 is not the new round 0)");
+        t2.Evidence = [new CommandEvidence { Command = "npm test", ExitCode = 0, Role = "implement", Round = 0, At = DateTime.UtcNow }];
+        b2.SetState(t2.Id, TaskState.Blocked);
+        Check(b2.Update(t2.Id, In("rework", state: TaskState.Pending), null) is null && t2.Evidence.Count == 0, "... also when it is edited back to Pending");
+    }
+
+    Console.WriteLine("13. a board too large for its loader is never written: the save is refused and the last saved board stays loadable");
+    {
+        var big = TaskStore.Load("big", WsA);
+        Add(big, In("small"));
+        TaskStore.Save(big);
+        for (var n = 0; n < 3; n++)
+        {
+            var t = Add(big, In("heavy " + n));
+            t.Evidence = [.. Enumerable.Range(0, TaskBoard.MaxEvidence).Select(i => new CommandEvidence { Command = $"npm test {i} " + new string('x', 3900), ExitCode = 0, Role = "implement", At = DateTime.UtcNow })];
+        }
+        var refused = Throws(() => TaskStore.Save(big));
+        Check(refused is IOException && refused.Message.Contains("too large") && refused.Message.Contains("not saved"), "the save is refused with a clear message: " + refused?.Message);
+        Check(Throws(() => TaskStore.Load("big", WsA)) is null && TaskStore.Load("big", WsA).Count == 1, "the board saved before is still there and loads");
+    }
 }
 finally
 {

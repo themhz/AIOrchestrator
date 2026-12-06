@@ -7,6 +7,7 @@ using System.Text.Json;
 var historyDir = Path.Combine(Path.GetTempPath(), "aio-budget-history-" + Guid.NewGuid().ToString("N")[..8]);
 Environment.SetEnvironmentVariable("AIORCHESTRATOR_HISTORY", historyDir);
 
+Environment.SetEnvironmentVariable("AIORCHESTRATOR_TASKS", Path.Combine(Path.GetTempPath(), "aio-usagebudget-" + Guid.NewGuid().ToString("N")[..8], "tasks"));   // the app's data (the contracts' schema files) goes to a temp folder: a test never touches the real one
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
 const double PerRun = 20;   // 400,000 input tokens on gpt-6.2-sol (50 credits per 1M) = 20 credits = $0.80

@@ -114,7 +114,7 @@ public sealed class ExecEvents(Action<ToolActivity>? onTool, Action<TokenUsage>?
                 var exit = item.TryGetProperty("exit_code", out var code) && code.ValueKind == JsonValueKind.Number && code.TryGetInt64(out var n) ? n : (long?)null;
                 var commandStatus = completed && exit is not null and not 0 ? ActivityStatus.Failed : progress;
                 Emit(itemId, ActivityKind.Command, ActivityText.Clean(Str(item, "command")) is { Length: > 0 } command ? command : "(command not reported)",
-                    commandStatus, exit is not null and not 0 ? $"exit code {exit}" : null);
+                    commandStatus, exit is not null and not 0 ? $"exit code {exit}" : null, exit is long reported ? (int)Math.Clamp(reported, int.MinValue, int.MaxValue) : null);
                 break;
 
             case "file_change": // the paths and kinds of the changes Codex reports (add / update / delete); never file contents
@@ -154,13 +154,13 @@ public sealed class ExecEvents(Action<ToolActivity>? onTool, Action<TokenUsage>?
     }
 
     // One observed event, to the listener. The time it was first seen is kept, so an update (started -> completed) shows how long it took.
-    private void Emit(string id, ActivityKind kind, string text, ActivityStatus status, string? detail = null)
+    private void Emit(string id, ActivityKind kind, string text, ActivityStatus status, string? detail = null, int? exitCode = null)
     {
         if (onActivity is null) return;
         var now = DateTime.UtcNow;
         var at = begun.TryGetValue(id, out var first) ? first : begun[id] = now;
         onActivity(new ActivityEvent(id, kind, text, status, at, status is ActivityStatus.Info or ActivityStatus.Running ? null : now,
-            detail is null ? null : ActivityText.Clean(detail, ActivityText.MaxDetail)));
+            detail is null ? null : ActivityText.Clean(detail, ActivityText.MaxDetail), exitCode));
     }
 
     // The same error is often reported twice (an error event and the failed turn): shown once.

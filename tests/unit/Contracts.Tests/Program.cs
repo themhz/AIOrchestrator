@@ -1,0 +1,208 @@
+// Tests of the agent contracts (Contracts): the five built-in schemas, the instructions with and without schema enforcement, the strict
+// parsers and validators (shape, limits, IDs, paths, redaction, never cut), the contradiction rules of a review, observed evidence, the
+// "invents nothing" check of a reformat, and the renderings. No agents, no network, no files.
+// Run: dotnet run --project tests/unit/Contracts.Tests
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+var failures = 0;
+void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
+string J(object o) => JsonSerializer.Serialize(o);
+
+var reqs = new HashSet<string> { "R1", "R2" };
+object Component(string name = "Cart", params string[] r) => new { name, responsibility = "holds the items", requirements = r.Length == 0 ? new[] { "R1" } : r, files = new[] { "src/cart.ts" } };
+Dictionary<string, object> Architect() => new()
+{
+    ["summary"] = "A small shop.",
+    ["components"] = new[] { Component(), Component("Checkout", "R2") },
+    ["interfaces"] = new[] { new { name = "CartApi", between = new[] { "Cart", "Checkout" }, description = "REST" } },
+    ["dataModel"] = new[] { new { name = "Item", description = "id, price" } },
+    ["decisions"] = new[] { new { decision = "Use TypeScript", reason = "typed", requirements = new[] { "R1" } } },
+    ["constraints"] = new[] { new { constraint = "No secrets in the client", kind = "security" }, new { constraint = "ESLint", kind = "convention" } },
+    ["commands"] = new { build = "npm run build", test = "npm test", run = "npm start" },
+    ["risks"] = new[] { "payment provider" },
+    ["order"] = new[] { "Cart", "Checkout" },
+};
+Dictionary<string, object> Developer(string status = "done") => new()
+{
+    ["status"] = status, ["summary"] = "Added the cart.", ["filesChanged"] = new[] { "src/cart.ts" },
+    ["commands"] = new[] { new { command = "npm test", outcome = "passed", note = "" } },
+    ["decisions"] = new[] { "kept it small" }, ["limitations"] = Array.Empty<string>(), ["openIssues"] = new[] { "no discounts yet" }, ["notesForNext"] = "",
+};
+var criteria = new[] { "AC1", "AC2" };
+var tests = new[] { new TaskCheck { Id = "T1", Text = "npm test" } };
+var testIds = tests.Select(t => t.Id).ToList();
+object Crit(string id, bool met = true) => new { id, met, details = "" };
+object Test(string id, string result = "passed") => new { id, result, details = "" };
+string Review(bool approved, object[]? crit = null, object[]? test = null, object[]? problems = null, string feedback = "") =>
+    J(new { approved, criteria = crit ?? [Crit("AC1"), Crit("AC2")], tests = test ?? [Test("T1")], problems = problems ?? [], feedback });
+var none = Array.Empty<CommandEvidence>();
+CommandEvidence Ran(string command, int exit, int second) => new() { Command = command, ExitCode = exit, Role = "implement", Round = 0, At = new DateTime(2026, 1, 1, 0, 0, second, DateTimeKind.Utc) };
+
+Console.WriteLine("1. the Architect's contract");
+{
+    var (ok, error) = Contracts.ParseArchitect(J(Architect()), reqs);
+    Check(error is null && ok!.Components.Count == 2 && ok.Components[1].Requirements[0] == "R2" && ok.Constraints[0].Kind == "security" && ok.Commands.Test == "npm test", "a full valid answer parses: " + error);
+    Check(Contracts.ParseArchitect("Here is my plan:\n```json\n" + J(Architect()) + "\n```\nThanks.", reqs).Error is null, "prose and a code fence around the JSON are ignored");
+    var missing = Architect(); missing.Remove("dataModel");
+    Check(Contracts.ParseArchitect(J(missing), reqs).Error is { } e1 && e1.Contains("dataModel") && e1.Contains("missing"), "a missing property is named");
+    var extra = Architect(); extra["extra"] = 1;
+    Check(Contracts.ParseArchitect(J(extra), reqs).Error is { } e2 && e2.Contains("extra"), "an unknown property is refused");
+    var unknown = Architect(); unknown["components"] = new[] { Component("Cart", "R9") };
+    Check(Contracts.ParseArchitect(J(unknown), reqs).Error is { } e3 && e3.Contains("components[0].requirements[0]") && e3.Contains("unknown requirement R9"), "an unknown requirement is refused, with its path");
+    var legal = Architect(); legal["constraints"] = new[] { new { constraint = "GDPR", kind = "legal" } };
+    Check(Contracts.ParseArchitect(J(legal), reqs).Error is { } e4 && e4.Contains("constraints[0].kind"), "a constraint kind outside security|technical|convention is refused");
+    var longSummary = Architect(); longSummary["summary"] = new string('s', 4001);
+    Check(Contracts.ParseArchitect(J(longSummary), reqs).Error is { } e5 && e5.Contains("summary") && e5.Contains("4000"), "a 4,001-character summary is a mismatch (never cut)");
+    var secret = Architect(); secret["decisions"] = new[] { new { decision = "Use key sk-" + new string('a', 40), reason = "x", requirements = Array.Empty<string>() } };
+    Check(Contracts.ParseArchitect(J(secret), reqs).Value is { } s && !s.Decisions[0].Decision.Contains("aaaaaaaaaa") && s.Decisions[0].Decision.Contains("[redacted]"), "a credential in a decision is redacted");
+    var many = Architect(); many["components"] = Enumerable.Range(1, 51).Select(i => Component("C" + i)).ToArray();
+    Check(Contracts.ParseArchitect(J(many), reqs).Error is { } e6 && e6.Contains("components") && e6.Contains("50"), "51 components are refused");
+    var path = Architect(); path["components"] = new[] { new { name = "x", responsibility = "y", requirements = Array.Empty<string>(), files = new[] { "..\\x" } } };
+    Check(Contracts.ParseArchitect(J(path), reqs).Error is { } e7 && e7.Contains("files[0]"), "a file outside the project is refused");
+    Check(Contracts.ParseArchitect("no json here", reqs).Error is { } e8 && e8.Contains("JSON"), "no JSON object at all");
+    var wrongType = Architect(); wrongType["risks"] = "none";
+    Check(Contracts.ParseArchitect(J(wrongType), reqs).Error is { } e9 && e9.Contains("risks") && e9.Contains("list"), "a wrong type is named");
+}
+
+Console.WriteLine("2. the Developer's report");
+{
+    Check(Contracts.ParseDeveloper(J(Developer())).Value is { Status: "done" } d && d.Commands[0].Outcome == "passed", "done parses");
+    Check(Contracts.ParseDeveloper(J(Developer("blocked"))).Value is { Status: "blocked" }, "blocked parses");
+    Check(Contracts.ParseDeveloper(J(Developer("finished"))).Error is { } e1 && e1.Contains("status"), "status: finished is refused");
+    var up = Developer(); up["filesChanged"] = new[] { "..\\x" };
+    Check(Contracts.ParseDeveloper(J(up)).Error is { } e2 && e2.Contains("filesChanged[0]"), "a file ..\\x is refused");
+    var rooted = Developer(); rooted["filesChanged"] = new[] { "C:\\x" };
+    Check(Contracts.ParseDeveloper(J(rooted)).Error is not null, "a file C:\\x is refused");
+    var ok = Developer(); ok["commands"] = new[] { new { command = "npm test", outcome = "ok", note = "" } };
+    Check(Contracts.ParseDeveloper(J(ok)).Error is { } e3 && e3.Contains("commands[0].outcome"), "outcome ok is refused");
+    var empty = Developer(); empty["summary"] = " ";
+    Check(Contracts.ParseDeveloper(J(empty)).Error is { } e4 && e4.Contains("summary"), "an empty summary is refused (a blocked report must say why)");
+}
+
+Console.WriteLine("3. the Reviewer's assessment: shape and IDs");
+{
+    Check(Contracts.ReadReview(Review(true), criteria, testIds).Value is { Approved: true } r && r.Criteria.Count == 2 && r.Tests[0].Result == "passed", "a valid answer parses");
+    Check(Contracts.ReadReview(Review(true, [Crit("AC9")]), criteria, testIds).Error is { } e1 && e1.Contains("unknown criterion AC9"), "an unknown criterion id is refused");
+    Check(Contracts.ReadReview(Review(true, [Crit("AC1"), Crit("AC1")]), criteria, testIds).Error is { } e2 && e2.Contains("AC1") && e2.Contains("twice"), "a criterion reported twice is refused");
+    Check(Contracts.ReadReview(Review(true, test: [Test("T7")]), criteria, testIds).Error is { } e3 && e3.Contains("unknown test T7"), "an unknown test id is refused");
+    Check(Contracts.ReadReview(Review(false, problems: [new { criterion = "AC3", file = "", problem = "x" }]), criteria, testIds).Error is { } e4 && e4.Contains("problems[0].criterion"), "a problem on an unknown criterion is refused");
+    Check(Contracts.ReadReview(Review(false, problems: [new { criterion = "", file = "src/a.ts", problem = "x" }]), criteria, testIds).Error is null, "a general problem (criterion \"\") is fine");
+    Check(Contracts.ReadReview("{\"approved\":true,\"feedback\":\"\"}", criteria, testIds).Error is { } e5 && e5.Contains("criteria") && e5.Contains("missing"), "the legacy {approved, feedback} is not a contract answer");
+    Check(Contracts.ReadReview(Review(true, test: [Test("T1", "skipped")]), criteria, testIds).Error is { } e6 && e6.Contains("tests[0].result"), "a test result outside passed|failed|not-run is refused");
+}
+
+Console.WriteLine("4. contradictions");
+{
+    IReadOnlyList<string> C(string answer, IReadOnlyList<CommandEvidence>? seen = null) =>
+        Contracts.ReadReview(answer, criteria, testIds).Value is { } r ? Contracts.Contradictions(r, criteria, tests, seen ?? none) : ["(did not parse)"];
+    Check(C(Review(true)).Count == 0, "an approval with every criterion met and every required test passed is consistent");
+    Check(C(Review(true, [Crit("AC1")])) is [var a] && a.Contains("AC2 is not reported met"), "an approval that leaves out a criterion: " + string.Join("; ", C(Review(true, [Crit("AC1")]))));
+    Check(C(Review(true, [Crit("AC1"), Crit("AC2", false)])) is [var b] && b.Contains("AC2 is not reported met"), "an approval with a criterion not met");
+    foreach (var result in new[] { "failed", "not-run" })
+        Check(C(Review(true, test: [Test("T1", result)])) is [var t] && t.Contains("T1 (npm test) is not reported passed"), $"an approval with the required test {result}");
+    Check(C(Review(true, test: [])) is [var m] && m.Contains("T1"), "an approval without the required test");
+    Check(C(Review(true, problems: [new { criterion = "", file = "", problem = "typo" }])) is [var p] && p.Contains("an approval lists problems"), "an approval that lists a problem");
+    Check(C(Review(false)) is [var n] && n.Contains("a rejection must say what to fix"), "a rejection without feedback or problems");
+    Check(C(Review(false, feedback: "AC2 is missing")).Count == 0, "a rejection with feedback is consistent");
+    Check(Contracts.ParseReview(Review(true, [Crit("AC1")]), criteria, tests, none).Error is { } e && e.Contains("AC2"), "ParseReview reports the contradictions as its error");
+}
+
+Console.WriteLine("5. observed evidence");
+{
+    Check(Contracts.MatchesTest("npm test", "powershell -Command \"NPM  test\""), "a test matches a command that contains it (case and whitespace aside)");
+    Check(!Contracts.MatchesTest("npm test -- -u", "npm test"), "a command that runs less does not match");
+    Check(!Contracts.MatchesTest("npm test", "npm testing"), "a longer word does not match");
+    Check(!Contracts.MatchesTest("", "npm test"), "an empty test matches nothing");
+    Check(!Contracts.MatchesTest("npm test", "echo \"npm test\"") && !Contracts.MatchesTest("npm test", "echo npm test"), "a command that only prints the test does not run it");
+    Check(!Contracts.MatchesTest("npm test", "npm test || true") && !Contracts.MatchesTest("npm test", "npm test; exit 0") && !Contracts.MatchesTest("npm test", "npm test | tee log")
+          && !Contracts.MatchesTest("npm test", "bash -lc 'npm test || true'"), "a command whose exit code is not the test's does not count");
+    Check(!Contracts.MatchesTest("npm test", "npm test:unit"), "another script does not match");
+    Check(Contracts.MatchesTest("npm test", "cd app && npm test") && Contracts.MatchesTest("npm test", "bash -lc 'cd app && npm test'") && Contracts.MatchesTest("npm test", "npm test -- --watch=false")
+          && Contracts.MatchesTest("npm test", "cmd /c npm test"), "a test run after cd, through a shell, or with more arguments matches");
+    Check(Contracts.ParseReview(Review(true), criteria, tests, [Ran("npm test", 1, 1), Ran("npm test || true", 0, 2)]).Error is { } masked && masked.Contains("observed failing"),
+          "a masked exit code never turns an observed failure into a pass");
+    var failed = Contracts.ParseReview(Review(true), criteria, tests, [Ran("bash -lc 'npm test'", 1, 1)]);
+    Check(failed.Error is { } f && f.Contains("T1 (npm test) was observed failing (exit 1)"), "a reported pass contradicted by an observed failure: " + failed.Error);
+    Check(Contracts.ParseReview(Review(true), criteria, tests, [Ran("npm test", 1, 1), Ran("npm test", 0, 2)]).Error is null, "failed, then passed: the latest result counts");
+    Check(Contracts.ParseReview(Review(true), criteria, tests, [Ran("npm test", 1, 2), Ran("npm test", 0, 1)]).Error is not null
+          && Contracts.ParseReview(Review(true), criteria, tests, [Ran("npm test", 0, 2), Ran("npm test", 1, 1)]).Error is null, "ordered by time, not by list position");
+    Check(Contracts.ParseReview(Review(true), criteria, tests, [Ran("npm run lint", 1, 1)]).Error is null, "a failing command that is not the test does not count");
+    Check(Contracts.LatestFor(tests[0], [Ran("npm test", 1, 1), Ran("npm test", 0, 2)]) is { ExitCode: 0 }, "LatestFor gives the latest matching command");
+}
+
+Console.WriteLine("6. a reformat invents nothing");
+{
+    var report = Contracts.ParseDeveloper(J(Developer())).Value!;
+    Check(Contracts.Unsupported(report, "I changed src\\cart.ts and npm test passed.", none).Count == 0, "the file (with \\) and the command are in the previous answer");
+    Check(Contracts.Unsupported(report, "I changed src/cart.ts.", [Ran("npm test", 0, 1)]).Count == 0, "a command found among the observed ones is supported");
+    var invented = Developer(); invented["filesChanged"] = new[] { "src/cart.ts", "b.cs" }; invented["commands"] = new[] { new { command = "dotnet test", outcome = "passed", note = "" } };
+    var listed = Contracts.Unsupported(Contracts.ParseDeveloper(J(invented)).Value!, "I changed src/cart.ts.", none);
+    Check(listed.Count == 2 && listed.Any(x => x.Contains("b.cs")) && listed.Any(x => x.Contains("dotnet test")), "an invented file and command are listed: " + string.Join("; ", listed));
+    var notRun = Developer(); notRun["commands"] = new[] { new { command = "dotnet test", outcome = "not-run", note = "" } };
+    Check(Contracts.Unsupported(Contracts.ParseDeveloper(J(notRun)).Value!, "src/cart.ts", none).Count == 0, "a command reported not-run claims nothing");
+    Check(Contracts.Unsupported(report, "I changed src/cart.ts and npm test passed.", [Ran("npm test", 1, 1)]) is [var against] && against.Contains("observed failing"),
+          "a reported outcome the app observed otherwise is unsupported: " + string.Join("; ", Contracts.Unsupported(report, "I changed src/cart.ts and npm test passed.", [Ran("npm test", 1, 1)])));
+    Check(Contracts.Unsupported(report, "I changed src/cart.ts.", [Ran("echo npm test", 0, 1)]).Count == 1, "a command that only names the test does not support it");
+}
+
+Console.WriteLine("7. the final review");
+{
+    string Final(bool approved, string req, string feedback = "") => J(new { approved, problems = req.Length == 0 ? Array.Empty<object>() : new object[] { new { requirement = req, problem = "missing" } }, feedback });
+    Check(Contracts.ParseFinal(Final(false, "R1"), reqs).Value is { Approved: false } f && f.Problems[0].Requirement == "R1", "problems naming R1 parse");
+    Check(Contracts.ParseFinal(Final(false, "R7"), reqs).Error is { } e1 && e1.Contains("unknown requirement R7"), "an unknown requirement is refused");
+    Check(Contracts.ParseFinal(Final(true, "R1"), reqs).Error is { } e2 && e2.Contains("an approval lists problems"), "an approval with problems is contradictory");
+    Check(Contracts.ParseFinal(Final(false, ""), reqs).Error is { } e3 && e3.Contains("a rejection must say what to fix"), "a rejection without problems or feedback is refused");
+    Check(Contracts.ParseFinal(Final(true, ""), reqs).Error is null, "a plain approval is fine");
+    Check(Contracts.ParseFinal(J(new { approved = false, problems = new[] { new { requirement = "", problem = "does not start" } }, feedback = "" }), reqs).Error is null, "a general problem (requirement \"\") is fine");
+}
+
+Console.WriteLine("8. renderings");
+{
+    var a = Contracts.ParseArchitect(J(Architect()), reqs).Value!;
+    var text = Contracts.Render(a);
+    Check(new[] { "A small shop.", "Cart", "Checkout", "CartApi", "Item", "Use TypeScript", "No secrets in the client", "npm test", "payment provider" }.All(text.Contains), "the plan rendering holds every part: " + text);
+    Check(Contracts.Render(Contracts.ParseArchitect(J(Architect()), reqs).Value!) == text, "the same contract renders the same text");
+    var d = Contracts.Render(Contracts.ParseDeveloper(J(Developer())).Value!);
+    Check(d.StartsWith("Added the cart.") && d.Contains("src/cart.ts") && d.Contains("npm test") && d.Contains("no discounts yet"), "the report rendering starts with the summary and lists files, commands and open issues: " + d);
+    var f = Contracts.Render(Contracts.ParseFinal(J(new { approved = false, problems = new[] { new { requirement = "R1", problem = "no cart" } }, feedback = "see R1" }), reqs).Value!);
+    Check(f.Contains("R1: no cart") && f.Contains("see R1"), "the final rendering names the requirement: " + f);
+}
+
+Console.WriteLine("9. schemas and instructions");
+{
+    var allowed = new HashSet<string> { "type", "enum", "properties", "required", "items", "additionalProperties" };
+    foreach (var kind in Enum.GetValues<ContractKind>())
+    {
+        JsonNode? root = null;
+        try { root = JsonNode.Parse(Contracts.Schema(kind)); } catch (JsonException) { }
+        Check(root is JsonObject, $"{kind}: the schema is valid JSON");
+        var problems = new List<string>();
+        void Walk(JsonNode? n, string path)
+        {
+            if (n is not JsonObject o) return;
+            foreach (var (k, _) in o) if (!allowed.Contains(k)) problems.Add($"{path}: keyword {k}");
+            if (o["properties"] is JsonObject props)
+            {
+                if (o["additionalProperties"]?.GetValue<bool>() != false) problems.Add($"{path}: additionalProperties is not false");
+                var required = (o["required"] as JsonArray)?.Select(x => x!.GetValue<string>()).ToHashSet() ?? [];
+                if (!required.SetEquals(props.Select(p => p.Key))) problems.Add($"{path}: required differs from the properties");
+                foreach (var (k, v) in props) Walk(v, path + "." + k);
+            }
+            if (o["items"] is { } items) Walk(items, path + "[]");
+        }
+        Walk(root, kind.ToString());
+        Check(problems.Count == 0, $"{kind}: strict at every level, allowed keywords only {string.Join("; ", problems)}");
+        var line = Contracts.Instructions(kind, enforced: true);
+        Check(!line.Contains('\n') && line.Length < 300, $"{kind}: the enforced instruction is one short line ({line.Length})");
+        var template = Contracts.Instructions(kind, enforced: false);
+        var names = new HashSet<string>();
+        void Names(JsonNode? n) { if (n is not JsonObject o) return; if (o["properties"] is JsonObject p) foreach (var (k, v) in p) { names.Add(k); Names(v); } if (o["items"] is { } i) Names(i); }
+        Names(root);
+        Check(names.All(n => template.Contains('"' + n + '"')) && template.Length < 1500, $"{kind}: the template names every property and is compact ({template.Length}): {string.Join(",", names.Where(n => !template.Contains('"' + n + '"')))}");
+    }
+    Check(Contracts.Instructions(ContractKind.Review, false).Contains("passed|failed|not-run"), "the template shows the allowed values");
+}
+
+Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
+return failures == 0 ? 0 : 1;

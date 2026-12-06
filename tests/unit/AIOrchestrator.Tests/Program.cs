@@ -2,6 +2,7 @@
 // Run: dotnet run --project AIOrchestrator.Tests
 using Microsoft.Extensions.Configuration;
 
+Environment.SetEnvironmentVariable("AIORCHESTRATOR_TASKS", Path.Combine(Path.GetTempPath(), "aio-aiorchestrator-" + Guid.NewGuid().ToString("N")[..8], "tasks"));   // the app's data (the contracts' schema files) goes to a temp folder: a test never touches the real one
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
 Exception? Throws(Action a) { try { a(); return null; } catch (Exception ex) { return ex; } }
@@ -304,6 +305,19 @@ Console.WriteLine("8. M1 / M2 / L1 / L2: a sign-in link that works once, the Job
     Check(new[] { jwt, gh, "AKIA" + new string('B', 16), "p4ssw0rd", "OPENSSH PRIVATE KEY", "swordfish99", new string('c', 30) }.All(s => !cleaned.Contains(s)), "the history redacts JWTs, GitHub / AWS tokens, URL passwords, private keys, password assignments and bearer tokens: " + cleaned);
     Check(ActivityText.Clean(text) is var shown && !shown.Contains(jwt) && !shown.Contains(gh) && !shown.Contains("swordfish99"), "the live activity uses the very same rules");
     Check(ExecutionStore.Clean("max_tokens: 100, token_count = 3, see README.md") == "max_tokens: 100, token_count = 3, see README.md", "ordinary text that only mentions tokens is left alone");
+    // the same rules in linear time: long unbroken text (a pasted blob, a minified file) is redacted quickly, and the results are unchanged
+    foreach (var (shape, blob) in new[] { ("x", new string('x', 200_000)), ("a-", string.Concat(Enumerable.Repeat("a-", 100_000))), ("a.", string.Concat(Enumerable.Repeat("a.", 100_000))),
+                                          ("a=", string.Concat(Enumerable.Repeat("a=", 100_000))), ("https://a…", "https://" + new string('a', 200_000)), ("token=a…", string.Concat(Enumerable.Repeat("token=\"a", 20_000))) })
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Redaction.Redact(blob);
+        Check(watch.ElapsedMilliseconds < 1000, $"redacting {blob.Length:N0} characters of '{shape}' takes {watch.ElapsedMilliseconds} ms (< 1,000)");
+    }
+    Check(Redaction.Redact("see https://user:pw@host/x") == "see https://[redacted]@host/x", "URL credentials: " + Redaction.Redact("see https://user:pw@host/x"));
+    Check(Redaction.Redact("git+ssh://u:p@h/r") == "git+ssh://[redacted]@h/r" && Redaction.Redact("x_https://u:p@h") == "x_https://[redacted]@h", "the scheme is kept, whatever it is");
+    Check(Redaction.Redact("password_token=abcd1234 MY_API_KEY=topsecret \"password\": \"hunter22\"") == "password_token=[redacted] MY_API_KEY=[redacted] \"password\": [redacted]",
+          "assignments keep their whole name: " + Redaction.Redact("password_token=abcd1234 MY_API_KEY=topsecret \"password\": \"hunter22\""));
+    Check(Redaction.Redact("tokenizer: abcd, tokens: 5000, my.secret-key: s3cr3tvalue") == "tokenizer: abcd, tokens: 5000, my.secret-key: [redacted]", "only a name that ENDS in a secret word: " + Redaction.Redact("tokenizer: abcd, tokens: 5000, my.secret-key: s3cr3tvalue"));
     var board = new TaskBoard("wf", null);
     board.Add(new TaskInput("Deploy", $"use {gh} and {jwt}", TaskPriority.Low, [$"login with password: swordfish99"], [], "agent-1", TaskState.Pending), new HashSet<string> { "agent-1" }, out _);
     var stored = board.ToJson();
@@ -322,6 +336,42 @@ Console.WriteLine("8. M1 / M2 / L1 / L2: a sign-in link that works once, the Job
     var temp = Path.Combine(Path.GetTempPath().TrimEnd('\\'), "aio-ws-check");
     Check(ProjectWorkspace.Check(temp) is null && ProjectWorkspace.Check(Path.Combine(profile, "source", "repos", "MyApp")) is null && ProjectWorkspace.Check(@"C:\Projects\MyApp") is null,
           "ordinary project folders (and the temp folder) are still accepted");
+}
+
+Console.WriteLine("9. Agent contracts: the schema reaches codex exec and exec resume (--output-schema), from a file written once");
+{
+    var session = new CodexSession("11111111-2222-3333-4444-555555555555", SandboxMode.ReadOnly, null);
+    const string mcp = "-c mcp_servers.a.enabled=false", security = "-c sandbox_mode=read-only";
+    Check(Agent.Command(mcp, security, "read-only", " --cd \"C:\\W\"", null, null) == "exec -c mcp_servers.a.enabled=false -c sandbox_mode=read-only --json --sandbox read-only --cd \"C:\\W\" --skip-git-repo-check --color never -",
+          "without a schema, exec is exactly as before: " + Agent.Command(mcp, security, "read-only", " --cd \"C:\\W\"", null, null));
+    Check(Agent.Command(mcp, security, "read-only", "", session, null) == "exec resume -c mcp_servers.a.enabled=false -c sandbox_mode=read-only --json --skip-git-repo-check 11111111-2222-3333-4444-555555555555 -",
+          "without a schema, exec resume is exactly as before");
+    var newRun = Agent.Command(mcp, security, "read-only", " --cd \"C:\\W\"", null, "C:\\A B\\s.json");
+    var resumed = Agent.Command(mcp, security, "read-only", "", session, "C:\\A B\\s.json");
+    Check(newRun == "exec -c mcp_servers.a.enabled=false -c sandbox_mode=read-only --json --sandbox read-only --cd \"C:\\W\" --output-schema \"C:\\A B\\s.json\" --skip-git-repo-check --color never -", "exec carries --output-schema, quoted: " + newRun);
+    Check(resumed == "exec resume -c mcp_servers.a.enabled=false -c sandbox_mode=read-only --json --output-schema \"C:\\A B\\s.json\" --skip-git-repo-check 11111111-2222-3333-4444-555555555555 -", "exec resume carries it too: " + resumed);
+
+    var root = Path.Combine(Path.GetTempPath(), "aio-schemas-" + Guid.NewGuid().ToString("N")[..8]);
+    try
+    {
+        var file = SchemaFiles.PathOf(ContractKind.Developer, root);
+        Check(file is not null && File.ReadAllText(file) == Contracts.Schema(ContractKind.Developer) && file.EndsWith(Path.Combine("schemas", "developer-v1.json")), "the schema file holds the built-in schema: " + file);
+        var written = File.GetLastWriteTimeUtc(file!);
+        Thread.Sleep(50);
+        Check(SchemaFiles.PathOf(ContractKind.Developer, root) == file && File.GetLastWriteTimeUtc(file!) == written, "it is written once (a second call does not rewrite it)");
+        File.WriteAllText(file!, "{}");
+        Check(SchemaFiles.PathOf(ContractKind.Developer, root) == file && File.ReadAllText(file!) == Contracts.Schema(ContractKind.Developer), "a changed file is written again");
+        Check(SchemaFiles.PathOf(ContractKind.FinalReview, root)!.EndsWith("finalreview-v1.json"), "one file per contract");
+        Check(SchemaFiles.PathOf(ContractKind.Review, Path.Combine(root, "a&b")) is null && SchemaFiles.PathOf(ContractKind.Review, Path.Combine(root, "q\"x")) is null,
+              "a folder whose path could not be passed safely to cmd.exe gives no schema (the flag is left out)");
+        Check(SchemaFiles.DefaultRoot == Path.GetDirectoryName(TaskStore.Directory), "by default next to the app's tasks folder (not written here: a test never touches the real app data)");
+    }
+    finally { try { Directory.Delete(root, true); } catch (IOException) { } }
+
+    var fake = new Fake("Dev", () => "x", false);
+    var withSchema = fake.WithOutputSchema("C:\\s.json");
+    Check(withSchema is Fake && withSchema.OutputSchema == "C:\\s.json" && fake.OutputSchema is null && withSchema.Name == "Dev", "WithOutputSchema keeps the agent (and a test's fake) and changes only the copy");
+    Check(withSchema.WithOutputSchema(null).OutputSchema is null, "and can take it away");
 }
 
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");

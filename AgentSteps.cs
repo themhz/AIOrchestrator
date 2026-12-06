@@ -8,7 +8,8 @@ public sealed record StepCallbacks(Func<string, NodeStatus, string?, Task>? Repo
 
 // What a step is for. Evaluate (optional) looks at the output before the step is recorded: it returns what the history shows as the result
 // (Decision) and, when the output is not acceptable, an error (the step is then recorded as Failed and returned as an error).
-public sealed record StepInfo(string? TaskId, string Phase, int? Round = null, Func<string, (string? Decision, string? Error)>? Evaluate = null);
+// Watch (optional) sees every activity event of the run as it is observed (the agent contracts keep the commands and their exit codes as evidence).
+public sealed record StepInfo(string? TaskId, string Phase, int? Round = null, Func<string, (string? Decision, string? Error)>? Evaluate = null, Action<ActivityEvent>? Watch = null);
 
 // markRunning (optional): told when a run STARTS (a provisional step); it returns what to call when the run ends, right before the step is recorded. The
 // history uses it to keep the runs that are in progress on disk, so that a restart of the application knows which runs were interrupted.
@@ -27,7 +28,8 @@ public sealed class AgentStepRunner(StepCallbacks callbacks, Action<StepRecord>?
             var started = DateTime.UtcNow;
             if (callbacks.Report is not null) await callbacks.Report(nodeId, NodeStatus.Running, null);
             var (onTool, tools) = WorkflowExecutor.CollectTools(nodeId, callbacks.ToolActivity);
-            var (onActivity, activity) = WorkflowExecutor.CollectActivity(nodeId, callbacks.AgentActivity);
+            var (collect, activity) = WorkflowExecutor.CollectActivity(nodeId, callbacks.AgentActivity);
+            var onActivity = info.Watch is not { } watch ? collect : e => { collect(e); watch(e); };
             var usage = new WorkflowExecutor.UsageCollector();
             var resume = agent.ReuseSession ? sessions?.Get(sessionKey) : null;
             // a session is only resumed with the model and effort it was started with: when a profile gives a correction more reasoning, a new session starts

@@ -5,6 +5,7 @@
 using System.Text.Json;
 
 const string NL = "\n";
+Environment.SetEnvironmentVariable("AIORCHESTRATOR_TASKS", Path.Combine(Path.GetTempPath(), "aio-waterfall-" + Guid.NewGuid().ToString("N")[..8], "tasks"));   // the app's data (the contracts' schema files) goes to a temp folder: a test never touches the real one
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
 
@@ -25,7 +26,8 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
 // The team: the Architect answers "PLAN #n", the Developer writes task-N.txt into the folder it runs in, the Reviewer answers with <review> (task reviews) or
 // <final> (the final review). The Project Manager answers with <pm>.
 (ProjectDirector Dir, TaskBoard Board, string Folder) Team(Func<string, string>? review = null, Func<string, string>? final = null, Func<string, string>? pm = null, TaskBoard? board = null, string? folder = null,
-                                                       ProjectMemoryStore? memory = null, string requirements = "Build the shop", Func<int, string>? plan = null)
+                                                       ProjectMemoryStore? memory = null, string requirements = "Build the shop", Func<int, string>? plan = null, bool strictArchitect = false,
+                                                       Func<string, string>? dev = null, bool strict = false, Func<string, IEnumerable<(string Command, int Exit)>>? devRan = null)
 {
     folder ??= NewFolder();
     if (board is null)
@@ -36,21 +38,44 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
     var plans = calls.Count(c => c.Agent == "Architect");
     var agents = new Dictionary<string, Agent>
     {
-        ["agent-1"] = new Fake("Architect", (_, _) => (plan ?? (n => "PLAN #" + n))(++plans), calls, Enter, Leave, SandboxMode.ReadOnly),
+        ["agent-1"] = new Fake("Architect", (_, _) => (plan ?? (n => "PLAN #" + n))(++plans), calls, Enter, Leave, SandboxMode.ReadOnly) { Strict = strictArchitect },
         ["agent-2"] = new Fake("DevOne", (ws, p) =>
         {
             var id = System.Text.RegularExpressions.Regex.Match(p, @"[Tt]ask (task-\d+)").Groups[1].Value;
-            File.WriteAllText(Path.Combine(ws, id + ".txt"), "work of " + id);
-            return "done " + id;
-        }, calls, Enter, Leave, SandboxMode.WorkspaceWrite),
+            if (id.Length > 0) File.WriteAllText(Path.Combine(ws, id + ".txt"), "work of " + id);
+            return dev is null ? "done " + id : dev(p);
+        }, calls, Enter, Leave, SandboxMode.WorkspaceWrite) { Strict = strict, Ran = devRan },
         ["agent-3"] = new Fake("Reviewer", (_, p) => p.Contains("Final review") ? (final ?? (_ => "{\"approved\": true}"))(p) : (review ?? (_ => "{\"approved\": true}"))(p),
-            calls, Enter, Leave, SandboxMode.WorkspaceWrite),
+            calls, Enter, Leave, SandboxMode.WorkspaceWrite) { Strict = strict },
     };
     var manager = new PmFake(pm ?? (_ => twoTasks), calls);
     return (new ProjectDirector(board, agents, requirements, folder, "flow", _ => { }, manager, memoryStore: memory) { MemoryRetryDelay = TimeSpan.FromMilliseconds(5) }, board, folder);
 }
 Task<ProjectResult> Run(ProjectDirector dir) => dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("flow", "Build the shop"), new AgentSessions(), null, CancellationToken.None);
 void Reset() { calls.Clear(); active = maxActive = 0; }
+ArchAnswer ArchJson(string component) => new("A shop.", [new ArchC(component, "holds items", ["R1"], ["src/cart.ts"])], [], [], [new ArchD("TypeScript", "typed", ["R1"])],
+    [new ArchK("No secrets in the client", "security")], new ArchCmd("", "npm test", ""), [], []);
+string Json(ArchAnswer a) => JsonSerializer.Serialize(a);
+// Contract answers (strict fakes): the Developer's report, a review of every [AC..] / [T..] of the prompt, the final review
+string DevJson(string summary, string status = "done") => JsonSerializer.Serialize(new { status, summary, filesChanged = Array.Empty<string>(), commands = Array.Empty<object>(),
+    decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+IEnumerable<string> IdsIn(string prompt, string prefix) => System.Text.RegularExpressions.Regex.Matches(prompt, $@"\[({prefix}\d+)\]").Select(m => m.Groups[1].Value).Distinct();
+string ReviewJson(string prompt, bool approved = true, string feedback = "", string[]? unmet = null, bool withTests = true) => JsonSerializer.Serialize(new
+{
+    approved, criteria = IdsIn(prompt, "AC").Select(id => new { id, met = !(unmet ?? []).Contains(id), details = "" }),
+    tests = withTests ? IdsIn(prompt, "T").Select(id => new { id, result = "passed", details = "" }).ToArray() : [], problems = Array.Empty<object>(), feedback,
+});
+string FinalJson(bool approved, params (string Requirement, string Problem)[] problems) =>
+    JsonSerializer.Serialize(new { approved, problems = problems.Select(x => new { requirement = x.Requirement, problem = x.Problem }), feedback = "" });
+string PlanT(params (string Key, string Title, string[] Criteria, string[] Tests, string Complexity)[] tasks) => JsonSerializer.Serialize(new
+{
+    tasks = tasks.Select(t => new { key = t.Key, title = t.Title, description = "d", priority = "Low", complexity = t.Complexity, acceptanceCriteria = t.Criteria, dependsOn = Array.Empty<string>(), agent = "agent-2", tests = t.Tests }),
+});
+async Task<(ProjectDirector Dir, TaskBoard Board, string Folder)> Approved((ProjectDirector Dir, TaskBoard Board, string Folder) team)
+{
+    team.Board.BeginProject(); await Run(team.Dir); team.Board.ApprovePlan();
+    return team;
+}
 List<string> Names() { lock (calls) return calls.Select(c => c.Agent + (c.Task.Length > 0 ? ":" + c.Task : "")).ToList(); }
 
 try
@@ -226,8 +251,8 @@ try
         var m = store.Load("flow", folder);
         Check(r.Status == ProjectStatus.Completed && m.Revisions.Count == 1 && m.Blueprint.Single() is { Id: "R1", Text: "Build the shop", Status: MemoryStatus.Assumed },
               "revision 1 holds the requirements as R1, Assumed (extracted, not verified)");
-        Check(Last(m, "plan") is { Status: MemoryStatus.Verified, Text: "PLAN #1" } && Last(m, "done:task-1") is { Status: MemoryStatus.Verified } && Last(m, "done:task-2") is { Status: MemoryStatus.Verified },
-              "the approved plan and both completed tasks are Verified");
+        Check(Last(m, "plan") is { Status: MemoryStatus.Approved, StatusBy: "user", Text: "PLAN #1" } && Last(m, "done:task-1") is { Status: MemoryStatus.Verified } && Last(m, "done:task-2") is { Status: MemoryStatus.Verified },
+              "the plan is Approved (by the person) and both completed tasks are Verified (observed by the app)");
         Check(m.Entries.Count(e => e.Text == "Project completed") == 1, "one Project completed entry");
         Check(!Directory.EnumerateFiles(folder, "*.json", SearchOption.AllDirectories).Any(), "nothing of it is in the project folder");
     }
@@ -257,7 +282,7 @@ try
         (board.Project.Plan, board.Project.PlanningDone, board.Project.Phase) = ("OLD PLAN", true, ProjectPhase.Execution);   // a project of the previous version, half done
         var r = await Run(dir);
         var m = store.Load("flow", folder);
-        Check(r.Status == ProjectStatus.Completed && m.Blueprint.Single().Id == "R1" && Last(m, "plan") is { Status: MemoryStatus.Verified, Text: "OLD PLAN" } && Last(m, "done:task-1") is { Status: MemoryStatus.Verified },
+        Check(r.Status == ProjectStatus.Completed && m.Blueprint.Single().Id == "R1" && Last(m, "plan") is { Status: MemoryStatus.Approved, Text: "OLD PLAN" } && Last(m, "done:task-1") is { Status: MemoryStatus.Assumed, Text: "task-1 completed (no Reviewer approval recorded): Old step" },
               "an old project gets its memory on its first run: R1, its (approved) plan, its completed task");
 
         Reset();
@@ -354,12 +379,15 @@ try
     {
         Reset();
         var store = new ProjectMemoryStore(Path.Combine(temp, "memory21"));
-        var longPlan = string.Concat(Enumerable.Repeat("component and interface ", 1_000)) + "LAST LINE";   // ~24,000 characters (Balanced: 8,000 in the prompt)
-        var (dir, board, folder) = Team(memory: store, plan: _ => longPlan);
+        // the plan is the Architect's contract: 20 components of ~1,100 characters (~24,000 characters rendered; Balanced: 8,000 in the prompt)
+        var part = string.Concat(Enumerable.Repeat("component and interface ", 45));
+        var contract = ArchJson("Cart") with { components = [.. Enumerable.Range(1, 20).Select(i => new ArchC("Part" + i, part + (i == 20 ? "LAST LINE" : ""), ["R1"], []))] };
+        var longPlan = Contracts.Render(Contracts.ParseArchitect(Json(contract), new HashSet<string> { "R1" }).Value!);
+        var (dir, board, folder) = Team(memory: store, plan: _ => Json(contract), strictArchitect: true);
         board.BeginProject();
         await Run(dir);
         var pmPrompt = calls.First(c => c.Agent == "Project Manager").Prompt;
-        Check(board.Project.Plan == longPlan, "the board keeps the whole plan");
+        Check(longPlan.Length > 20_000 && longPlan.Contains("LAST LINE") && board.Project.Plan == longPlan, "the board keeps the whole plan (" + longPlan.Length + " characters)");
         Check(Last(store.Load("flow", folder), "plan") is { Text: var kept } && kept == longPlan, "the memory keeps the whole plan");
         Check(!pmPrompt.Contains("LAST LINE") && pmPrompt.Contains("… (cut)") && pmPrompt.Length < 12_000, "the Project Manager's prompt has the shortened plan, as before");
     }
@@ -375,6 +403,152 @@ try
         await Run(dir);
         Check(seen.Count >= 3 && seen.Contains(true) && seen.IndexOf(true) < seen.Count - 1, "task-1's completion is in the memory before the run ends (" + seen.Count + " saves)");
     }
+
+    Console.WriteLine("23. the Architect answers with its contract: validated, rendered, and recorded as the blueprint (Proposed, then Approved by the person)");
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory23"));
+        var (dir, board, folder) = Team(memory: store, plan: n => Json(ArchJson("Cart" + n)), strictArchitect: true, requirements: "Build the shop\n- Pay by card");
+        board.BeginProject();
+        var r = await Run(dir);
+        var prompt = calls.First(c => c.Agent == "Architect").Prompt;
+        var m = store.Load("flow", folder);
+        var expected = Contracts.Render(Contracts.ParseArchitect(Json(ArchJson("Cart1")), new HashSet<string> { "R1", "R2" }).Value!);
+        Check(prompt.Contains("[R1] Build the shop") && prompt.Contains("[R2] Pay by card") && prompt.Contains("the fields summary, components"), "the Architect gets the requirements with their IDs, and its contract");
+        Check(r.Status == ProjectStatus.AwaitingApproval && board.Project.Plan == expected && board.Project.Plan!.Contains("Cart1: holds items (requirements: R1)"), "the plan is the contract's rendering");
+        Check(m.Revisions.Count(x => x.Reason == ProjectMemory.ArchitectReason) == 1 && m.Blueprint.FirstOrDefault(i => i.Id == "C1") is { Text: "Cart1: holds items", Status: MemoryStatus.Proposed, Refs: ["R1"] }
+              && m.Blueprint.FirstOrDefault(i => i.Id == "K1") is { Essential: true, Status: MemoryStatus.Proposed }, "one Architect plan revision: its items are Proposed");
+
+        board.ApprovePlan();
+        await Run(dir);
+        m = store.Load("flow", folder);
+        Check(m.Revisions.Count(x => x.Reason == ProjectMemory.ApprovedReason && x.Author == "user") == 1 && m.Blueprint.Where(i => i.Kind != BlueprintKind.Requirement).All(i => i.Status == MemoryStatus.Approved)
+              && !m.Blueprint.Any(i => i.Status == MemoryStatus.Verified), "the approval makes them Approved (by the person) - not Verified");
+    }
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory23b"));
+        var (dir, board, folder) = Team(memory: store, plan: n => Json(ArchJson("Cart" + n)), strictArchitect: true);
+        board.BeginProject(); await Run(dir);
+        board.RejectPlan("use a basket");
+        await Run(dir);
+        var m = store.Load("flow", folder);
+        Check(board.Project.Plan!.Contains("Cart2") && m.Blueprint.FirstOrDefault(i => i.Id == "C2") is { Text: "Cart2: holds items", Status: MemoryStatus.Proposed } && m.Blueprint.All(i => i.Id != "C1")
+              && m.Revisions.Any(x => x.Reason == ProjectMemory.OutdatedReason), "a rejected plan's items are removed; the new plan's items get new IDs");
+    }
+    {
+        Reset();
+        var (dir, board, _) = Team(plan: n => n == 1 ? "Here is my plan: components and so on." : Json(ArchJson("Cart" + n)), strictArchitect: true);
+        board.BeginProject();
+        var r = await Run(dir);
+        var architects = calls.Where(c => c.Agent == "Architect").ToList();
+        Check(r.Status == ProjectStatus.AwaitingApproval && architects.Count == 2 && architects[1].Prompt.Contains("did not match the required format") && board.Project.Plan!.Contains("Cart2"),
+              "an answer that is not the contract gets ONE correction run, and then the plan goes on");
+    }
+    {
+        Reset();
+        var (dir, board, _) = Team(plan: _ => "Just prose, no JSON.", strictArchitect: true);
+        board.BeginProject();
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Failed && calls.Count(c => c.Agent == "Architect") == 2 && board.Project.Plan is null && !calls.Any(c => c.Agent == "Project Manager")
+              && r.Message!.Contains("did not match its contract"), "twice not the contract: the project fails, nothing is planned: " + r.Message);
+    }
+    {
+        Reset();
+        var (dir, board, _) = Team(plan: _ => Json(ArchJson("Cart") with { components = [new ArchC("Cart", "holds items", ["R7"], [])] }), strictArchitect: true);
+        board.BeginProject();
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Failed && r.Message!.Contains("R7"), "a component for a requirement that does not exist is a mismatch: " + r.Message);
+    }
+
+    Console.WriteLine("24. contracts in the tasks: the Developer's report, the Reviewer's assessment, observed evidence; a task completes only on a valid, consistent assessment");
+    var cartWithTest = PlanT(("a", "Cart", ["adds items", "shows a total"], ["npm test"], "normal"));
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory24"));
+        var (dir, board, folder) = await Approved(Team(pm: _ => cartWithTest, dev: _ => DevJson("built the cart"), review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true, memory: store));
+        var r = await Run(dir);
+        var t = board.Get("task-1")!;
+        var m = store.Load("flow", folder);
+        Check(r.Status == ProjectStatus.Completed && t.Report is { Status: "done", Summary: "built the cart" } && t.Result!.StartsWith("built the cart") && t.CriteriaIds.SequenceEqual(["AC1", "AC2"])
+              && t.TestResults is [{ Id: "T1", Text: "npm test", Reported: "passed", ObservedCommand: null, ObservedExit: null }], "a full project with contracts completes: the report is kept, the result is its rendering, the test result is written (reported only)");
+        Check(m.Entries.Any(e => e.Key.StartsWith("done:") && e.Status == MemoryStatus.Verified) && m.Entries.Where(e => e.Status == MemoryStatus.Verified).All(e => e.Key.StartsWith("done:") || e.Key.StartsWith("completed:")),
+              "only what the app observed is Verified: the completed tasks and the completion");
+        var reviewPrompt = calls.First(c => c.Agent == "Reviewer" && c.Task == "task-1").Prompt;
+        Check(reviewPrompt.Contains("[AC1] adds items") && reviewPrompt.Contains("[T1] npm test") && calls.First(c => c.Agent == "DevOne").Prompt.Contains("[T1] npm test"), "both prompts list the criteria and the required tests with their IDs");
+    }
+    {
+        Reset();
+        var (dir, board, _) = await Approved(Team(pm: _ => PlanT(("a", "Cart", ["adds items"], [], "normal")), dev: _ => DevJson("needs an API key", "blocked"), final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.NeedsAttention && board.Get("task-1") is { State: TaskState.Blocked, Note: var note } && note!.Contains("needs an API key") && !calls.Any(c => c.Agent == "Reviewer"),
+              "a Developer that reports blocked: the task is Blocked with its reason, nothing is reviewed, the project needs attention: " + r.Message);
+    }
+    {
+        Reset();
+        var n = 0;
+        var (dir, board, _) = await Approved(Team(pm: _ => cartWithTest, dev: _ => DevJson("built"), review: p => ++n <= 2 ? ReviewJson(p, withTests: false) : ReviewJson(p), final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        var t = board.Get("task-1")!;
+        Check(r.Status == ProjectStatus.AwaitingApproval || r.Status == ProjectStatus.Completed, "(the project ran: " + r.Status + " " + r.Message + ")");
+        Check(t is { State: TaskState.Completed, Rounds: 1 } && t.ReviewFeedback!.Contains("T1") && t.TestResults is [{ Reported: "passed", ObservedExit: null }] && n == 3,
+              "an approval that leaves a required test out, twice, is not accepted: the task goes back (round 1) naming T1; approved with T1 passed it completes: " + t.ReviewFeedback);
+    }
+    {
+        Reset();
+        var n = 0;
+        var (dir, board, _) = await Approved(Team(pm: _ => cartWithTest, dev: _ => DevJson("built"), devRan: p => p.Contains("sent this task back") ? [("npm test", 0)] : [("npm test", 1)],
+            review: p => ++n switch { 2 => ReviewJson(p, approved: false, feedback: "npm test fails"), _ => ReviewJson(p) }, final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        var t = board.Get("task-1")!;
+        var reviews = calls.Where(c => c.Agent == "Reviewer" && !c.Prompt.Contains("Final review")).ToList();
+        Check(reviews[0].Prompt.Contains("npm test → exit 1") && reviews[1].Prompt.Contains("observed failing"), "the Reviewer is shown what was observed; an approval of a test observed failing is a contradiction, corrected with that reason");
+        Check(r.Status == ProjectStatus.Completed && t is { Rounds: 1, State: TaskState.Completed } && t.TestResults is [{ Reported: "passed", ObservedCommand: "npm test", ObservedExit: 0 }]
+              && t.Evidence.Any(e => e is { ExitCode: 1, Role: "implement", Round: 0 }) && t.Evidence.Any(e => e is { ExitCode: 0, Role: "implement", Round: 1 }),
+              "sent back, fixed, approved: the test result is the observed exit 0 of the round, and every observed command is kept as evidence");
+    }
+    {
+        Reset();
+        var (dir, board, _) = await Approved(Team(pm: _ => cartWithTest, dev: _ => DevJson("built"), devRan: _ => [("npm test", 1), ("npm test", 0)], review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Completed && board.Get("task-1")!.TestResults is [{ ObservedExit: 0 }] && calls.Count(c => c.Agent == "Reviewer" && !c.Prompt.Contains("Final review")) == 1,
+              "a failed run and then a passing one: the latest counts, the approval stands (one review)");
+    }
+    {
+        Reset();
+        var n = 0;
+        var (dir, board, _) = await Approved(Team(pm: _ => cartWithTest, dev: _ => DevJson("built"), review: p => ++n <= 2 ? ReviewJson(p, unmet: ["AC2"]) : ReviewJson(p), final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Completed && board.Get("task-1") is { Rounds: 1, ReviewFeedback: var fb } && fb!.Contains("AC2"), "an approval with AC2 unmet is corrected once, then sent back naming AC2: " + board.Get("task-1")!.ReviewFeedback);
+    }
+    {
+        Reset();
+        var (dir, board, _) = await Approved(Team(pm: _ => cartWithTest, dev: _ => "I did it, trust me.", final: _ => FinalJson(true), strict: true));
+        var r = await Run(dir);
+        var devs = calls.Where(c => c.Agent == "DevOne").ToList();
+        Check(r.Status == ProjectStatus.NeedsAttention && board.Get("task-1") is { State: TaskState.Blocked, Note: var why } && why!.Contains("did not match its contract twice")
+              && devs.Count == 2 && devs[1].Sandbox == SandboxMode.ReadOnly && devs[1].Prompt.Contains("I did it, trust me.") && !calls.Any(c => c.Agent == "Reviewer"),
+              "a Developer answer that is not the contract twice: Blocked; the second run was a read-only reformat of the whole first answer: " + board.Get("task-1")!.Note);
+    }
+    {
+        Reset();
+        var (dir0, board0, folder0) = await Approved(Team());
+        var node = System.Text.Json.Nodes.JsonNode.Parse(board0.ToJson())!;
+        foreach (var task in node["tasks"]!.AsArray()) { task!.AsObject().Remove("criteriaIds"); task.AsObject().Remove("nextCheck"); }
+        (node["tasks"]![0]!["state"], node["tasks"]![0]!["reviewDeferred"], node["tasks"]![0]!["result"]) = ("Completed", true, "old work");
+        var old = TaskBoard.Parse(node.ToJsonString(), "flow", folder0);
+        var (dir, board, _) = Team(board: old, folder: folder0);
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Completed && !calls.Any(c => c.Task == "task-1" && !c.Prompt.Contains("Final review")) && board.Get("task-1") is { ReviewDeferred: true, CriteriaIds: ["AC1"] }
+              && board.Get("task-2")!.Report is not null, "a project of the previous version (no IDs, a review left to the final review, a text plan) completes; the done task is not run again");
+    }
+    {
+        Reset();
+        var (dir, board, _) = await Approved(Team(dev: _ => DevJson("built"), review: p => ReviewJson(p), final: _ => FinalJson(false, ("R1", "checkout is missing")), strict: true));
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.NeedsAttention && board.Project.FinalFeedback!.Contains("R1: checkout is missing") && board.Project.FinalRequirements.SequenceEqual(["R1"]),
+              "the final review's problems keep their requirement IDs: " + board.Project.FinalFeedback);
+    }
 }
 finally
 {
@@ -385,6 +559,13 @@ Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
 
 record Call(string Agent, string Workspace, string Task, string Prompt, SandboxMode Sandbox);
+
+// The Architect's contract, as an agent writes it (JSON)
+record ArchC(string name, string responsibility, string[] requirements, string[] files);
+record ArchD(string decision, string reason, string[] requirements);
+record ArchK(string constraint, string kind);
+record ArchCmd(string build, string test, string run);
+record ArchAnswer(string summary, ArchC[] components, object[] interfaces, object[] dataModel, ArchD[] decisions, ArchK[] constraints, ArchCmd commands, string[] risks, string[] order);
 
 // A store that cannot be written (disk full, a locked file): always, or for its next <Failures> writes.
 sealed class FlakyStore(string root) : ProjectMemoryStore(root)
@@ -409,7 +590,18 @@ sealed class LossyStore(string root) : ProjectMemoryStore(root)
 sealed class Fake(string name, Func<string, string, string> work, List<Call> calls, Action enter, Action leave, SandboxMode sandbox)
     : Agent(name, "fake", null, sandbox: sandbox)
 {
-    public override Agent AsReadOnly() => new Fake(Name, work, calls, enter, leave, SandboxMode.ReadOnly);
+    // Agent contracts: Strict = return the answer exactly (contract tests); otherwise it is made to fit the run's schema like a cooperative model
+    // (tests/unit/Shared/StructuredOutput.cs). Ran = the commands this run reports executing (observed evidence: command, exit code).
+    public bool Strict { get; init; }
+    public Func<string, IEnumerable<(string Command, int Exit)>>? Ran { get; init; }
+    private void Report(string prompt, Action<ActivityEvent>? onActivity)
+    {
+        if (Ran is null || onActivity is null) return;
+        var n = 0;
+        foreach (var (command, exit) in Ran(prompt))
+            onActivity(new ActivityEvent($"cmd-{++n}", ActivityKind.Command, command, exit == 0 ? ActivityStatus.Completed : ActivityStatus.Failed, DateTime.UtcNow.AddTicks(n), DateTime.UtcNow.AddTicks(n), null, exit));
+    }
+    public override Agent AsReadOnly() => new Fake(Name, work, calls, enter, leave, SandboxMode.ReadOnly) { Strict = Strict, Ran = Ran };
 
     public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
                                                 CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
@@ -422,7 +614,9 @@ sealed class Fake(string name, Func<string, string, string> work, List<Call> cal
         {
             onSession?.Invoke(Guid.NewGuid().ToString());
             await Task.Delay(20, ct);
-            return work(workspace ?? "", prompt);
+            var answer = work(workspace ?? "", prompt);
+            Report(prompt, onActivity);
+            return StructuredOutput.Fit(OutputSchema, answer, prompt, Strict);
         }
         finally { leave(); }
     }
@@ -431,12 +625,14 @@ sealed class Fake(string name, Func<string, string, string> work, List<Call> cal
 // The Project Manager: answers with the plan that <answer> makes of the prompt.
 sealed class PmFake(Func<string, string> answer, List<Call> calls) : Agent("Project Manager", "pm")
 {
+    public bool Strict { get; init; }
+
     public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
                                                 CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
                                                 Action<ActivityEvent>? onActivity = null, CancellationToken ct = default)
     {
         lock (calls) calls.Add(new Call("Project Manager", workspace ?? "", "", prompt, Sandbox));
         await Task.Delay(20, ct);
-        return answer(prompt);
+        return StructuredOutput.Fit(OutputSchema, answer(prompt), prompt, Strict);
     }
 }

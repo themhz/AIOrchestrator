@@ -37,6 +37,17 @@ public class Agent(string name, string instructions, IReadOnlyDictionary<string,
     // that model offers - Agent.RunAsync checks it again before every run). (virtual only so that tests can keep their fake.)
     public virtual Agent WithReasoningEffort(string? effort) => new(Name, Instructions, McpPermissions, ReadsMemory, WritesMemory, HasMemory, Sandbox, ReuseSession, Model, effort);
 
+    // Agent contracts (see Contracts.cs, SchemaFiles.cs): the JSON schema file Codex is given with --output-schema for this run (null = none). Set on a
+    // COPY (WithOutputSchema), which keeps everything else, the runtime type included (so a test's fake stays a fake).
+    public string? OutputSchema { get; private set; }
+
+    public Agent WithOutputSchema(string? path)
+    {
+        var copy = (Agent)MemberwiseClone();
+        copy.OutputSchema = path;
+        return copy;
+    }
+
     public virtual Agent AsReadOnly() => new(Name, Instructions, McpPermissions, false, false, false, SandboxMode.ReadOnly, false, Model, ReasoningEffort);
 
     // (virtual only so that tests can replace the Codex run with a fake: the real run below keeps every check.)
@@ -97,15 +108,9 @@ public class Agent(string name, string instructions, IReadOnlyDictionary<string,
         // extra writable roots, temp folders and network access from the shared configuration are switched off for this run.
         // The agent runs inside the Project Workspace (--cd) when there is one. The instructions and prompt go via stdin ("-").
         // With --json codex prints one JSON event per line, which are read as they arrive; the final response is the last agent_message.
-        var sandbox = $"{security} --json --sandbox {ProjectWorkspace.FlagOf(Sandbox)}";
         var cd = workspace is null ? "" : $" --cd \"{ProjectWorkspace.Normalize(workspace)}\""; // validated: no quotes, no cmd.exe metacharacters
         var events = new ExecEvents(onTool, onUsage, onActivity);
-        // Resuming: `codex exec resume <id>` takes no --sandbox / --cd, so the SAME security overrides (sandbox_mode, approval_policy, hooks,
-        // workspace-write limits, MCP isolation) just verified above are given again, and codex runs in the workspace folder. The id is a
-        // validated UUID. The instructions are sent again with the new prompt.
-        var command = resume is null
-            ? $"exec {mcpOverrides} {sandbox}{cd} --skip-git-repo-check --color never -"
-            : $"exec resume {mcpOverrides} {security} --json --skip-git-repo-check {resume.Id} -";
+        var command = Command(mcpOverrides, security, ProjectWorkspace.FlagOf(Sandbox), cd, resume, OutputSchema);
         int execCode; string errors;
         try
         {
@@ -133,6 +138,18 @@ public class Agent(string name, string instructions, IReadOnlyDictionary<string,
             throw new InvalidOperationException($"Codex resumed another session ({events.ThreadId ?? "none"}) than the requested {resume.Id}: refused.");
         return events.FinalMessage
             ?? throw new InvalidOperationException("codex exec finished without a final response (no agent_message event).");
+    }
+
+    // The codex command line of a run. Resuming: `codex exec resume <id>` takes no --sandbox / --cd, so the SAME security overrides (sandbox_mode,
+    // approval_policy, hooks, workspace-write limits, MCP isolation) verified before are given again, and codex runs in the workspace folder. The
+    // id is a validated UUID. The instructions are sent again with the new prompt. outputSchema (agent contracts): a path SchemaFiles validated
+    // (no quotes, no cmd.exe metacharacters), given to both forms.
+    internal static string Command(string mcpOverrides, string security, string sandbox, string cd, CodexSession? resume, string? outputSchema)
+    {
+        var schema = outputSchema is null ? "" : $" --output-schema \"{outputSchema}\"";
+        return resume is null
+            ? $"exec {mcpOverrides} {security} --json --sandbox {sandbox}{cd}{schema} --skip-git-repo-check --color never -"
+            : $"exec resume {mcpOverrides} {security} --json{schema} --skip-git-repo-check {resume.Id} -";
     }
 
     // Runs codex (an npm .cmd shim on Windows, hence cmd.exe /c) and returns exit code + output.

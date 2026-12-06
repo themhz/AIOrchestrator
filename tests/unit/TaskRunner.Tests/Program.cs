@@ -3,6 +3,9 @@
 // usage and history. Fake agents only: no Codex, no network, no files. Run: dotnet run --project tests/unit/TaskRunner.Tests
 using System.Text.Json;
 
+// the app's data folder (agent contracts write their schema files next to it) is a temporary one: a test never touches the real app data
+Environment.SetEnvironmentVariable("AIORCHESTRATOR_TASKS", Path.Combine(Path.GetTempPath(), "aio-taskrunner-" + Guid.NewGuid().ToString("N")[..8], "tasks"));
+
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
 
@@ -352,6 +355,233 @@ Console.WriteLine("8. what cannot be run, and what is preserved");
     Check(Throws(() => TaskBoard.Parse(old.Replace("\"tasks\"", "\"maxReviewRounds\":9,\"tasks\""), "wf", null)) is InvalidDataException && Throws(() => TaskBoard.Parse(old.Replace("\"tasks\"", "\"reviewerAgentId\":\"x y\",\"tasks\""), "wf", null)) is InvalidDataException, "a file with an invalid round limit or reviewer is refused");
 }
 
+Console.WriteLine("11. a contract answer gets ONE correction run, then the step fails clearly (ContractStep)");
+{
+    var steps = new AgentStepRunner(new StepCallbacks(), null, null, null);
+    string Good(string summary = "done it", string file = "src/a.cs") => JsonSerializer.Serialize(new { status = "done", summary, filesChanged = new[] { file }, commands = Array.Empty<object>(),
+        decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+    var spec = new ContractSpec<DeveloperReport>(ContractKind.Developer, (a, _) => Contracts.ParseDeveloper(a));
+    var reformat = spec with { Reformat = Contracts.Unsupported };
+    var info = new StepInfo("task-1", "implement", 2);
+    (Fake Agent, List<(string Prompt, SandboxMode Sandbox, string? Schema)> Seen) Dev(Queue<string> answers, Func<string, IEnumerable<(string, int)>>? ran = null, bool hang = false)
+    {
+        var seen = new List<(string, SandboxMode, string?)>();
+        return (new Fake("Dev", _ => answers.Dequeue(), [], hang: hang, sandbox: SandboxMode.WorkspaceWrite) { Strict = true, Seen = seen, Ran = ran }, seen);
+    }
+    const string Task = "TASK-PROMPT: build the cart";
+
+    var (a1, s1) = Dev(new([Good()]));
+    var r1 = await ContractStep.RunAsync(steps, "agent-2", a1, spec, Task, info, null, null, default);
+    Check(r1.Value is { Summary: "done it" } && r1.Mismatch is null && r1.Error is null && s1.Count == 1, "a valid first answer: one run, its value");
+    Check(s1[0].Schema == SchemaFiles.PathOf(ContractKind.Developer) && s1[0].Schema is not null && s1[0].Prompt.StartsWith(Task) && s1[0].Prompt.Contains(Contracts.Instructions(ContractKind.Developer, true)),
+          "the run is given the schema file, and the prompt names the fields in one line: " + s1[0].Schema);
+
+    var (a2, s2) = Dev(new(["no json", Good()]));
+    var r2 = await ContractStep.RunAsync(steps, "agent-2", a2, spec, Task, info, null, null, default);
+    Check(r2.Value is not null && s2.Count == 2 && s2[1].Prompt.EndsWith(ContractStep.CorrectionNote(Contracts.ParseDeveloper("no json").Error!)) && s2[1].Prompt.StartsWith(Task),
+          "invalid, then valid: the correction reruns the prompt with the error appended");
+
+    var whole = "I changed src/a.cs. " + new string('w', 30_000) + " THE-END";
+    var (a3, s3) = Dev(new([whole, Good()]));
+    var r3 = await ContractStep.RunAsync(steps, "agent-2", a3, reformat, Task, info, null, null, default);
+    Check(r3.Value is not null && s3.Count == 2 && s3[0].Sandbox == SandboxMode.WorkspaceWrite && s3[1].Sandbox == SandboxMode.ReadOnly && s3[1].Schema is not null, "a reformat runs read-only (and still with the schema)");
+    Check(s3[1].Prompt.Contains(whole) && !s3[1].Prompt.Contains(Task), "its prompt holds the WHOLE previous answer (30,000+ characters, not cut) and not the task again");
+    Check(s3[1].Prompt.Contains("Do not run") && s3[1].Prompt.Contains("not-run"), "it is told to invent nothing and to do no work: " + s3[1].Prompt[^400..]);
+
+    var (a4, s4) = Dev(new([new string('x', ContractStep.MaxReformatInput + 1), Good()]));
+    var r4 = await ContractStep.RunAsync(steps, "agent-2", a4, reformat, Task, info, null, null, default);
+    Check(r4.Value is null && s4.Count == 1 && r4.Mismatch!.Contains("too long to reformat") && r4.Mismatch.Contains("never cut"), "an answer too long to reformat is not cut: no second run, a clear mismatch: " + r4.Mismatch);
+
+    var (a5, s5) = Dev(new(["I changed src/a.cs.", Good(file: "b.cs")]));
+    var r5 = await ContractStep.RunAsync(steps, "agent-2", a5, reformat, Task, info, null, null, default);
+    Check(r5.Value is null && s5.Count == 2 && r5.Mismatch!.Contains("b.cs"), "a reformat that adds a file the answer never named is a mismatch: " + r5.Mismatch);
+
+    var claimsPass = JsonSerializer.Serialize(new { status = "done", summary = "done it", filesChanged = new[] { "src/a.cs" }, commands = new[] { new { command = "npm test", outcome = "passed", note = "" } },
+        decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+    var (a11, _) = Dev(new(["I changed src/a.cs.", claimsPass]), ran: p => p.Contains("Your previous answer:") ? [("npm test", 0)] : []);
+    var r11 = await ContractStep.RunAsync(steps, "agent-2", a11, reformat, Task, info, null, null, default);
+    Check(r11.Value is null && r11.Mismatch!.Contains("npm test"), "a command only the reformat run executed does not support what the corrected answer claims: " + r11.Mismatch);
+
+    var (a6, s6) = Dev(new(["no json", "still {not json"]));
+    var r6 = await ContractStep.RunAsync(steps, "agent-2", a6, spec, Task, info, null, null, default);
+    Check(r6.Value is null && s6.Count == 2 && r6.Mismatch == Contracts.ParseDeveloper("still {not json").Error && r6.LastOutput == "still {not json", "invalid twice: two runs, the second error and answer are returned");
+
+    var (a7, s7) = Dev(new(["no json", "no json"]));
+    var r7 = await ContractStep.RunAsync(steps, "agent-2", a7, spec, Task, info, null, null, default, _ => null);
+    Check(s7[0].Schema is null && s7[0].Prompt.Contains(Contracts.Instructions(ContractKind.Developer, false)) && r7.Mismatch is not null,
+          "without a usable schema file: no --output-schema, the compact template in the prompt, and the same strict validation");
+
+    var (a8, _) = Dev(new([Good()]), _ => [("npm test", 1), ("npm test", 0)]);
+    var r8 = await ContractStep.RunAsync(steps, "agent-2", a8, spec, Task, info, null, null, default);
+    Check(r8.Observed.Count == 2 && r8.Observed[0].ExitCode == 1 && r8.Observed[1].ExitCode == 0 && r8.Observed.All(o => o.Command == "npm test" && o.Role == "implement" && o.Round == 2),
+          "the commands the run reported are kept as observed evidence, in order, with the role and the round");
+
+    var (a9, s9) = Dev(new([Good()]), hang: true);
+    using var cts = new CancellationTokenSource(200);
+    var r9 = await ContractStep.RunAsync(steps, "agent-2", a9, spec, Task, info, null, null, cts.Token);
+    Check(r9.Cancelled && s9.Count == 1 && r9.Value is null, "a cancelled run: no correction");
+
+    var r10 = await ContractStep.RunAsync(steps, "agent-2", new Fake("Dev", _ => throw new InvalidOperationException("codex exec failed"), []), spec, Task, info, null, null, default);
+    Check(r10.Error!.Contains("codex exec failed") && r10.Mismatch is null, "a failed run is an error, not a mismatch (no correction)");
+}
+
+Console.WriteLine("12. the Project Manager covers every mandatory requirement, or defers it; refs, tests and risk are validated");
+{
+    BlueprintItem It(string id, string text, params string[] refs) => new() { Id = id, Kind = id[0] == 'R' ? BlueprintKind.Requirement : BlueprintKind.Component, Text = text, Status = MemoryStatus.Assumed, Refs = refs };
+    var blueprint = new[] { It("R1", "Users log in"), It("R2", "Users pay"), It("R3", "Users log out"), It("C1", "Payments: charges cards", "R2") };
+    var ctx = new PlanContext(blueprint, new HashSet<string> { "R1", "R2", "R3" });
+    object TC(string key, string title, string[]? reqs = null, string[]? comps = null, string[]? tests = null, string risk = "low", string[]? files = null) =>
+        new { key, title, description = "d", priority = "Medium", complexity = "normal", acceptanceCriteria = new[] { "it works" }, dependsOn = Array.Empty<string>(), agent = "agent-2",
+              requirements = reqs ?? [], components = comps ?? [], files = files ?? [], tests = tests ?? [], risk, deliverables = Array.Empty<string>() };
+    string PC(object[] tasks, object[]? deferred = null) => JsonSerializer.Serialize(new { tasks, deferred = deferred ?? [] });
+    ProjectManager.Outcome ApplyC(TaskBoard b, string json, PlanContext? c = null) =>
+        ProjectManager.Apply(b, ProjectManager.ParsePlan(json), AGENTS, initialState: TaskState.Proposed, context: c ?? ctx, deferred: ProjectManager.ParseDeferred(json));
+    object[] Covered() => [TC("b", "Pay", ["R2"]), TC("c", "Logout", ["R3"])];
+
+    var b1 = NewBoard();
+    var o1 = ApplyC(b1, PC([TC("a", "Login", ["R1"], ["C1"], ["npm test"], "high", ["src/login.ts"]), .. Covered()]));
+    var t1 = b1.Get("task-1");
+    Check(o1.Ok && t1 is { Risk: "high" } && t1.Requirements.SequenceEqual(["R1"]) && t1.Components.SequenceEqual(["C1"]) && t1.Files.SequenceEqual(["src/login.ts"])
+          && t1.Tests is [{ Id: "T1", Text: "npm test" }] && t1.CriteriaIds.SequenceEqual(["AC1"]), "the refs, files, tests (T1) and risk are stored on the task: " + string.Join(" ", o1.Errors));
+    foreach (var (bad, field) in new (object Task, string Field)[]
+    {
+        (TC("x", "Bad", ["R9"]), "requirements"), (TC("x", "Bad", ["R1"], ["C9"]), "components"), (TC("x", "Bad", ["R1"], risk: "huge"), "risk"),
+        (TC("x", "Bad", ["R1"], tests: [.. Enumerable.Range(1, 11).Select(i => "test " + i)]), "tests"), (TC("x", "Bad", ["R1"], files: ["..\\x"]), "files"),
+    })
+    {
+        var b = NewBoard();
+        var o = ApplyC(b, PC([bad, .. Covered()]));
+        Check(!o.Ok && b.Count == 0 && o.Errors.Any(e => e.Contains("'x'") && e.Contains(field)), $"refused, naming the task and the field ({field}): " + string.Join(" ", o.Errors));
+    }
+
+    Console.WriteLine("    coverage");
+    var b2 = NewBoard();
+    var o2 = ApplyC(b2, PC([TC("a", "Login", ["R1"]), TC("c", "Logout", ["R3"]), TC("p", "Payments", comps: ["C1"])]));
+    Check(!o2.Ok && b2.Count == 0 && o2.Errors.Any(e => e.Contains("R2") && e.Contains("covered by no task and not deferred")), "a requirement reached only through a component is not covered: " + string.Join(" ", o2.Errors));
+    var o3 = ApplyC(b2, PC([TC("a", "Login", ["R1"]), TC("c", "Logout", ["R3"])], [new { requirement = "R2", reason = "later release" }]));
+    Check(o3.Ok && b2.Project.Deferred is [{ Requirement: "R2", Reason: "later release" }], "deferred with a reason: the plan applies, and the deferral is kept on the project");
+    var b3 = NewBoard();
+    Check(!ApplyC(b3, PC([TC("a", "Login", ["R1"]), TC("c", "Logout", ["R3"])], [new { requirement = "R2", reason = "" }])).Ok
+          && !ApplyC(b3, PC([TC("a", "Login", ["R1"]), .. Covered()], [new { requirement = "R9", reason = "no" }])).Ok && b3.Count == 0 && b3.Project.Deferred.Count == 0,
+          "a deferral without a reason, or of a requirement that does not exist, is refused");
+
+    Console.WriteLine("    what a plan leaves on the board always reloads");
+    {
+        var secret = new string('t', 286) + " token=abcd";   // 297 characters as written, longer once the token is redacted
+        var withDeliverable = JsonSerializer.Serialize(new { tasks = new object[] { new { key = "a", title = "Login", description = "d", priority = "Medium", complexity = "normal", acceptanceCriteria = new[] { "it works" },
+            dependsOn = Array.Empty<string>(), agent = "agent-2", requirements = new[] { "R1" }, components = Array.Empty<string>(), files = Array.Empty<string>(), tests = Array.Empty<string>(), risk = "low",
+            deliverables = new[] { secret } } }.Concat(Covered()).ToArray(), deferred = Array.Empty<object>() });
+        foreach (var (what, json) in new[] { ("a required test", PC([TC("a", "Login", ["R1"], tests: [secret]), .. Covered()])), ("a deliverable", withDeliverable) })
+        {
+            var b = NewBoard();
+            var o = ApplyC(b, json);
+            Check(Throws(() => TaskBoard.Parse(b.ToJson(), "wf", null)) is null, $"{what} near its limit with a secret in it: the board reloads (applied {o.Ok}: {string.Join(" ", o.Errors)})");
+        }
+        var full = NewBoard();
+        full.Project.Deferred = [.. Enumerable.Range(10, Contracts.MaxList).Select(i => new Deferral { Requirement = "R" + i, Reason = "later" })];
+        var om = ApplyC(full, PC([TC("a", "Login", ["R1"]), TC("c", "Logout", ["R3"])], [new { requirement = "R2", reason = "later release" }]));
+        Check(Throws(() => TaskBoard.Parse(full.ToJson(), "wf", null)) is null && !om.Ok && om.Errors.Any(e => e.Contains("deferr")),
+              $"a plan whose deferrals would exceed {Contracts.MaxList} with the earlier ones is refused, and the board reloads: " + string.Join(" ", om.Errors));
+    }
+
+    Console.WriteLine("    mandatory requirements");
+    var text = "# Shop\nFeatures:\n- Users can log in\n- Dark mode (optional)\n- Export, if time permits";
+    var memory = new ProjectMemory("wf", null);
+    memory.SyncRequirements(text, "user");
+    Check(ProjectManager.Mandatory(memory.Blueprint, text).SequenceEqual(["R3"]) && RequirementText.IsMandatory("Users can log in", RequirementText.Headings(text)) && !RequirementText.IsMandatory("Shop", RequirementText.Headings(text)),
+          "a heading, a line ending with ':' and an optional item are not mandatory; 'Users can log in' is: " + string.Join(",", ProjectManager.Mandatory(memory.Blueprint, text)));
+
+    Console.WriteLine("    what the person sees of the plan's coverage");
+    {
+        var shopText = "# Shop\nFeatures:\n- Users can log in\n- Users pay\n- Dark mode (optional)\n- The user can add an optional note to each order";
+        var shop = new ProjectMemory("wf", null);
+        shop.SyncRequirements(shopText, "user");
+        string Id(string t) => shop.Blueprint.First(i => i.Text == t).Id;
+        var bp = shop.Blueprint.Append(new BlueprintItem { Id = "C1", Kind = BlueprintKind.Component, Text = "CatalogPage: lists the products", Status = MemoryStatus.Proposed }).ToList();
+        var planned = new[] { new TaskItem { Id = "task-1", Title = "Login", Requirements = [Id("Users can log in")], Components = ["C1"] } };
+        var lines = ProjectManager.Coverage(planned, [new Deferral { Requirement = Id("Users pay"), Reason = "after launch" }], bp, shopText);
+        Check(lines.Any(l => l.Contains($"{Id("Users pay")} (Users pay) - after launch")), "a deferral shows the requirement's text and the reason: " + string.Join(" | ", lines));
+        Check(lines.Any(l => l.StartsWith("Not mandatory") && l.Contains("Dark mode (optional)") && l.Contains("optional note")) && !lines.Any(l => l.Contains("Features:") || l.Contains("(Shop)")),
+              "the optional requirements no task covers are listed (headings and list labels are not): " + string.Join(" | ", lines));
+        Check(ProjectManager.RefLabel("C1", bp) == "C1 (CatalogPage)" && ProjectManager.RefLabel("C9", bp) == "C9" && ProjectManager.RefLabel(Id("Users pay"), bp) == $"{Id("Users pay")} (Users pay)",
+              "a reference is shown with what it names");
+    }
+
+    Console.WriteLine("    the planning prompts read the requirements as written, with their IDs in place");
+    {
+        var written = "# Login page\n- Password: minimum 8 characters\n- Must be responsive\n\n# Dashboard\n- Shows totals\n- Must be responsive";
+        var mem = new ProjectMemory("wf", null);
+        mem.SyncRequirements(written, "user");
+        var grown = written.Replace("- Must be responsive\n\n# Dashboard", "- Must be responsive\n- Remember me\n\n# Dashboard");
+        mem.SyncRequirements(grown, "user");
+        var shown = RequirementText.Annotate(grown, mem.Blueprint);
+        var responsive = System.Text.RegularExpressions.Regex.Matches(shown, @"\[(R\d+)\] Must be responsive").Select(m => m.Groups[1].Value).ToList();
+        Check(shown.Contains("] Password: minimum 8 characters") && !shown.Contains("[redacted]"), "the text is not redacted for the planning agents (as before the contracts): " + shown);
+        Check(shown.IndexOf("Remember me") < shown.IndexOf("Dashboard") && System.Text.RegularExpressions.Regex.IsMatch(shown, @"- \[R\d+\] Remember me"), "a requirement added later stays under its heading, with its ID: " + shown);
+        Check(responsive.Count == 2 && responsive.Distinct().Count() == 1, "a repeated requirement is shown in each place, with its one ID: " + shown);
+        Check(RequirementText.Annotate("- Users log in", [new BlueprintItem { Id = "R1", Kind = BlueprintKind.Requirement, Text = "Users log in" }, new BlueprintItem { Id = "R2", Kind = BlueprintKind.Requirement, Text = "Users pay" }])
+              is var gone && gone.Contains("- [R1] Users log in") && gone.Contains("[R2] Users pay"), "a recorded requirement the text no longer holds is listed after it");
+        var planPrompt = ProjectManager.BuildPrompt(grown, "Architect", "PLAN", [("agent-2", "Dev", "builds")], "agent-3", [], context: new PlanContext(mem.Blueprint, new HashSet<string>()));
+        Check(planPrompt.Contains("] Password: minimum 8 characters") && planPrompt.IndexOf("Remember me") < planPrompt.IndexOf("Dashboard"), "the Project Manager's prompt carries that text");
+    }
+
+    Console.WriteLine("    a corrective plan covers what the final review found");
+    var fix = new PlanContext(blueprint, new HashSet<string> { "R2" });
+    Check(ApplyC(NewBoard(), PC([TC("f", "Fix payments", ["R2"])]), fix).Ok && !ApplyC(NewBoard(), PC([TC("f", "Fix login", ["R1"])]), fix).Ok, "a corrective plan must cover the requirements the final review named");
+    var dup = NewBoard();
+    var earlier = ApplyC(dup, PC([TC("p", "Fix payments", ["R2"])]), fix).Created[0];
+    earlier.State = TaskState.Completed;
+    var again = ApplyC(dup, PC([TC("f", "Fix payments", ["R2"])]), fix);
+    Check(!again.Ok && again.Errors.Any(e => e.Contains("R2") && e.Contains(earlier.Id)), "a duplicate of a Completed task covers nothing again (its work was found lacking): " + string.Join(" | ", again.Errors));
+    var open = NewBoard();
+    ApplyC(open, PC([TC("p", "Fix payments", ["R2"])]), fix).Created[0].State = TaskState.Pending;
+    Check(ApplyC(open, PC([TC("f", "Fix payments", ["R2"])]), fix).Ok, "a duplicate of a task still to run covers it (that task will build it)");
+    Check(ApplyC(NewBoard(), PC([TC("f", "Fix payments", ["R2"])]), new PlanContext(blueprint, new HashSet<string> { "R2", "R7" })).Ok,
+          "a requirement to cover that is no longer in the Requirements (edited since the final review) is not demanded");
+
+    var prompt = ProjectManager.BuildPrompt("Users log in", "Architect", "PLAN", [("agent-2", "Dev", "builds")], "agent-3", [], context: ctx);
+    Check(prompt.Contains("[R1] Users log in") && prompt.Contains("[R2] Users pay") && prompt.Contains("C1: Payments") && !prompt.Contains("charges cards") && prompt.Contains("Mandatory requirements: R1, R2, R3"), "the prompt lists the requirements and components (by name: the plan describes them) with their IDs, and the mandatory ones");
+
+    Check(prompt.Contains("tests: the exact commands that must pass") && prompt.Contains("never a description") && prompt.Contains("risk: low, medium or high")
+          && !ProjectManager.BuildPrompt("Users log in", "Architect", "PLAN", [("agent-2", "Dev", "builds")], "agent-3", []).Contains("tests: the exact commands"),
+          "with a context the prompt says what tests, files, deliverables and risk mean (a test is a command, a hard gate); a manual plan's prompt is unchanged");
+
+    Console.WriteLine("    the review prompt asks for no redundant test runs");
+    TaskItem Reviewed(params CommandEvidence[] evidence) => new() { Id = "task-1", Title = "Pay", AcceptanceCriteria = ["it works"], CriteriaIds = ["AC1"],
+        Tests = [new TaskCheck { Id = "T1", Text = "npm test" }, new TaskCheck { Id = "T2", Text = "npm run lint" }], Evidence = [.. evidence] };
+    var observedPass = TaskPrompts.Review("R", Reviewed(new CommandEvidence { Command = "npm test", ExitCode = 0, Role = "implement", Round = 0, At = DateTime.UtcNow }), "Dev", contract: true);
+    Check(observedPass.Contains("T1 was observed passing in this round: do not run it again") && observedPass.Contains("run the required tests T2") && !observedPass.Contains("run the required tests T1"),
+          "a required test observed passing in the round is not to be run again; only the others are: " + observedPass[observedPass.IndexOf("Check the work")..]);
+    var nothingSeen = TaskPrompts.Review("R", Reviewed(new CommandEvidence { Command = "npm test", ExitCode = 1, Role = "implement", Round = 0, At = DateTime.UtcNow }), "Dev", contract: true);
+    Check(nothingSeen.Contains("run the required tests T1, T2") && !nothingSeen.Contains("do not run"), "a test observed failing, or not observed, is to be run");
+
+    Console.WriteLine("    RunPlanAsync with a context: one correction, then a clear error");
+    var steps = new AgentStepRunner(new StepCallbacks(), null, null, null);
+    var uncovered = PC([TC("a", "Login", ["R1"])]);
+    var covered = PC([TC("a", "Login", ["R1"]), .. Covered()]);
+    var (answers, seen) = (new Queue<string>([uncovered, covered]), new List<(string, SandboxMode, string?)>());
+    var b4 = NewBoard();
+    var run = await ProjectManager.RunPlanAsync(steps, b4, "Users log in", "Architect", "PLAN", [("agent-2", "Dev", "builds")], AGENTS, null, null, default,
+        manager: new Fake("Project Manager", _ => answers.Dequeue(), []) { Strict = true, Seen = seen }, project: true, propose: true, context: ctx);
+    Check(run.Error is null && run.Outcome is { Ok: true, Created.Count: 3 } && b4.Count == 3 && seen.Count == 2 && seen[1].Item1.Contains("covered by no task"),
+          "an uncovered plan gets one correction run with the reason; the covered one is applied once: " + run.Error);
+    var (answers2, b5) = (new Queue<string>([uncovered, uncovered]), NewBoard());
+    var run2 = await ProjectManager.RunPlanAsync(steps, b5, "Users log in", "Architect", "PLAN", [("agent-2", "Dev", "builds")], AGENTS, null, null, default,
+        manager: new Fake("Project Manager", _ => answers2.Dequeue(), []) { Strict = true }, project: true, propose: true, context: ctx);
+    Check(run2.Error is { } e2 && e2.Contains("R2") && b5.Count == 0, "refused twice: an error, and nothing is on the board: " + run2.Error);
+}
+
+Console.WriteLine("13. without contracts (manual runs) nothing changes: no output schema, no contract instructions or IDs in the prompts, Economy still defers");
+{
+    var seen = new List<(string Prompt, SandboxMode Sandbox, string? Schema)>();
+    var b = NewBoard(); Apply(b, P(T("a", "Small one")));
+    b.Get("task-1")!.Complexity = TaskComplexity.Simple;
+    var agents = new Dictionary<string, Agent> { ["agent-2"] = new Fake("Developer", _ => "done", []) { Seen = seen }, ["agent-3"] = new Fake("Reviewer", _ => "{\"approved\":true}", []) { Seen = seen } };
+    await new TaskRunner(b, agents, "R", null, _ => { }, null, new TaskRunOptions(ExecutionProfile.Economy, null)).RunAsync((_, _, _) => Task.CompletedTask, () => Task.CompletedTask);
+    Check(seen.Count == 1 && seen.All(s => s.Schema is null && !s.Prompt.Contains("the output schema") && !s.Prompt.Contains("[AC1]")) && b.Get("task-1") is { ReviewDeferred: true, Report: null, TestResults.Count: 0 },
+          "one implementation run, as before: no schema, no contract, its review left to the final review");
+}
+
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
 
@@ -359,20 +589,38 @@ static string Title(string prompt) { var m = System.Text.RegularExpressions.Rege
 static async Task<Exception?> Throws2(Func<Task> a) { try { await a(); return null; } catch (Exception ex) { return ex; } }
 
 // A fake agent: it never starts Codex. It logs "<name>:<task id>: <prompt>" and answers with the given function (which may throw).
-sealed class Fake(string name, Func<string, string> respond, List<string> log, bool reuse = false, bool hang = false, List<string?>? resumes = null)
-    : Agent(name, "fake instructions", null, reuseSession: reuse)
+sealed class Fake(string name, Func<string, string> respond, List<string> log, bool reuse = false, bool hang = false, List<string?>? resumes = null, SandboxMode sandbox = SandboxMode.ReadOnly)
+    : Agent(name, "fake instructions", null, reuseSession: reuse, sandbox: sandbox)
 {
+    public List<(string Prompt, SandboxMode Sandbox, string? Schema)>? Seen { get; init; }   // every run: its prompt, sandbox and --output-schema
+
+    // Agent contracts: Strict = return the answer exactly (contract tests); otherwise it is made to fit the run's schema like a cooperative model
+    // (tests/unit/Shared/StructuredOutput.cs). Ran = the commands this run reports executing (observed evidence: command, exit code).
+    public bool Strict { get; init; }
+    public Func<string, IEnumerable<(string Command, int Exit)>>? Ran { get; init; }
+    private void Report(string prompt, Action<ActivityEvent>? onActivity)
+    {
+        if (Ran is null || onActivity is null) return;
+        var n = 0;
+        foreach (var (command, exit) in Ran(prompt))
+            onActivity(new ActivityEvent($"cmd-{++n}", ActivityKind.Command, command, exit == 0 ? ActivityStatus.Completed : ActivityStatus.Failed, DateTime.UtcNow.AddTicks(n), DateTime.UtcNow.AddTicks(n), null, exit));
+    }
+    public override Agent AsReadOnly() => new Fake(Name, respond, log, false, hang, resumes) { Strict = Strict, Ran = Ran, Seen = Seen };
+
     public override async Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
                                                 CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
                                                 Action<ActivityEvent>? onActivity = null, CancellationToken ct = default)
     {
         var task = System.Text.RegularExpressions.Regex.Match(prompt, @"Task (task-\d+)").Groups[1].Value;
         log.Add($"{Name}:{task}: {prompt}");
+        Seen?.Add((prompt, Sandbox, OutputSchema));
         resumes?.Add(resume?.Id);
         onUsage?.Invoke(new TokenUsage(10, 0, 5));
         onSession?.Invoke(Guid.NewGuid().ToString());
         if (hang) await Task.Delay(Timeout.Infinite, ct);
-        return respond(prompt);
+        var answer = respond(prompt);
+        Report(prompt, onActivity);
+        return StructuredOutput.Fit(OutputSchema, answer, prompt, Strict);
     }
 }
 

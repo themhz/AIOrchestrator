@@ -122,13 +122,33 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   The **Blueprint** is versioned: every change is a numbered revision that is never rewritten. The requirements are read from the Requirements text,
   one per bullet, paragraph or heading, and keep stable IDs (R1, R2 …) across reordering and clear edits; an edit that could match more than one
   requirement, or shares only boilerplate words, gets a new ID instead of a guessed one. Extracted requirements are *Assumed* until they are
-  confirmed, and the original text is kept with each revision. The **memory** records what the board shows: the whole plan (Proposed, then Verified
-  once you approve it, Outdated when it is rejected or replaced), completed tasks, blocked tasks and final-review problems, and the project's
-  completion. Nothing in it is ever cut. Only these facts can be *Verified*: a hand-edited memory file is redacted again and its other "Verified"
-  claims are read as Assumed. The memory is saved with every save of the board, and no phase starts before it is saved: if it cannot be written
+  confirmed, and the original text is kept with each revision. The Architect's components, interfaces, data model, decisions and
+  constraints become blueprint items too: *Proposed* with its plan, *Approved* when you approve the plan, removed when it is rejected. The
+  **memory** records what the board shows: the whole plan (Proposed, then Approved once you approve it, Outdated when it is rejected or
+  replaced), completed tasks, blocked tasks, final-review problems (Assumed: an agent's claim) and the project's completion. Nothing in it is
+  ever cut. An approval is never a verification: only what the app observes itself (completed and blocked tasks, the completion) is *Verified*;
+  a hand-edited memory file is redacted again, its other "Verified" claims are read as Assumed and an "Approved" item without your approval
+  as Proposed. The memory is saved with every save of the board, and no phase starts before it is saved: if it cannot be written
   (a full disk, a locked file) the project stops before its next step and Continue picks it up. The Project panel shows both under **Blueprint
   and memory** (read-only, also while the project runs). A damaged memory file is never overwritten: the project waits until it is fixed or
-  deleted. No prompt uses it yet, so token use is unchanged.
+  deleted. The Architect, the Project Manager and the final review read the Requirements as written, each marked with its ID ([R1] …);
+  the memory itself is never sent to an agent.
+- **Agent contracts** (both modes): the Architect, the Project Manager, every Developer and the Reviewer answer with a JSON contract that the
+  app validates strictly. Codex gets its schema (`--output-schema`); without a usable schema file the prompt carries a compact template
+  and the validation is just as strict. The Architect's contract (components, interfaces, data model, decisions, constraints, build and test
+  commands) is the plan you approve. The Project Manager must cover every mandatory requirement (R1, R2 …) with a task or defer it with a
+  reason, shown under the plan with its text (so are the optional requirements no task covers); a component that names a requirement
+  covers nothing by itself. Acceptance criteria and required tests keep
+  stable IDs (AC1 …, T1 …). A Developer reports *done* or *blocked*; the Reviewer reports every criterion and every required test. A task
+  completes only on a valid, consistent approval - every criterion met, every required test passed and none observed failing - also in
+  Economy mode. The commands the app saw Codex run, with their exit codes, are kept as the task's evidence, apart from what the agents
+  report: the card shows each test as "passed (observed: exit 0)" or "(reported only)", never a report as an observation, and the
+  Reviewer is told not to run again a required test the app saw pass in the round. A command counts for a test only when it runs it and
+  its exit code is the test's (`echo npm test`, `npm test || true`, `npm test | tee log` and `npm test:unit` do not count for `npm test`).
+  In the project memory only a task the Reviewer approved is a Verified completion; one completed by hand or with its review left to
+  the final review is Assumed and says so. An answer that does not match gets ONE correction run with all the errors (for a Developer a read-only reformat of its
+  whole answer that may invent nothing and does no work); after that the step fails clearly: a contradictory approval sends the task back,
+  an invalid one blocks it. Manual task runs (Run tasks) are unchanged.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
   merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->
@@ -410,6 +430,7 @@ What was built and fixed on the way to v1.0, in order. Every step was tested aga
 - **Runs outlive the browser** - closing or refreshing the page never stops a run; a page opened again (or a second tab) shows the run in progress with its controls; a workflow never runs twice at once.
 - **Waterfall projects and plan approval** - a project's plan waits for your approval before anything reaches the backlog (reject it with feedback and the Architect plans again); Waterfall mode builds one task at a time in the folder itself, without Git; a blocked task stops the project. Every running agent shows its last 5 events on its node.
 - **Project memory** - a versioned Blueprint (requirements with stable IDs, revisions that are never rewritten) and a memory of the plan, the tasks and the known issues, kept by the app beside the board and shown in the Project panel. No new AI calls.
+- **Agent contracts** - every project role answers a JSON contract the app validates (one correction run, never a loop); every mandatory requirement is covered by a task or deferred with a reason; stable criterion and test IDs; a task completes only on a valid, consistent review, also in Economy; observed command evidence kept apart from what agents report.
 
 **Fixes before the release**
 - The Task Board showed the previous workflow's board after loading another workflow and starting a run.

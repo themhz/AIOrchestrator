@@ -57,6 +57,27 @@ else if (stdin.includes("REVIEW_SECOND")) {
   else { fs.writeFileSync(counter, "x"); final = '{"approved": false, "notes": "needs work"}'; }
 } else final = `[stub] args: ${argv.join(" ")}\n[stub] stdin:\n${stdin}`;
 
+// Contract tests (counted per agent in STUBFAILFILE, which the tests reset):
+//   STUBRAWONCE <text>   the FIRST run of these instructions answers <text> exactly - never filled, even without STUBSTRICT; later runs answer as usual
+//   STUBANSWERS <file>   the n-th run of these instructions answers the n-th line of <file> (JSON lines; the last line once they run out)
+let raw = false;
+{
+  const head = stdin.split("\n\nRequirements:")[0], agentName = stdin.split("\n")[0].trim();
+  const count = suffix => {
+    const file = process.env.STUBFAILFILE;
+    if (!file) return 1;
+    const counts = (() => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return {}; } })();
+    const run = counts[agentName + suffix] = (counts[agentName + suffix] ?? 0) + 1; fs.writeFileSync(file, JSON.stringify(counts));
+    return run;
+  };
+  const rawOnce = /^STUBRAWONCE (.*)$/m.exec(head), answers = /^STUBANSWERS (.*)$/m.exec(head);
+  if (rawOnce && count("#rawonce") === 1) { final = rawOnce[1]; raw = true; }
+  else if (answers) {
+    const lines = fs.readFileSync(answers[1].trim(), "utf8").split(/\r?\n/).filter(l => l.trim());
+    final = lines[Math.min(count("#answers"), lines.length) - 1];
+  }
+}
+
 if (!json) { process.stdout.write(final + "\n"); process.exit(0); }
 
 // ---- sessions, like `codex exec` / `codex exec resume <id>`: a new run gets a UUID; resume needs a known id and takes no --sandbox / --cd / --color
@@ -202,6 +223,46 @@ for (const m of instr.matchAll(/^STUBWRITE (\S+) (.*)$/gm)) {
     const u = /^STUBUSAGE (\d+) (\d+) (\d+)\s*$/m.exec(instr);
     emit({ type: "turn.completed", usage: u ? { input_tokens: +u[1], cached_input_tokens: +u[2], output_tokens: +u[3] } : { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } });
     await sleep(Number(hang[1]) * 1000);
+  }
+}
+
+// Agent contracts: with --output-schema <file> the real Codex makes the final message fit the schema. This fake behaves like a COOPERATIVE model
+// with that enforcement, so fixtures written before the contracts keep working (the same rules as tests/unit/Shared/StructuredOutput.cs):
+// known values kept (enum values matched case-insensitively), unknown ones dropped, a legacy "notes" becomes "feedback", missing ones filled
+// ("" / [] / false / first enum value); a non-JSON final goes into "summary" (first 2,000 characters) when the contract has one, else stays as it
+// is (a mismatch, like an invalid answer before); review: missing criteria / tests from the prompt's [AC<n>] / [T<n>] IDs, met / passed when
+// approved; plan: a task without requirements gets every ID of the prompt's "Mandatory requirements:" line.
+// STUBSTRICT (contract tests): the final message is returned exactly as written - nothing is filled.
+const schemaPath = arg("--output-schema");
+if (schemaPath && !raw && !instr.includes("STUBSTRICT") && fs.existsSync(schemaPath)) {
+  const schema = JSON.parse(fs.readFileSync(schemaPath, "utf8"));
+  const kind = path.basename(schemaPath).split("-")[0];
+  let given = null;
+  const s = final.indexOf("{"), e = final.lastIndexOf("}");
+  if (s >= 0 && e > s) { try { const v = JSON.parse(final.slice(s, e + 1)); if (v && typeof v === "object" && !Array.isArray(v)) given = v; } catch {} }
+  if (!given && "summary" in schema.properties) given = { summary: final.slice(0, 2000) };
+  if (given) {
+    if ("feedback" in schema.properties && !("feedback" in given) && typeof given.notes === "string") given.feedback = given.notes;
+    const approved = String(given.approved).toLowerCase() === "true";
+    const ids = p => [...new Set([...stdin.matchAll(new RegExp(`\\[(${p}[1-9][0-9]*)\\]`, "g"))].map(m => m[1]))];
+    if (kind === "review") {
+      given.approved = approved;
+      if (!("criteria" in given)) given.criteria = ids("AC").map(id => ({ id, met: approved, details: "" }));
+      if (!("tests" in given)) given.tests = ids("T").map(id => ({ id, result: approved ? "passed" : "not-run", details: "" }));
+    }
+    if (kind === "plan" && Array.isArray(given.tasks)) {
+      const m = /Mandatory requirements: ([R0-9, ]+)/.exec(stdin);
+      const mandatory = m ? m[1].split(",").map(x => x.trim()).filter(Boolean) : [];
+      for (const t of given.tasks) if (t && typeof t === "object" && !("requirements" in t)) t.requirements = [...mandatory];
+    }
+    const fill = (sch, v) => {
+      if (sch.type === "object") return Object.fromEntries(Object.entries(sch.properties).map(([k, c]) => [k, fill(c, v && typeof v === "object" && !Array.isArray(v) ? v[k] : undefined)]));
+      if (sch.type === "array") return (Array.isArray(v) ? v : []).map(x => fill(sch.items, x));
+      if (sch.type === "boolean") return String(v).toLowerCase() === "true";
+      const text = typeof v === "string" ? v : "";
+      return sch.enum ? (sch.enum.find(c => c.toLowerCase() === text.toLowerCase()) ?? sch.enum[0]) : text;
+    };
+    final = JSON.stringify(fill(schema, given));
   }
 }
 

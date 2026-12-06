@@ -30,6 +30,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     public TimeSpan MemoryRetryDelay { get; init; } = TimeSpan.FromMilliseconds(250);  // waited after the 1st failed try, twice that after the 2nd
     public Action? MemorySaved { get; set; }                                           // after every save of the memory (the page shows it again)
     public const int PromptPlanChars = 30_000;                                         // the most of the plan a prompt ever gets (the board keeps all of it)
+    public Func<ContractKind, string?>? Schemas { get; init; }                         // where a contract's schema file is (default SchemaFiles.PathOf; see ContractStep)
 
     public WorktreeManager Manager { get; } = new(workspace, workflow);
 
@@ -72,10 +73,14 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
 
     // The final review with the profile's limits: the tasks whose own review was left to it (Economy) are listed WITH their acceptance criteria, so that every
     // criterion is still checked once.
-    public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, string branch, string changes, PromptLimits limits)
+    // contract: the answer is the final-review contract (ContractStep adds its format): each problem names its requirement by ID.
+    private const string FinalContractNote = "For every problem, name the requirement it concerns by its ID (R1, R2, ...), or none for a general problem.";
+    private const string FinalJsonNote = "Answer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what is missing or wrong, as concrete problems";
+
+    public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, string branch, string changes, PromptLimits limits, bool contract = false)
     {
         var list = tasks.ToList();
-        var sb = new StringBuilder(FinalPrompt(requirements, list, branch, changes));
+        var sb = new StringBuilder(FinalPrompt(requirements, list, branch, changes, contract));
         var deferred = list.Where(t => t.ReviewDeferred).ToList();
         if (deferred.Count > 0)
         {
@@ -87,19 +92,19 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     }
 
     // The final review of a waterfall project: the work is in the project folder itself (no branch, no Git diff).
-    public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, PromptLimits limits) =>
+    public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, PromptLimits limits, bool contract = false) =>
         $"Requirements:\n{requirements.Trim()}\n\nFinal review of the application. You are in a READ-ONLY view of the project folder, which contains the work of every completed task. " +
         "Check it against EVERY requirement above: is everything that was asked there, does it fit together, is anything missing or broken? You cannot change any file.\n\n" +
         "Tasks (all Completed):\n" + string.Join("\n", tasks.Select(t => $"- {t.Id}: {t.Title}")) +
-        "\n\nAnswer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what is missing or wrong, as concrete problems (required when not approved)\"}" +
+        "\n\n" + (contract ? FinalContractNote : FinalJsonNote + " (required when not approved)\"}") +
         $"\nKeep the feedback short and concrete: at most {limits.SummaryWords * 2} words.";
 
-    public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, string branch, string changes) =>
+    public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, string branch, string changes, bool contract = false) =>
         $"Requirements:\n{requirements.Trim()}\n\nFinal review of the integrated application. You are in a READ-ONLY checkout of the branch {branch}, which contains the work of every completed task merged together. " +
         "Check it against EVERY requirement above: is everything that was asked there, does it fit together, is anything missing or broken? You cannot change any file.\n\n" +
         "Tasks (all Completed):\n" + string.Join("\n", tasks.Select(t => $"- {t.Id}: {t.Title}")) +
         $"\n\nWhat changed compared with the starting point (git diff --stat):\n{changes}\n\n" +
-        "Answer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what is missing or wrong, as concrete problems that could become tasks (required when not approved)\"}";
+        (contract ? FinalContractNote + " Write each problem so that it could become a task." : FinalJsonNote + " that could become tasks (required when not approved)\"}");
 
     // Runs (or continues) the project from board.Project.Phase. The caller made board.Project.Status Running (BeginProject / ResumeProject).
     public async Task<ProjectResult> RunAsync(StepCallbacks cb, ExecutionRecorder recorder, AgentSessions sessions, PauseControl? pause, CancellationToken ct)
@@ -194,6 +199,36 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 catch (OperationCanceledException) { return await End(ProjectStatus.Stopped, "Stopped by the user."); }
             }
         }
+        // The requirements with their IDs: the project memory's, or - when no memory is kept - the same deterministic capture, not saved.
+        ProjectMemory? transient = null;
+        ProjectMemory Known()
+        {
+            lock (memoryGate) if (memory is not null) return memory;
+            if (transient is null) { transient = new ProjectMemory(workflow, board.Workspace); transient.SyncRequirements(requirements, "user"); }
+            return transient;
+        }
+        // the requirements as the planning and judging agents read them: as written, each marked with its ID in place ([R1] ...)
+        string Listed()
+        {
+            var known = Known().Blueprint;
+            return known.Any(i => i.Kind == BlueprintKind.Requirement) ? RequirementText.Annotate(requirements, known) : requirements;
+        }
+        // The final review (contract): null = it answered (see Report); otherwise the run has ended, and this is its result.
+        async Task<(ProjectResult? Ended, FinalReport? Report)> FinalReviewAsync(string prompt, string where, string doneText)
+        {
+            var reviewerId = board.ReviewerAgentId!;
+            var ids = Known().Blueprint.Where(i => i.Kind == BlueprintKind.Requirement).Select(i => i.Id).ToHashSet();
+            var spec = new ContractSpec<FinalReport>(ContractKind.FinalReview, (answer, _) => Contracts.ParseFinal(answer, ids));
+            var info = new StepInfo(null, "final-review", null, output => (ReviewDecision.TryParse(output, out var d, out _) ? (d!.Approved ? "final review: approved" : doneText) : "final review: no valid decision", null));
+            var run = await ContractStep.RunAsync(steps, reviewerId, ExecutionProfiles.ForRole(agents[reviewerId].AsReadOnly(), profile, "final-review", models), spec, prompt, info, where, reviewerId + "/final", ct, Schemas);
+            if (run.Cancelled) return (await End(ProjectStatus.Stopped, "Stopped by the user."), null);
+            if (run.Error is not null) return (await End(ProjectStatus.Failed, $"The final review failed: {run.Error}"), null);
+            if (run.Value is null) return (await End(ProjectStatus.Failed, $"The final review's answer did not match its contract twice: {run.Mismatch}"), null);
+            if (run.Value.Approved) (p.FinalFeedback, p.FinalRequirements) = (null, []);
+            else (p.FinalFeedback, p.FinalRequirements) = (Cut(Contracts.Render(run.Value), TaskBoard.MaxFeedback),
+                                                           [.. run.Value.Problems.Select(x => x.Requirement).Where(r => r.Length > 0).Distinct().Take(Contracts.MaxList)]);
+            return (null, run.Value);
+        }
         if (await MemoryReady() is { } notReady) return notReady;
         var devs = p.DeveloperIds.Select(id => (id, agents[id].Name, agents[id].Instructions)).ToList();
         var devSet = p.DeveloperIds.ToHashSet();
@@ -213,15 +248,30 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     {
                         var id = p.ArchitectId!;
                         var architect = ExecutionProfiles.ForRole(agents[id].AsReadOnly(), profile, "architect", models);
-                        var prompt = ArchitectPrompt(requirements, devs.Select(d => d.Name), limits.PlanWords, board.EffectiveMode, p.RejectedPlan, p.PlanFeedback, limits.PlanChars);
-                        var (plan, error, cancelled) = await steps.RunAsync(id, architect, prompt, new StepInfo(null, "architect"), workspace, id, ct);
-                        if (cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
-                        if (error is not null) return await End(ProjectStatus.Failed, $"The Architect failed: {error}");
-                        if (string.IsNullOrWhiteSpace(plan)) return await End(ProjectStatus.Failed, "The Architect returned no plan.");
-                        // the whole plan is kept (on the board and in the memory); the prompts get the profile's part of it
-                        var whole = Redaction.Redact(plan.Trim());
-                        if (whole.Length > TaskBoard.MaxPlanText) return await End(ProjectStatus.Failed, $"The Architect's plan is longer than {TaskBoard.MaxPlanText:N0} characters: it is never cut. Ask for a shorter plan (fewer words) and start again.");
-                        p.Plan = whole;
+                        // the requirements with their IDs (R1: ...), which the contract's components and decisions refer to
+                        var known = Known();
+                        var ids = known.Blueprint.Where(i => i.Kind == BlueprintKind.Requirement).ToList();
+                        var listed = Listed();
+                        var prompt = ArchitectPrompt(listed, devs.Select(d => d.Name), limits.PlanWords, board.EffectiveMode, p.RejectedPlan, p.PlanFeedback, limits.PlanChars);
+                        if (ids.Count > 0) prompt += "\n\nRefer to the requirements by their IDs (R1, R2, ...) in the components and decisions.";
+                        var idSet = ids.Select(i => i.Id).ToHashSet();
+                        var spec = new ContractSpec<ArchitectContract>(ContractKind.Architect, (answer, _) =>
+                        {
+                            var (contract, problem) = Contracts.ParseArchitect(answer, idSet);
+                            if (contract is null) return (null, problem);
+                            if (known.CheckArchitecture(contract) is { } refused) return (null, refused);
+                            // the whole plan is kept (on the board and in the memory): never cut
+                            if (Contracts.Render(contract).Length > TaskBoard.MaxPlanText || Contracts.ToJson(contract).Length > TaskBoard.MaxPlanText)
+                                return (null, $"the plan is longer than {TaskBoard.MaxPlanText:N0} characters (it is never cut): make it shorter.");
+                            return (contract, null);
+                        });
+                        var run = await ContractStep.RunAsync(steps, id, architect, spec, prompt, new StepInfo(null, "architect"), workspace, id, ct, Schemas);
+                        if (run.Cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
+                        if (run.Error is not null) return await End(ProjectStatus.Failed, $"The Architect failed: {run.Error}");
+                        if (run.Value is null) return await End(ProjectStatus.Failed, $"The Architect's answer did not match its contract twice: {run.Mismatch}");
+                        // the board keeps the contract and its rendering (the plan the person approves and the Project Manager reads); the memory
+                        // records the contract as the blueprint's Proposed items with the plan (see ProjectMemory.Observe)
+                        (p.Architecture, p.Plan) = (Contracts.ToJson(run.Value), Contracts.Render(run.Value));
                     }
                     p.Phase = ProjectPhase.Planning;
                     await Save();
@@ -231,7 +281,11 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 {
                     var corrective = p.FinalRounds > 0;   // after a rejected final review: only the tasks that fix what it found
                     var (id, architectName) = (p.ArchitectId!, agents[p.ArchitectId!].Name);
-                    var run = await ProjectManager.RunPlanAsync(steps, board, requirements, architectName, Cut(p.Plan, Math.Min(PromptPlanChars, limits.PlanChars)), devs, devSet, corrective ? p.FinalFeedback : null, workspace, ct, SaveAll, projectManager, project: true, propose: true);
+                    // the plan covers every mandatory requirement (or defers it); a corrective plan covers what the final review found unmet
+                    var known = Known();
+                    var mustCover = corrective ? p.FinalRequirements.ToHashSet() : ProjectManager.Mandatory(known.Blueprint, requirements);
+                    var run = await ProjectManager.RunPlanAsync(steps, board, requirements, architectName, Cut(p.Plan, Math.Min(PromptPlanChars, limits.PlanChars)), devs, devSet, corrective ? p.FinalFeedback : null, workspace, ct, SaveAll, projectManager, project: true, propose: true,
+                                                                context: new PlanContext(known.Blueprint, mustCover), schemas: Schemas);
                     if (run.Cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
                     if (run.Error is not null) return await End(ProjectStatus.Failed, run.Error);
                     if (corrective && run.Outcome!.Created.Count == 0)
@@ -261,7 +315,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         var waterfall = board.EffectiveMode == ProjectMode.Waterfall;
                         // Parallel: always in worktrees, nothing touches the user's branch before the approval. Waterfall: one task at a time in the folder itself.
                         board.SetIsolation(!waterfall, board.ParallelTasks);
-                        var runner = new TaskRunner(board, agents, requirements, workspace, SaveAll, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall));
+                        var runner = new TaskRunner(board, agents, requirements, workspace, SaveAll, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall, Contracts: true, Schemas: Schemas));
                         if (runner.Validate() is { } cannot)
                         {
                             var blocked = board.Tasks.Count(t => t.State == TaskState.Blocked);
@@ -285,14 +339,9 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 case ProjectPhase.FinalReview when board.EffectiveMode == ProjectMode.Waterfall:
                 {
                     // the work is in the folder itself: the Reviewer looks at it read-only; problems need a person (a waterfall adds no tasks after the approval)
-                    var reviewerId = board.ReviewerAgentId!;
-                    var info = new StepInfo(null, "final-review", null, output => (ReviewDecision.TryParse(output, out var d, out _) ? (d!.Approved ? "final review: approved" : "final review: problems found") : "final review: no valid decision", null));
-                    var (output, error, cancelled) = await steps.RunAsync(reviewerId, ExecutionProfiles.ForRole(agents[reviewerId].AsReadOnly(), profile, "final-review", models), FinalPrompt(requirements, board.Tasks, limits), info, workspace, reviewerId + "/final", ct);
-                    if (cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
-                    if (error is not null) return await End(ProjectStatus.Failed, $"The final review failed: {error}");
-                    if (!ReviewDecision.TryParse(output!, out var decision, out var problem)) return await End(ProjectStatus.Failed, $"The final review did not answer with a valid decision ({problem}).");
-                    if (decision!.Approved) { p.FinalFeedback = null; return await End(ProjectStatus.Completed, null); }
-                    p.FinalFeedback = Cut(string.IsNullOrWhiteSpace(decision.Feedback) ? "The final review gave no feedback." : decision.Feedback.Trim(), TaskBoard.MaxFeedback);
+                    var (ended, final) = await FinalReviewAsync(FinalPrompt(Listed(), board.Tasks, limits, contract: true), workspace, "final review: problems found");
+                    if (ended is not null) return ended;
+                    if (final!.Approved) return await End(ProjectStatus.Completed, null);
                     return await End(ProjectStatus.NeedsAttention, $"The final review found problems: {Cut(p.FinalFeedback, 600)}");
                 }
                 case ProjectPhase.FinalReview:
@@ -302,19 +351,9 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     if (await Manager.ValidateAsync(path, branch, ct) is { } bad) return await End(ProjectStatus.Failed, $"The integration worktree is not usable: {bad}");
                     var (diffError, changes) = await Manager.DiffStatAsync(path, baseCommit, branch, ct);
                     if (diffError is not null) return await End(ProjectStatus.Failed, $"The integration worktree is not usable: {diffError}");
-                    var reviewerId = board.ReviewerAgentId!;
-                    var prompt = FinalPrompt(requirements, board.Tasks, branch, changes, limits);
-                    var info = new StepInfo(null, "final-review", null, output => (ReviewDecision.TryParse(output, out var d, out _) ? (d!.Approved ? "final review: approved" : "final review: sent back") : "final review: no valid decision", null));
-                    var (output, error, cancelled) = await steps.RunAsync(reviewerId, ExecutionProfiles.ForRole(agents[reviewerId].AsReadOnly(), profile, "final-review", models), prompt, info, path, reviewerId + "/final", ct);
-                    if (cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
-                    if (error is not null) return await End(ProjectStatus.Failed, $"The final review failed: {error}");
-                    if (!ReviewDecision.TryParse(output!, out var decision, out var problem)) return await End(ProjectStatus.Failed, $"The final review did not answer with a valid decision ({problem}).");
-                    if (decision!.Approved)
-                    {
-                        p.FinalFeedback = null;
-                        return await End(ProjectStatus.Completed, null);
-                    }
-                    p.FinalFeedback = Cut(string.IsNullOrWhiteSpace(decision.Feedback) ? "The final review gave no feedback." : decision.Feedback.Trim(), TaskBoard.MaxFeedback);
+                    var (ended, final) = await FinalReviewAsync(FinalPrompt(Listed(), board.Tasks, branch, changes, limits, contract: true), path, "final review: sent back");
+                    if (ended is not null) return ended;
+                    if (final!.Approved) return await End(ProjectStatus.Completed, null);
                     if (p.FinalRounds >= MaxFinalRounds)
                         return await End(ProjectStatus.NeedsAttention, $"The final review still found problems after {p.FinalRounds} correction round(s): {Cut(p.FinalFeedback, 600)}");
                     p.FinalRounds++;

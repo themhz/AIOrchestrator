@@ -457,6 +457,7 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .status-verified { color: #1a7f37; }
 .status-assumed { color: #9a6700; }
 .status-proposed { color: #0969da; }
+.status-approved { color: #8250df; }
 .status-outdated { color: #6e7781; text-decoration: line-through; }
 .proj-memory-error { margin: 8px 0; }
 .proj-memory .proj-entry-more summary { font-weight: normal; font-size: 0.8em; color: #57606a; }

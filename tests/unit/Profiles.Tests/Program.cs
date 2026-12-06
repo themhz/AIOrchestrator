@@ -3,6 +3,7 @@
 // phase. Fake agents only: no Codex, no network, no files. Run: dotnet run --project tests/unit/Profiles.Tests
 using System.Text.Json;
 
+Environment.SetEnvironmentVariable("AIORCHESTRATOR_TASKS", Path.Combine(Path.GetTempPath(), "aio-profiles-" + Guid.NewGuid().ToString("N")[..8], "tasks"));   // the app's data (the contracts' schema files) goes to a temp folder: a test never touches the real one
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
 Exception? Throws(Action a) { try { a(); return null; } catch (Exception ex) { return ex; } }
@@ -168,6 +169,6 @@ sealed class Fake(string name, List<(string Agent, string? Effort, string Prompt
         log.Add((Name, ReasoningEffort, prompt, resume?.Id));
         onUsage?.Invoke(new TokenUsage(100, 0, 10));
         onSession?.Invoke(Guid.NewGuid().ToString());
-        return Task.FromResult(answer());
+        return Task.FromResult(StructuredOutput.Fit(OutputSchema, answer(), prompt));
     }
 }

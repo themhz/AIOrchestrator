@@ -33,6 +33,7 @@ public sealed class ProjectInfo
     public string? ArchitectId { get; set; }                       // the team: stable agent ids of the canvas
     public List<string> DeveloperIds { get; set; } = [];
     public string? Plan { get; set; }                              // the Architect's plan (given to the Project Manager); present = the Architect phase is done
+    public string? Architecture { get; set; }                      // the Architect's validated contract (JSON) the Plan was rendered from; none for a plan of Phase 1
     public bool PlanningDone { get; set; }                         // the Project Manager has planned: it is not asked again (only for the final review's corrections)
     public int FinalRounds { get; set; }                           // how many times the final review sent the project back for corrections
     public string? FinalFeedback { get; set; }                     // the final review's latest feedback
@@ -50,6 +51,26 @@ public sealed class ProjectInfo
     public string? PlanFeedback { get; set; }                      // why the person sent the latest plan back (given to the Architect)
     public string? RejectedPlan { get; set; }                      // the plan that was sent back (given to the Architect with the feedback)
     public int PlanRejections { get; set; }                        // how many times the person sent a plan back
+    public List<Deferral> Deferred { get; set; } = [];             // mandatory requirements the approved plan does not build, each with the Project Manager's reason
+    public List<string> FinalRequirements { get; set; } = [];      // the requirements the latest final review found unmet: a corrective plan must cover them
+}
+
+// A mandatory requirement the plan does not build, and why (the person sees it before approving the plan).
+public sealed class Deferral
+{
+    public string Requirement { get; set; } = "";                  // R-ID
+    public string Reason { get; set; } = "";
+}
+
+// A required test of a task after its review: what the Reviewer reported, and what the app observed (the latest matching command and its
+// exit code in the task's runs). Reported "passed" without an observed command is the Reviewer's claim, never evidence.
+public sealed class TaskTestResult
+{
+    public string Id { get; set; } = "";                          // T1, T2, ...
+    public string Text { get; set; } = "";
+    public string Reported { get; set; } = "";                    // passed | failed | not-run (the Reviewer's report)
+    public string? ObservedCommand { get; set; }
+    public int? ObservedExit { get; set; }
 }
 
 public sealed class TaskItem
@@ -78,7 +99,21 @@ public sealed class TaskItem
     // Token economy (see ExecutionProfiles.cs)
     public TaskComplexity Complexity { get; set; } = TaskComplexity.Normal;   // set by the Project Manager (or by hand): chooses the reasoning effort in a project
     public bool ReviewDeferred { get; set; }                       // its own review was left to the project's final review (Economy, simple tasks)
+    public bool ReviewApproved { get; set; }                       // the Reviewer approved it (not set by hand): only this makes a completed task Verified in the memory
     public TaskCost? Cost { get; set; }                            // tokens and estimated cost of every agent run of this task (implementation and review)
+    // Agent contracts (Phase 2). Stable IDs: AC1.. for the acceptance criteria (an unchanged criterion keeps its ID when the task is edited; a new
+    // or changed one gets the next, never reused) and T1.. for the required tests the Project Manager gave.
+    public List<string> CriteriaIds { get; set; } = [];
+    public int NextCheck { get; set; }                             // the next AC number
+    public List<TaskCheck> Tests { get; set; } = [];
+    public List<string> Requirements { get; set; } = [];           // R-IDs this task covers
+    public List<string> Components { get; set; } = [];             // C-IDs it builds on
+    public List<string> Files { get; set; } = [];                  // the files the plan expects it to touch
+    public List<string> Deliverables { get; set; } = [];
+    public string? Risk { get; set; }                              // low | medium | high
+    public DeveloperReport? Report { get; set; }                   // the Developer's latest report (its contract)
+    public List<CommandEvidence> Evidence { get; set; } = [];      // commands the app observed in the task's runs, with their exit codes
+    public List<TaskTestResult> TestResults { get; set; } = [];    // the required tests after the latest review: reported and observed
 }
 
 // What the user types in the task form.
@@ -207,6 +242,7 @@ public sealed class TaskBoard
         var now = DateTime.UtcNow;
         created = new TaskItem { Id = "task-" + NextNumber++, CreatedAt = now, UpdatedAt = now };
         Apply(created, input);
+        (created.CriteriaIds, created.NextCheck) = ([.. created.AcceptanceCriteria.Select((_, i) => $"AC{i + 1}")], created.AcceptanceCriteria.Count + 1);
         tasks.Add(created);
         return null;
     }
@@ -218,8 +254,12 @@ public sealed class TaskBoard
         input = Sanitize(input);
         if (CheckAgainstBoard(id, input, knownAgents) is { } error) return error;
         var restarted = task.State != input.State && input.State == TaskState.Pending;
+        var (oldCriteria, oldIds) = (task.AcceptanceCriteria.ToList(), task.CriteriaIds.ToList());
         Apply(task, input);
-        if (restarted) (task.Rounds, task.Note, task.Integration) = (0, null, TaskIntegration.None);
+        // an unchanged criterion keeps its ID (the first unused one with the same text); a new or changed one gets the next ID
+        var free = Enumerable.Range(0, Math.Min(oldCriteria.Count, oldIds.Count)).ToList();
+        task.CriteriaIds = [.. task.AcceptanceCriteria.Select(c => free.FirstOrDefault(i => oldCriteria[i] == c, -1) is var i and >= 0 && free.Remove(i) ? oldIds[i] : $"AC{task.NextCheck++}")];
+        if (restarted) StartOver(task);
         task.UpdatedAt = DateTime.UtcNow;
         return null;
     }
@@ -233,10 +273,15 @@ public sealed class TaskBoard
         if (task.State != state)
         {
             (task.State, task.UpdatedAt) = (state, DateTime.UtcNow);
-            if (state == TaskState.Pending) (task.Rounds, task.Note, task.Integration) = (0, null, TaskIntegration.None); // started over by the user
+            if (state == TaskState.Pending) StartOver(task); // started over by the user
         }
         return null;
     }
+
+    // A task the person moves back to Pending starts over: a new round 0, so the evidence and test results of the earlier attempt go
+    // (otherwise its observed commands would count as the new round's).
+    private static void StartOver(TaskItem task) =>
+        (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults, task.ReviewApproved) = (0, null, TaskIntegration.None, [], [], false);
 
     private const string ProposedByHand = "Only a project's plan proposes tasks.", AwaitsApproval = "It is part of a plan that waits for your approval in Project.";
 
@@ -368,9 +413,10 @@ public sealed class TaskBoard
         if (Project.FinalRounds > 0)
             (Project.Status, Project.Message, Project.Phase) = (ProjectStatus.NeedsAttention, Cut($"You rejected the corrections of the final review: {why}. Fix the work yourself and continue (the final review runs again), or reset the project.", MaxNote), ProjectPhase.FinalReview);
         else if (Project.PlanRejections > MaxPlanRejections)
-            (Project.Status, Project.Message, Project.Phase, Project.Plan) = (ProjectStatus.NeedsAttention, $"The plan was rejected {Project.PlanRejections} times: reset the project to start over.", ProjectPhase.Architect, null);
+            (Project.Status, Project.Message, Project.Phase, Project.Plan, Project.Architecture) = (ProjectStatus.NeedsAttention, $"The plan was rejected {Project.PlanRejections} times: reset the project to start over.", ProjectPhase.Architect, null, null);
         else
-            (Project.RejectedPlan, Project.Plan, Project.PlanFeedback, Project.Phase, Project.Status, Project.Message) = (Project.Plan, null, why, ProjectPhase.Architect, ProjectStatus.Running, null);
+            (Project.RejectedPlan, Project.Plan, Project.Architecture, Project.PlanFeedback, Project.Phase, Project.Status, Project.Message) = (Project.Plan, null, null, why, ProjectPhase.Architect, ProjectStatus.Running, null);
+        if (Project.Plan is null) Project.Deferred = [];   // the plan's deferrals go with it (rejected corrections keep the approved plan's)
         return null;
     }
 
@@ -443,7 +489,7 @@ public sealed class TaskBoard
     public void ApproveForIntegration(string id)
     {
         var t = InState(id, TaskState.InReview);
-        (t.Integration, t.Note, t.UpdatedAt) = (TaskIntegration.Approved, null, DateTime.UtcNow);
+        (t.Integration, t.Note, t.ReviewApproved, t.UpdatedAt) = (TaskIntegration.Approved, null, true, DateTime.UtcNow);
     }
 
     // The merge succeeded: only now is the task Completed.
@@ -478,7 +524,7 @@ public sealed class TaskBoard
     public void Approve(string id)
     {
         var t = InState(id, TaskState.InReview);
-        (t.State, t.Note, t.UpdatedAt) = (TaskState.Completed, null, DateTime.UtcNow);
+        (t.State, t.Note, t.ReviewApproved, t.UpdatedAt) = (TaskState.Completed, null, true, DateTime.UtcNow);
     }
 
     // The reviewer sent the task back. It returns to the agent with the feedback, until the round limit: then it is blocked.
@@ -537,6 +583,45 @@ public sealed class TaskBoard
         tasks.AddRange(old.tasks);
         (NextNumber, ReviewerAgentId, MaxReviewRounds, Project) = (old.NextNumber, old.ReviewerAgentId, old.MaxReviewRounds, old.Project);
         (UseWorktrees, ParallelTasks, IntegrationBranch, IntegrationPath, BaseBranch, BaseCommit, ExecutionId) = (old.UseWorktrees, old.ParallelTasks, old.IntegrationBranch, old.IntegrationPath, old.BaseBranch, old.BaseCommit, old.ExecutionId);
+    }
+
+    // ---- the contract fields of a task (Phase 2): a stored file is untrusted, so they are checked like the contracts' own limits ----
+
+    private static readonly Regex RequirementRef = new(@"\AR[1-9][0-9]{0,5}\z"), ComponentRef = new(@"\AC[1-9][0-9]{0,5}\z"),
+        CriterionId = new(@"\AAC[1-9][0-9]{0,2}\z"), TestId = new(@"\AT[1-9][0-9]{0,2}\z");
+    private static readonly string[] Risks = ["low", "medium", "high"], Outcomes = ["passed", "failed", "not-run"];
+    public const int MaxEvidence = 200;
+
+    private static string? ContractProblem(TaskItem t)
+    {
+        (t.CriteriaIds, t.Tests, t.Requirements, t.Components, t.Files, t.Deliverables, t.Evidence, t.TestResults) =
+            (t.CriteriaIds ?? [], t.Tests ?? [], t.Requirements ?? [], t.Components ?? [], t.Files ?? [], t.Deliverables ?? [], t.Evidence ?? [], t.TestResults ?? []);
+        if (t.Requirements.Count > Contracts.MaxList || t.Requirements.Any(r => r is null || !RequirementRef.IsMatch(r))) return "requirements";
+        if (t.Components.Count > Contracts.MaxList || t.Components.Any(c => c is null || !ComponentRef.IsMatch(c))) return "components";
+        if (t.Files.Count > Contracts.MaxTaskList || t.Files.Any(f => f is null || Contracts.PathProblem(f) is not null)) return "files";
+        if (t.Deliverables.Count > Contracts.MaxTaskList || t.Deliverables.Any(d => d is null || d.Length > Contracts.MaxName)) return "deliverables";
+        if (t.Risk is not null && !Risks.Contains(t.Risk)) return "risk";
+        if (t.Tests.Count > Contracts.MaxTaskList || t.Tests.Any(x => x is null || x.Id is null || !TestId.IsMatch(x.Id) || string.IsNullOrWhiteSpace(x.Text) || x.Text.Length > Contracts.MaxName)
+            || t.Tests.Select(x => x.Id).Distinct().Count() != t.Tests.Count) return "tests";
+        if (t.Evidence.Count > MaxEvidence || t.Evidence.Any(e => e is null || e.Command is null || e.Command.Length > 4000 || e.Role is null || e.Role.Length > 20 || e.Round is < 0 or > 1000)) return "evidence";
+        if (t.TestResults.Count > Contracts.MaxTaskList || t.TestResults.Any(r => r is null || r.Id is null || !TestId.IsMatch(r.Id) || r.Text is null || r.Text.Length > Contracts.MaxName
+            || !Outcomes.Contains(r.Reported) || (r.ObservedCommand?.Length ?? 0) > 4000)) return "test results";
+        if (t.Report is not null && Contracts.CheckStored(t.Report) is not null) return "report";
+        return null;
+    }
+
+    // AC1..n when the IDs are missing (a board of the previous version) or do not fit the criteria (damaged): fresh IDs, never a guess.
+    private static void NormalizeCriteriaIds(TaskItem t)
+    {
+        var ids = t.CriteriaIds;
+        var fits = ids.Count == t.AcceptanceCriteria.Count && ids.All(i => i is not null && CriterionId.IsMatch(i)) && ids.Distinct().Count() == ids.Count;
+        var highest = fits && ids.Count > 0 ? ids.Max(i => int.Parse(i[2..])) : 0;
+        if (!fits)
+        {
+            t.CriteriaIds = [.. t.AcceptanceCriteria.Select((_, i) => $"AC{i + 1}")];
+            highest = t.AcceptanceCriteria.Count;
+        }
+        t.NextCheck = Math.Clamp(Math.Max(t.NextCheck, highest + 1), 1, 1000);
     }
 
     private static void Apply(TaskItem t, TaskInput i) =>
@@ -654,6 +739,8 @@ public sealed class TaskBoard
             if (!Enum.IsDefined(t.Integration) || (t.Worktree is not null && !GoodPath(t.Worktree)) || (t.Branch is not null && !TaskBranchPattern.IsMatch(t.Branch)) || (t.IntegratedCommit is not null && !CommitPattern.IsMatch(t.IntegratedCommit)))
                 throw Bad($"{t.Id} has invalid worktree data.");
             if (!Enum.IsDefined(t.Complexity) || (t.Cost is not null && !t.Cost.Valid)) throw Bad($"{t.Id} has invalid usage data.");
+            if (ContractProblem(t) is { } contract) throw Bad($"{t.Id} has invalid contract data: {contract}");
+            NormalizeCriteriaIds(t);
         }
         if (file.NextNumber < 1 || file.NextNumber > 999_999 || file.NextNumber <= highest) throw Bad("the next task number is invalid.");
 
@@ -665,12 +752,16 @@ public sealed class TaskBoard
             || (file.BaseCommit is not null && !CommitPattern.IsMatch(file.BaseCommit)) || (file.BaseBranch is not null && !BaseBranchPattern.IsMatch(file.BaseBranch)))
             throw Bad("the integration data is invalid.");
         var project = file.Project ?? new ProjectInfo();
-        if (!Enum.IsDefined(project.Status) || !Enum.IsDefined(project.Phase) || project.FinalRounds is < 0 or > 10 || (project.Plan?.Length ?? 0) > MaxPlanText + 20 || (project.FinalFeedback?.Length ?? 0) > MaxFeedback + 20
+        if (!Enum.IsDefined(project.Status) || !Enum.IsDefined(project.Phase) || project.FinalRounds is < 0 or > 10 || (project.Plan?.Length ?? 0) > MaxPlanText + 20 || (project.Architecture?.Length ?? 0) > MaxPlanText || (project.FinalFeedback?.Length ?? 0) > MaxFeedback + 20
             || (project.Message?.Length ?? 0) > MaxNote + 20 || (project.ArchitectId is not null && !AgentIdPattern.IsMatch(project.ArchitectId)) || (project.TargetBranch is not null && !BaseBranchPattern.IsMatch(project.TargetBranch))
             || (project.TargetCommit is not null && !CommitPattern.IsMatch(project.TargetCommit)) || (project.ExecutionId is not null && ExecutionStore.ValidateId(project.ExecutionId) is not null) || (project.IntegratedCommit is not null && !CommitPattern.IsMatch(project.IntegratedCommit)))
             throw Bad("the project data is invalid.");
         if ((project.Mode is { } mode && !Enum.IsDefined(mode)) || project.PlanRejections is < 0 or > 10 || (project.PlanFeedback?.Length ?? 0) > MaxFeedback + 20 || (project.RejectedPlan?.Length ?? 0) > MaxPlanText + 20)
             throw Bad("the project's plan approval data is invalid.");
+        (project.Deferred, project.FinalRequirements) = (project.Deferred ?? [], project.FinalRequirements ?? []);
+        if (project.Deferred.Count > Contracts.MaxList || project.Deferred.Any(d => d is null || d.Requirement is null || !RequirementRef.IsMatch(d.Requirement) || string.IsNullOrWhiteSpace(d.Reason) || d.Reason.Length > Contracts.MaxName)
+            || project.FinalRequirements.Count > Contracts.MaxList || project.FinalRequirements.Any(r => r is null || !RequirementRef.IsMatch(r)))
+            throw Bad("the project's deferred or final-review requirements are invalid.");
         project.DeveloperIds ??= [];
         project.PhaseCosts ??= [];
         if (!Enum.IsDefined(project.Profile) || project.PhaseCosts.Count > ProjectPhaseNames.Length || project.PhaseCosts.Any(kv => !ProjectPhaseNames.Contains(kv.Key) || kv.Value is null || !kv.Value.Valid))
@@ -744,14 +835,19 @@ public static class TaskStore
         }
     }
 
-    // Saves the whole board atomically (a failed save never leaves half a file).
+    // Saves the whole board atomically (a failed save never leaves half a file). A board larger than Load accepts is never written: the save is
+    // refused (IOException) and the board saved before stays as it was - a project run stops there with this message.
     public static void Save(TaskBoard board)
     {
         lock (gate)
         {
             var path = PathOf(board.Workflow, board.Workspace);
+            var json = board.ToJson();
+            var bytes = System.Text.Encoding.UTF8.GetByteCount(json);
+            if (bytes > MaxFileBytes)
+                throw new IOException($"The task board is too large to save ({bytes:N0} bytes, at most {MaxFileBytes:N0}): it was not saved, and the board saved before is kept. Delete finished tasks to make room.");
             System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            AtomicFile.WriteAllText(path, board.ToJson());
+            AtomicFile.WriteAllText(path, json);
         }
     }
 

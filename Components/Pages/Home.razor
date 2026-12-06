@@ -696,13 +696,25 @@
                                 <li class="proj-proposed-task" data-task="@t.Id">
                                     <b>@t.Title</b> <span class="mcp-meta">@t.Priority · @(nodes.FirstOrDefault(n => n.Id == t.AssignedAgentId)?.Agent.Name ?? t.AssignedAgentId ?? "unassigned")@(t.Dependencies.Count > 0 ? " · after " + string.Join(", ", t.Dependencies.Select(d => board.Get(d)?.Title ?? d)) : "")</span>
                                     @if (t.Description.Length > 0) { <div class="mcp-meta">@t.Description</div> }
+                                    @if (t.Requirements.Count + t.Components.Count > 0 || t.Risk is not null)
+                                    {
+                                        <div class="mcp-meta proj-proposed-refs">@string.Join(" · ", new[] { t.Requirements.Count > 0 ? "covers " + RefsText(t.Requirements) : "", t.Components.Count > 0 ? "components " + RefsText(t.Components) : "", t.Risk is null ? "" : "risk " + t.Risk }.Where(x => x.Length > 0))</div>
+                                    }
                                     @if (t.AcceptanceCriteria.Count > 0)
                                     {
-                                        <ul class="proj-proposed-criteria">@foreach (var c in t.AcceptanceCriteria) { <li>@c</li> }</ul>
+                                        <ul class="proj-proposed-criteria">@for (var i = 0; i < t.AcceptanceCriteria.Count; i++) { var at = i; <li>@(at < t.CriteriaIds.Count ? "[" + t.CriteriaIds[at] + "] " : "")@t.AcceptanceCriteria[at]</li> }</ul>
+                                    }
+                                    @if (t.Tests.Count > 0)
+                                    {
+                                        <ul class="proj-proposed-tests">@foreach (var check in t.Tests) { <li>[@check.Id] @check.Text</li> }</ul>
                                     }
                                 </li>
                             }
                         </ol>
+                        @if (proposed.Any(t => t.Requirements.Count > 0) || pj.Deferred.Count > 0)
+                        {
+                            <p class="hint proj-coverage">@CoverageText(proposed, pj.Deferred)</p>
+                        }
                         <div class="task-pm-row">
                             <button class="proj-approve-plan" @onclick="ApprovePlanAsync" disabled="@(!PlanDecisionReady)">Approve plan</button>
                             @if (!projRejecting) { <button class="secondary proj-reject-plan" @onclick="StartReject" disabled="@(!PlanDecisionReady)">Reject…</button> }
@@ -828,7 +840,7 @@
                     var reqs = mem.Blueprint.Where(i => i.Kind == BlueprintKind.Requirement).ToList();
                     <details class="proj-memory">
                         <summary>Blueprint and memory — revision @mem.Revisions.Count · @reqs.Count requirements · @mem.Entries.Count entries</summary>
-                        <p class="mcp-meta">Kept by the app, read-only here. Requirements read from the Requirements text are <i>Assumed</i> until they are confirmed. Long texts are shortened here only: the memory keeps them whole.</p>
+                        <p class="mcp-meta">Kept by the app, read-only here. Requirements read from the Requirements text are <i>Assumed</i> until they are confirmed. What an agent proposes is <i>Proposed</i>, what you approve is <i>Approved</i>, and only what the app itself observed is <i>Verified</i>. Long texts are shortened here only: the memory keeps them whole.</p>
                         @if (mem.LoadCorrections.Count > 0)
                         {
                             <p class="hint proj-memory-corrected">The memory file was corrected when it was read (the next project run saves it): @string.Join(" ", mem.LoadCorrections)</p>
@@ -1038,7 +1050,11 @@
                                     @if (t.AssignedAgentId is { } agentId) { <div class="task-meta task-assigned">Agent: @AgentName(agentId)</div> }
                                     @if (t.Dependencies.Count > 0) { <div class="task-meta task-depends">Depends on: @string.Join(", ", t.Dependencies)</div> }
                                     @if (waiting.Count > 0) { <div class="task-meta task-waiting">Waiting for: @string.Join(", ", waiting)</div> }
-                                    @if (t.AcceptanceCriteria.Count > 0) { <div class="task-meta task-criteria-count">@t.AcceptanceCriteria.Count acceptance criteria</div> }
+                                    @if (t.AcceptanceCriteria.Count > 0) { <div class="task-meta task-criteria-count" title="@CriteriaTitle(t)">@t.AcceptanceCriteria.Count acceptance criteria@(t.CriteriaIds.Count > 0 ? " (" + string.Join(", ", t.CriteriaIds) + ")" : "")</div> }
+                                    @if (t.Requirements.Count + t.Components.Count > 0) { <div class="task-meta task-refs">Covers: @RefsText(t.Requirements.Concat(t.Components))</div> }
+                                    @if (t.Tests.Count > 0 && t.TestResults.Count == 0) { <div class="task-meta task-tests" title="@TestsTitle(t)">Tests: @string.Join(", ", t.Tests.Select(x => x.Id))</div> }
+                                    @foreach (var result in t.TestResults) { <div class="task-meta task-test-result">@TestLine(result)</div> }
+                                    @if (t.Report is { } report) { <div class="task-meta task-report" title="@report.Summary">Developer: @report.Status</div> }
                                     @if (t.Rounds > 0) { <div class="task-meta task-rounds-info">Sent back @t.Rounds time(s)</div> }
                                     @if (t.ReviewFeedback is { Length: > 0 } feedback && t.State is TaskState.InProgress or TaskState.Blocked) { <div class="task-meta task-feedback" title="@feedback">Feedback: @Snippet(feedback)</div> }
                                     @if (t.Note is { Length: > 0 } note) { <div class="task-meta task-note-text" title="@note">@Snippet(note)</div> }

@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../../../AIOrchestrator.csproj" />
+    <Compile Include="../Shared/StructuredOutput.cs" />
   </ItemGroup>
 
 </Project>
