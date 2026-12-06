@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: use superpowers:executing-plans (Native) to carry out this plan task by task. Steps use checkbox (`- [ ]`) syntax.
 
-**Status:** proposed for approval (2026-12-06). Nothing is implemented yet.
+**Status:** approved 2026-12-06 with the adjustments below (Native execution). They override the tasks where they differ.
 
 **Goal:** In project contract runs, the Developer and the Reviewer get a deterministic, budgeted context instead of today's text excerpts:
 - the task's requirements by ID;
@@ -21,6 +21,16 @@ Every included item carries its ID. The project memory is updated only from vali
 **Tech stack:** C# .NET 10. Unit tests are console programs under `tests/unit/*`, plus one e2e suite against the fake Codex.
 
 **Spec:** `docs/superpowers/specs/2026-12-05-part2-roadmap.md`, Phase 3, amendments A1–A4 and A9. Phase 2 provides the contracts this phase reads (`DeveloperReport`, `ReviewReport`, `TaskItem.Requirements/Components/Files/Tests`).
+
+## Adjustments (approved 2026-12-06)
+1. **Configurable budget.** `ProjectInfo.ContextTokens` (int?, null means the profile's default) is set in the project panel next to the profile; 500 to 50,000 estimated tokens. The character budget is 4 × the tokens. `TaskBoard.SetContextTokens(int?)` validates the value, and so does the loader.
+2. **Always preserved.** There are three levels: `Essential` is never shortened; `Keep` may shrink to its `[ID] title` line but is never dropped; `Optional` may be dropped. Essential: the task's requirements, every security constraint and every global constraint (no Refs). Keep: the task's components and its dependencies' reports, **direct and indirect** (the whole dependency closure; indirect ones are labelled so). The rest of the prompt (task, criteria, tests, feedback, result) is outside the context and never cut: the budget counts it as fixed text.
+3. **The blueprint is the single source of truth.** Constraints, decisions, components and interfaces come only from **Approved** blueprint items. Requirements come from the active requirement items. Nothing comes from the plan text or from the agents' free text.
+4. **Labels, never promotion.** Each memory-derived line carries its status: knowledge `(Assumed)` / `(Verified)`; a dependency report is `(reported by its Developer; approved by the Reviewer)`, `(reported by its Developer; not reviewed)` or `(reported by its Developer; its files changed since its review)`. Outdated entries are left out. A done entry that freshness marked Outdated is not re-verified until the task completes again.
+5. **Two measures.** `TaskCost.EstimatedPrompt` holds the sum of ⌈UTF-8 bytes/4⌉ of every prompt sent (`StepRecord.Input`: retries, corrections and reviews included). Next to it are the reported Input, Cached and Output tokens Codex gave. The panel shows both per verified task, never mixed.
+6. **Before and after.** The regression fixture compares today's prompt with the context prompt for the same task: the after prompt is smaller and within the budget, and both contain every acceptance criterion, every required test, every requirement of the task and the feedback.
+7. **Reviewer:** no dependency reports. Its own result stays in the fixed text as today (no separate "own report" item).
+8. **Fallback:** a task with no requirement IDs (manual, or a board from before Phase 2), or a run without a memory, keeps today's prompt.
 
 ## Global constraints
 - No new agents, no extra AI calls, no embeddings and no vector store (Principles).
