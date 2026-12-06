@@ -127,5 +127,33 @@ b = boardOf("cp");
 check("the board is the later one: task-2 is Completed again", b.tasks.find(t => t.id === "task-2")?.state === "Completed", JSON.stringify(b.tasks.map(t => [t.id, t.state])));
 check("the secret file is still there", read(SHOP, ".env") === "SECRET=1");
 
+console.log("-- 4: no restore while an agent is active; after Stop it is offered again, and Continue resumes without repeating the finished task");
+const HOLD = folder("cp-hold");
+wf("cp-hold", HOLD, [Rq,
+  { id: "agent-1", type: "agent", x: 460, y: 100, slot: 1, name: "Architect", instructions: "ARCH\nSTUBFINAL " + J(ARCH) },
+  { id: "agent-2", type: "agent", x: 40, y: 700, slot: 2, name: "DevA", instructions: "DEVA\nSTUBFINAL " + J(report("catalog built", ["src/catalog.js"], [], "")) + "\nSTUBWRITE src/catalog.js catalog-v1", sandbox: "workspace-write" },
+  { id: "agent-4", type: "agent", x: 460, y: 700, slot: 3, name: "DevB", instructions: "DEVB\nSTUBFINAL " + J(report("checkout built", ["src/checkout.js"], [], "")) + "\nSTUBWRITE src/checkout.js checkout-v1\nSTUBHANG 40", sandbox: "workspace-write" },
+  { id: "agent-3", type: "agent", x: 900, y: 100, slot: 4, name: "Reviewer", instructions: "REV\nSTUBFINAL {\"approved\":true}" }],
+  [], "- Users browse the catalog\n- Users pay at checkout");
+for (const f of [LOG, EXECLOG, E.STUBFAILFILE]) fs.rmSync(f, { force: true });
+await fresh(); await loadFile("cp-hold"); await click(".proj-open"); await sleep(1200);
+await pick(".proj-architect", "agent-1"); await pick(".proj-reviewer", "agent-3");
+await click('.proj-dev-check[data-agent="agent-2"]'); await click('.proj-dev-check[data-agent="agent-4"]'); await sleep(400);
+await click(".proj-start");
+await waitFor(async () => (await disabled(".proj-approve-plan")) === false, 90); await click(".proj-approve-plan");
+check("the second Developer is working", await waitFor(async () => names().includes("DEVB"), 120) && await exists(".proj-running"), await status());
+await openPanel();
+check("while it works no Restore is offered as clickable", await ev(`[...document.querySelectorAll('.proj-restore')].every(b=>b.disabled)`));
+await click(".proj-stop");
+check("Stop ends the run", await idle(120), await status());
+await fresh(); await loadFile("cp-hold"); await click(".proj-open"); await sleep(1500); await openPanel();
+check("afterwards Restore is offered again", await ev(`[...document.querySelectorAll('.proj-restore')].some(b=>!b.disabled)`));
+const before = names().filter(n => n === "DEVA").length;
+await click(".proj-continue");
+await sleep(1500);
+check("the finished first task is not implemented again on Continue", names().filter(n => n === "DEVA").length === before && before === 1, String(before));
+await click(".proj-stop").catch(() => {});
+await idle(120);
+
 ws.close();
 process.exit(process.exitCode ?? 0);

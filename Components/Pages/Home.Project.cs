@@ -137,10 +137,12 @@ public partial class Home
     private async Task RestoreAsync(bool confirmExternal)
     {
         if (running || projBusy || board is null || wfName is null || workspace is null || projRestoreId.Length == 0) return;
+        var key = RunKey;
+        if (!BeginRestore(key)) { projRestoreOutcome = RestoreOutcome.Refuse("An agent run of this workflow is in progress (it may be shown in another window): a restore never runs while one is active. Stop it first."); return; }
         projBusy = true;
         try { projRestoreOutcome = await NewDirector().RestoreCheckpointAsync(projRestoreId, projRestoreTyped, confirmExternal, CancellationToken.None); }
         catch (Exception ex) { projRestoreOutcome = RestoreOutcome.Refuse("The restore failed: " + ex.Message); }
-        finally { projBusy = false; }
+        finally { projBusy = false; EndRestore(key); }
         if (projRestoreOutcome is { Ok: true }) (projRestoreId, projRestoreTyped) = ("", "");
         LoadProjectMemory(); LoadEvidence();
         await InvokeAsync(StateHasChanged);
