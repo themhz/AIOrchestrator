@@ -219,7 +219,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                     }
                     var sentBackBlocked = false;
                     if (verdict.Approve) { WriteTestResults(task, reviewed.Report!, reused); board.Approve(task.Id); KeepEvidence(task); }
-                    else sentBackBlocked = board.Reject(task.Id, verdict.Feedback!);
+                    else { var (progress, stall) = JudgeProgress(task, reviewed.Report, verdict.Feedback!, workspace); sentBackBlocked = board.Reject(task.Id, verdict.Feedback!, progress, stall); }
                     await Changed();
                     if (verdict.Approve && await TakeCheckpointAsync(task, null, ct) is { } cpFailed) { checkpointFailure = cpFailed; break; }
                     if (sentBackBlocked && Waterfall) { halted = task.Id; break; }
@@ -412,7 +412,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                                 await Changed();
                                 return false;
                             }
-                            lock (gate) { if (verdict.Approve) { WriteTestResults(t, reviewed.Report!); board.ApproveForIntegration(id); } else board.Reject(id, verdict.Feedback!); }
+                            lock (gate) { if (verdict.Approve) { WriteTestResults(t, reviewed.Report!); board.ApproveForIntegration(id); } else { var (progress, stall) = JudgeProgress(t, reviewed.Report, verdict.Feedback!, path); board.Reject(id, verdict.Feedback!, progress, stall); } }
                             await Changed();
                             continue;
                         }
@@ -528,6 +528,15 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     }
 
     // Before an approval: each required test with what the Reviewer reported and the latest matching command observed in this round.
+    // The no-progress judgement of a rejection (ProgressTracker): the new state to keep, and - when the same failure came back without progress - why to Block.
+    // root: the folder the task's files are in (the workspace, or the task's worktree).
+    private (ProgressState Progress, string? Stall) JudgeProgress(TaskItem task, ReviewReport? report, string feedback, string? root)
+    {
+        var hashes = root is null ? null : ProgressTracker.HashFiles(root, ProgressTracker.TaskFiles(task, board.Project.CheckpointExcludes));
+        var (next, _, stall) = ProgressTracker.Judge(task.Progress, report, feedback, hashes, board.StallRoundsEffective);
+        return (next, stall);
+    }
+
     // The passed, observed required tests of an approved task are stored as evidence (A5). It never breaks a run.
     private void KeepEvidence(TaskItem task)
     {

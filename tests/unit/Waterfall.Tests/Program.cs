@@ -704,6 +704,35 @@ try
         var status = ev.Status();
         Check(status.Count == 1 && !status[0].Valid && status[0].Why!.Contains("task-1.txt"), "the panel's status says why: " + status[0].Why);
     }
+
+    Console.WriteLine("Phase 4. no-progress detection in a project");
+    {
+        var plan = PlanT(("a", "Cart", ["adds items"], [], "normal"));
+        string DevFiles(string p) => JsonSerializer.Serialize(new { status = "done", summary = "built", filesChanged = new[] { "task-1.txt" }, commands = Array.Empty<object>(), decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+        // the same failure, the file never changes: stopped at the second identical failure (before the review limit of 3)
+        Reset();
+        var folderA = NewFolder();
+        var (dirA, boardA, _) = await Approved(Team(pm: _ => plan, dev: DevFiles, review: p => ReviewJson(p, approved: false, feedback: "wrong colours", unmet: ["AC1"]), final: _ => FinalJson(true), strict: true, folder: folderA));
+        var rA = await Run(dirA);
+        var tA = boardA.Get("task-1")!;
+        Check(rA.Status == ProjectStatus.NeedsAttention && tA.State == TaskState.Blocked && tA.Rounds == 2 && tA.Note!.Contains("No progress") && rA.Message!.Contains("No progress") && Names().Count(n => n == "DevOne:task-1") == 2,
+              "the same failure with an unchanged file stops after 2 identical failures, not 3: " + tA.Note);
+        // the file changes meaningfully every round: no stall; the review limit applies
+        Reset();
+        var folderB = NewFolder(); var n = 0;
+        var (dirB, boardB, _) = await Approved(Team(pm: _ => plan, dev: p => { File.WriteAllText(Path.Combine(folderB, "task-1.txt"), "version " + ++n); return DevFiles(p); }, review: p => ReviewJson(p, approved: false, feedback: "wrong colours", unmet: ["AC1"]), final: _ => FinalJson(true), strict: true, folder: folderB));
+        await Run(dirB);
+        var tB = boardB.Get("task-1")!;
+        Check(tB.State == TaskState.Blocked && tB.Rounds == 3 && tB.Note!.Contains("Sent back 3 time(s)"), "a meaningful change every round is progress: the usual review limit applies: " + tB.Note);
+        // switched off: the same as before Phase 4
+        Reset();
+        var (dirC, boardC, _) = await Approved(Team(pm: _ => plan, dev: DevFiles, review: p => ReviewJson(p, approved: false, feedback: "wrong colours", unmet: ["AC1"]), final: _ => FinalJson(true), strict: true));
+        boardC.SetStallRounds(0);
+        await Run(dirC);
+        Check(boardC.Get("task-1") is { State: TaskState.Blocked, Rounds: 3 } c && c.Note!.Contains("Sent back 3 time(s)"), "with the limit at 0 the round limit alone decides");
+        // a person moving the task back to Pending starts over
+        Check(boardA.SetState("task-1", TaskState.Pending) is null && boardA.Get("task-1")!.Progress is null && boardA.Get("task-1")!.Rounds == 0, "moving the task back to Pending clears the counters");
+    }
 }
 finally
 {

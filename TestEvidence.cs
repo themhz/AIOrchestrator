@@ -56,8 +56,7 @@ public sealed partial class TestEvidence(string path, string workspace, IReadOnl
     // ---- the fingerprint ----------------------------------------------------------------------------------------------------------------------
 
     // The files a task covers: its planned files and the files its Developer reported (safe, relative, not excluded).
-    public IReadOnlyList<string> Covered(TaskItem task) =>
-        [.. task.Files.Concat(task.Report?.FilesChanged ?? []).Select(CheckpointPolicy.Listed).Where(f => f is not null && !CheckpointPolicy.IsExcluded(f, userExcludes)).Select(f => f!).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+    public IReadOnlyList<string> Covered(TaskItem task) => ProgressTracker.TaskFiles(task, userExcludes);
 
     // The fingerprint of these files and this test command now, or why it cannot be established.
     private (EvidenceRecord? Print, string? Why) Fingerprint(IReadOnlyCollection<string> files, string test)

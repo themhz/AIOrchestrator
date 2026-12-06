@@ -116,6 +116,7 @@ public sealed class TaskItem
     public List<string> Files { get; set; } = [];                  // the files the plan expects it to touch
     public List<string> Deliverables { get; set; } = [];
     public string? Risk { get; set; }                              // low | medium | high
+    public ProgressState? Progress { get; set; }                   // the no-progress detection's memory of the last rejection (see ProgressTracker.cs)
     public DeveloperReport? Report { get; set; }                   // the Developer's latest report (its contract)
     public List<CommandEvidence> Evidence { get; set; } = [];      // commands the app observed in the task's runs, with their exit codes
     public List<TaskTestResult> TestResults { get; set; } = [];    // the required tests after the latest review: reported and observed
@@ -287,7 +288,7 @@ public sealed class TaskBoard
     // A task the person moves back to Pending starts over: a new round 0, so the evidence and test results of the earlier attempt go
     // (otherwise its observed commands would count as the new round's).
     private static void StartOver(TaskItem task) =>
-        (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults, task.ReviewApproved) = (0, null, TaskIntegration.None, [], [], false);
+        (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults, task.ReviewApproved, task.Progress) = (0, null, TaskIntegration.None, [], [], false, null);
 
     private const string ProposedByHand = "Only a project's plan proposes tasks.", AwaitsApproval = "It is part of a plan that waits for your approval in Project.";
 
@@ -552,6 +553,16 @@ public sealed class TaskBoard
         return false;
     }
 
+    // A rejection with the no-progress judgement (ProgressTracker): the same, and when the same failure came back without progress the task is Blocked with why.
+    public bool Reject(string id, string feedback, ProgressState? progress, string? stall)
+    {
+        var blocked = Reject(id, feedback);
+        var t = Get(id)!;
+        t.Progress = progress;
+        if (!blocked && stall is not null) { (t.State, t.Note) = (TaskState.Blocked, Cut(stall, MaxNote)); blocked = true; }
+        return blocked;
+    }
+
     public void Block(string id, string note)
     {
         var t = InState(id, TaskState.Pending, TaskState.InProgress, TaskState.InReview, TaskState.Blocked);
@@ -635,6 +646,7 @@ public sealed class TaskBoard
         if (t.Tests.Count > Contracts.MaxTaskList || t.Tests.Any(x => x is null || x.Id is null || !TestId.IsMatch(x.Id) || string.IsNullOrWhiteSpace(x.Text) || x.Text.Length > Contracts.MaxName)
             || t.Tests.Select(x => x.Id).Distinct().Count() != t.Tests.Count) return "tests";
         if (t.Evidence.Count > MaxEvidence || t.Evidence.Any(e => e is null || e.Command is null || e.Command.Length > 4000 || e.Role is null || e.Role.Length > 20 || e.Round is < 0 or > 1000)) return "evidence";
+        if (t.Progress is { } progress && !ProgressTracker.Valid(progress)) return "progress";
         if (t.TestResults.Count > Contracts.MaxTaskList || t.TestResults.Any(r => r is null || r.Id is null || !TestId.IsMatch(r.Id) || r.Text is null || r.Text.Length > Contracts.MaxName
             || !Outcomes.Contains(r.Reported) || (r.ObservedCommand?.Length ?? 0) > 4000)) return "test results";
         if (t.Report is not null && Contracts.CheckStored(t.Report) is not null) return "report";

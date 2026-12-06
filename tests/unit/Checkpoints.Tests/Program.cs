@@ -253,6 +253,54 @@ Console.WriteLine("6. test evidence and its reuse");
     Check(withReuse.Contains("run the required tests T2") && withReuse.Contains("T1 passed earlier (E7: git --version, exit 0)") && withReuse.Contains("do not run it again"), "with evidence still valid the Reviewer is told not to run that test again");
 }
 
+Console.WriteLine("7. no-progress detection");
+{
+    ReviewReport Report(string[] unmet, string[] met, string problem = "", string file = "") =>
+        new(false, [.. unmet.Select(i => new CriterionResult(i, false, "")), .. met.Select(i => new CriterionResult(i, true, ""))], [], problem.Length == 0 ? [] : [new ReviewProblem(unmet.FirstOrDefault() ?? "", file, problem)], "fix it");
+    var same = new Dictionary<string, string> { ["a.cs"] = new string('1', 64) };
+    var r1 = Report(["AC1"], ["AC2"], "the total is wrong", "a.cs");
+    var (s1, p1, stall1) = ProgressTracker.Judge(null, r1, "fix it", same, 2);
+    Check(p1 && s1.Repeats == 1 && stall1 is null, "the first rejection is the baseline");
+    var (s2, p2, stall2) = ProgressTracker.Judge(s1, r1, "fix it", same, 2);
+    Check(!p2 && s2.Repeats == 2 && stall2 is not null && stall2.Contains("No progress") && stall2.Contains("the total is wrong") && stall2.Contains("2 times"), "the same failure, nothing changed: it stops at the limit of 2: " + stall2);
+    var (_, p3, st3) = ProgressTracker.Judge(s1, Report(["AC2"], ["AC1"], "the total is wrong", "a.cs"), "fix it", same, 2);
+    Check(p3 && st3 is null, "a criterion newly met (and so a different failure) is progress");
+    var (_, p4, st4) = ProgressTracker.Judge(s1, Report(["AC1"], ["AC2"], "the cart is empty", "a.cs"), "fix it", same, 2);
+    Check(p4 && st4 is null, "a different failure is progress");
+    var changed = new Dictionary<string, string> { ["a.cs"] = new string('2', 64) };
+    var (_, p5, st5) = ProgressTracker.Judge(s1, r1, "fix it", changed, 2);
+    Check(p5 && st5 is null, "the same failure but a meaningful file change is progress");
+    var (_, _, atTwo) = ProgressTracker.Judge(s1, r1, "fix it", same, 3);
+    var (_, _, atThree) = ProgressTracker.Judge(ProgressTracker.Judge(s1, r1, "fix it", same, 3).Next, r1, "fix it", same, 3);
+    Check(atTwo is null && atThree is not null, "the limit is configurable: 3 stops at the third identical failure, not the second");
+    Check(ProgressTracker.Judge(s2, r1, "fix it", same, 0).Stall is null && ProgressTracker.Judge(s2, r1, "fix it", same, 0).Next.Repeats == 3, "0 turns it off (still counted)");
+    var (_, noHashProgress, noHashStall) = ProgressTracker.Judge(s1, r1, "fix it", null, 2);
+    Check(!noHashProgress && noHashStall is not null, "without file hashes only the other two signals count: an identical failure stops");
+    var (n1, _, _) = ProgressTracker.Judge(null, null, "the colours are wrong", null, 2);
+    Check(ProgressTracker.Judge(n1, null, "the  colours are WRONG", null, 2).Stall is not null && ProgressTracker.Judge(n1, null, "the layout is wrong", null, 2).Stall is null, "without a report the (normalised) feedback is the failure");
+
+    // the files: whitespace only is not meaningful; touching is not meaningful; a real change is
+    var ws = Fresh("pr1"); File.WriteAllText(Path.Combine(ws, "a.cs"), "int x = 1;\r\nint y = 2;\r\n");
+    var h0 = ProgressTracker.HashFiles(ws, ["a.cs", "missing.cs"]);
+    File.WriteAllText(Path.Combine(ws, "a.cs"), "int   x = 1;\n\n\nint y   = 2;");
+    var h1 = ProgressTracker.HashFiles(ws, ["a.cs", "missing.cs"]);
+    File.SetLastWriteTimeUtc(Path.Combine(ws, "a.cs"), DateTime.UtcNow.AddDays(-3));
+    var h2 = ProgressTracker.HashFiles(ws, ["a.cs", "missing.cs"]);
+    File.WriteAllText(Path.Combine(ws, "a.cs"), "int x = 1;\nint y = 3;\n");
+    var h3 = ProgressTracker.HashFiles(ws, ["a.cs", "missing.cs"]);
+    Check(h0["missing.cs"] == "absent" && h0["a.cs"] == h1["a.cs"] && h1["a.cs"] == h2["a.cs"] && h2["a.cs"] != h3["a.cs"], "whitespace-only edits and a touch are not progress; changing the content is");
+    var outside = ProgressTracker.HashFiles(ws, ["..\\x.cs", "C:\\Windows\\win.ini"]);
+    Check(outside.Count == 0, "a path that leaves the folder is never read");
+    var task = new TaskItem { Id = "task-1", Title = "t", Files = ["./src/a.cs", ".env", "src/a.cs"], Report = new DeveloperReport("done", "s", ["src/b.cs", "node_modules/x.js"], [], [], [], [], "") };
+    Check(ProgressTracker.TaskFiles(task, null).SequenceEqual(["src/a.cs", "src/b.cs"]), "the files of a task: planned and reported, safe, not excluded, once each");
+
+    // storage
+    var b = new TaskBoard("wf", null);
+    var json = b.ToJson();
+    Check(TaskBoard.Parse(json, "wf", null).Count == 0, "(an empty board loads)");
+    Check(ProgressTracker.Valid(s2) && !ProgressTracker.Valid(new ProgressState { Signature = "zz", Repeats = 1 }) && !ProgressTracker.Valid(new ProgressState { Signature = new string('a', 64), Repeats = 5000 }), "stored progress is validated");
+}
+
 var removedAll = false;
 try { CheckpointStore.DeleteFolder(temp); removedAll = !Directory.Exists(temp); } catch (Exception ex) { Console.WriteLine("  (delete: " + ex.Message + ")"); }
 Check(removedAll, "a folder holding shadow repositories (read-only Git objects) is deleted completely");
