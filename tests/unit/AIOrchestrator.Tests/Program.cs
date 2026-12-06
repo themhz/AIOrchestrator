@@ -304,6 +304,19 @@ Console.WriteLine("8. M1 / M2 / L1 / L2: a sign-in link that works once, the Job
     Check(new[] { jwt, gh, "AKIA" + new string('B', 16), "p4ssw0rd", "OPENSSH PRIVATE KEY", "swordfish99", new string('c', 30) }.All(s => !cleaned.Contains(s)), "the history redacts JWTs, GitHub / AWS tokens, URL passwords, private keys, password assignments and bearer tokens: " + cleaned);
     Check(ActivityText.Clean(text) is var shown && !shown.Contains(jwt) && !shown.Contains(gh) && !shown.Contains("swordfish99"), "the live activity uses the very same rules");
     Check(ExecutionStore.Clean("max_tokens: 100, token_count = 3, see README.md") == "max_tokens: 100, token_count = 3, see README.md", "ordinary text that only mentions tokens is left alone");
+    // the same rules in linear time: long unbroken text (a pasted blob, a minified file) is redacted quickly, and the results are unchanged
+    foreach (var (shape, blob) in new[] { ("x", new string('x', 200_000)), ("a-", string.Concat(Enumerable.Repeat("a-", 100_000))), ("a.", string.Concat(Enumerable.Repeat("a.", 100_000))),
+                                          ("a=", string.Concat(Enumerable.Repeat("a=", 100_000))), ("https://a…", "https://" + new string('a', 200_000)), ("token=a…", string.Concat(Enumerable.Repeat("token=\"a", 20_000))) })
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Redaction.Redact(blob);
+        Check(watch.ElapsedMilliseconds < 1000, $"redacting {blob.Length:N0} characters of '{shape}' takes {watch.ElapsedMilliseconds} ms (< 1,000)");
+    }
+    Check(Redaction.Redact("see https://user:pw@host/x") == "see https://[redacted]@host/x", "URL credentials: " + Redaction.Redact("see https://user:pw@host/x"));
+    Check(Redaction.Redact("git+ssh://u:p@h/r") == "git+ssh://[redacted]@h/r" && Redaction.Redact("x_https://u:p@h") == "x_https://[redacted]@h", "the scheme is kept, whatever it is");
+    Check(Redaction.Redact("password_token=abcd1234 MY_API_KEY=topsecret \"password\": \"hunter22\"") == "password_token=[redacted] MY_API_KEY=[redacted] \"password\": [redacted]",
+          "assignments keep their whole name: " + Redaction.Redact("password_token=abcd1234 MY_API_KEY=topsecret \"password\": \"hunter22\""));
+    Check(Redaction.Redact("tokenizer: abcd, tokens: 5000, my.secret-key: s3cr3tvalue") == "tokenizer: abcd, tokens: 5000, my.secret-key: [redacted]", "only a name that ENDS in a secret word: " + Redaction.Redact("tokenizer: abcd, tokens: 5000, my.secret-key: s3cr3tvalue"));
     var board = new TaskBoard("wf", null);
     board.Add(new TaskInput("Deploy", $"use {gh} and {jwt}", TaskPriority.Low, [$"login with password: swordfish99"], [], "agent-1", TaskState.Pending), new HashSet<string> { "agent-1" }, out _);
     var stored = board.ToJson();

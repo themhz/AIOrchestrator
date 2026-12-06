@@ -1,0 +1,475 @@
+// Agent contracts (Part 2, Phase 2): in a project, every answer of the Architect, the Project Manager, the Developer and the Reviewer is
+// ONE JSON object of a fixed, versioned shape (v1), validated here - deterministically, in C# - before anything uses it. A malformed or
+// self-contradicting answer never reaches the next agent.
+//
+//  - The schemas are strict (every property required, nothing else allowed) and are given to Codex with --output-schema (SchemaFiles.cs).
+//    Without that enforcement the prompt carries the compact template (Instructions) and the validation here is exactly as strict.
+//  - Limits are checked here, not in the schema. Nothing is ever cut: a text that is too long is a mismatch.
+//  - Every text is redacted with the app's credential rules; IDs must exist (R, C in the blueprint; AC, T on the task); paths must be
+//    relative and stay inside the project.
+//  - A review is checked against the task: an approval must report every acceptance criterion met and every required test passed, list
+//    no problem, and not be contradicted by what the app OBSERVED (a matching command that failed in the round). What an agent reports is
+//    never evidence: only an exit code Codex reported is.
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+
+public enum ContractKind { Architect, Plan, Developer, Review, FinalReview }
+
+public sealed record ArchitectContract(string Summary, IReadOnlyList<ArchComponent> Components, IReadOnlyList<ArchInterface> Interfaces, IReadOnlyList<ArchDataItem> DataModel,
+    IReadOnlyList<ArchDecision> Decisions, IReadOnlyList<ArchConstraint> Constraints, ArchCommands Commands, IReadOnlyList<string> Risks, IReadOnlyList<string> Order);
+public sealed record ArchComponent(string Name, string Responsibility, IReadOnlyList<string> Requirements, IReadOnlyList<string> Files);
+public sealed record ArchInterface(string Name, IReadOnlyList<string> Between, string Description);
+public sealed record ArchDataItem(string Name, string Description);
+public sealed record ArchDecision(string Decision, string Reason, IReadOnlyList<string> Requirements);
+public sealed record ArchConstraint(string Constraint, string Kind);
+public sealed record ArchCommands(string Build, string Test, string Run);
+
+public sealed record DeveloperReport(string Status, string Summary, IReadOnlyList<string> FilesChanged, IReadOnlyList<CommandRun> Commands, IReadOnlyList<string> Decisions,
+    IReadOnlyList<string> Limitations, IReadOnlyList<string> OpenIssues, string NotesForNext);
+public sealed record CommandRun(string Command, string Outcome, string Note);
+
+public sealed record ReviewReport(bool Approved, IReadOnlyList<CriterionResult> Criteria, IReadOnlyList<TestResult> Tests, IReadOnlyList<ReviewProblem> Problems, string Feedback);
+public sealed record CriterionResult(string Id, bool Met, string Details);
+public sealed record TestResult(string Id, string Result, string Details);
+public sealed record ReviewProblem(string Criterion, string File, string Problem);
+
+public sealed record FinalReport(bool Approved, IReadOnlyList<RequirementProblem> Problems, string Feedback);
+public sealed record RequirementProblem(string Requirement, string Problem);
+
+// A required test of a task (T1, T2, ...): the text the Project Manager gave (a command such as "npm test", or a check).
+public sealed class TaskCheck
+{
+    public string Id { get; set; } = "";
+    public string Text { get; set; } = "";
+}
+
+// A command Codex REPORTED running (a command_execution event) and its exit code: observed by the app, never claimed by an agent.
+public sealed class CommandEvidence
+{
+    public string Command { get; set; } = "";   // redacted and cut like every activity text
+    public int ExitCode { get; set; }
+    public string Role { get; set; } = "";      // implement | review
+    public int Round { get; set; }              // the task's round (Rounds) when it ran
+    public DateTime At { get; set; }
+}
+
+public static partial class Contracts
+{
+    public const int MaxAnswerChars = 200_000;
+    public const int MaxName = 300, MaxItem = 1000, MaxLong = 4000, MaxList = 50, MaxTaskList = 10, MaxId = 20;
+
+    // ---- the shapes: one tree per contract, used for the schema, the template and the validation ----------------------------------------
+
+    private abstract record Node;
+    private sealed record Str(int Max, params string[] Enum) : Node;
+    private sealed record Bool : Node;
+    private sealed record Arr(Node Item, int Max) : Node;
+    private sealed record Obj(params (string Name, Node Node)[] Props) : Node;
+
+    private static readonly Node Name = new Str(MaxName), Item = new Str(MaxItem), Long = new Str(MaxLong), Id = new Str(MaxId);
+    private static Arr Ids(int max = MaxList) => new(Id, max);
+    private static Arr Paths(int max) => new(Name, max);
+    private static readonly string[] Outcomes = ["passed", "failed", "not-run"];
+
+    private static readonly Dictionary<ContractKind, Obj> Shapes = new()
+    {
+        [ContractKind.Architect] = new Obj(
+            ("summary", Long),
+            ("components", new Arr(new Obj(("name", Name), ("responsibility", new Str(3000)), ("requirements", Ids()), ("files", Paths(MaxList))), MaxList)),
+            ("interfaces", new Arr(new Obj(("name", Name), ("between", new Arr(Name, MaxTaskList)), ("description", new Str(3000))), MaxList)),
+            ("dataModel", new Arr(new Obj(("name", Name), ("description", new Str(3000))), MaxList)),
+            ("decisions", new Arr(new Obj(("decision", new Str(2000)), ("reason", new Str(1500)), ("requirements", Ids())), MaxList)),
+            ("constraints", new Arr(new Obj(("constraint", new Str(3000)), ("kind", new Str(20, "security", "technical", "convention"))), MaxList)),
+            ("commands", new Obj(("build", Name), ("test", Name), ("run", Name))),
+            ("risks", new Arr(Item, MaxList)),
+            ("order", new Arr(Item, MaxList))),
+        [ContractKind.Plan] = new Obj(
+            ("tasks", new Arr(new Obj(
+                ("key", new Str(64)), ("title", Name), ("description", new Str(TaskBoard.MaxDescription)),
+                ("priority", new Str(20, "Low", "Medium", "High", "Critical")), ("complexity", new Str(20, "simple", "normal", "complex")),
+                ("acceptanceCriteria", new Arr(new Str(TaskBoard.MaxCriterion), TaskBoard.MaxCriteria)), ("dependsOn", new Arr(new Str(64), TaskBoard.MaxDependencies)),
+                ("agent", new Str(32)), ("requirements", Ids()), ("components", Ids()), ("files", Paths(MaxTaskList)), ("tests", new Arr(Name, MaxTaskList)),
+                ("risk", new Str(20, "low", "medium", "high")), ("deliverables", new Arr(Name, MaxTaskList))), ProjectManager.MaxPlanTasks)),
+            ("deferred", new Arr(new Obj(("requirement", Id), ("reason", Name)), MaxList))),
+        [ContractKind.Developer] = new Obj(
+            ("status", new Str(20, "done", "blocked")),
+            ("summary", Long),
+            ("filesChanged", Paths(MaxList)),
+            ("commands", new Arr(new Obj(("command", Name), ("outcome", new Str(20, Outcomes)), ("note", Item)), MaxList)),
+            ("decisions", new Arr(Item, MaxList)),
+            ("limitations", new Arr(Item, MaxList)),
+            ("openIssues", new Arr(Item, MaxList)),
+            ("notesForNext", Long)),
+        [ContractKind.Review] = new Obj(
+            ("approved", new Bool()),
+            ("criteria", new Arr(new Obj(("id", Id), ("met", new Bool()), ("details", Item)), TaskBoard.MaxCriteria)),
+            ("tests", new Arr(new Obj(("id", Id), ("result", new Str(20, Outcomes)), ("details", Item)), MaxTaskList)),
+            ("problems", new Arr(new Obj(("criterion", Id), ("file", Name), ("problem", Item)), MaxList)),
+            ("feedback", Long)),
+        [ContractKind.FinalReview] = new Obj(
+            ("approved", new Bool()),
+            ("problems", new Arr(new Obj(("requirement", Id), ("problem", Item)), MaxList)),
+            ("feedback", Long)),
+    };
+
+    // ---- the schema (for --output-schema) and the instructions in the prompt ---------------------------------------------------------------
+
+    public static string Schema(ContractKind kind) => ToSchema(Shapes[kind]).ToJsonString();
+
+    private static JsonObject ToSchema(Node node) => node switch
+    {
+        Str { Enum.Length: > 0 } s => new JsonObject { ["type"] = "string", ["enum"] = new JsonArray([.. s.Enum.Select(e => (JsonNode)e)]) },
+        Str => new JsonObject { ["type"] = "string" },
+        Bool => new JsonObject { ["type"] = "boolean" },
+        Arr a => new JsonObject { ["type"] = "array", ["items"] = ToSchema(a.Item) },
+        Obj o => new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = new JsonObject(o.Props.Select(p => KeyValuePair.Create(p.Name, (JsonNode?)ToSchema(p.Node)))),
+            ["required"] = new JsonArray([.. o.Props.Select(p => (JsonNode)p.Name)]),
+            ["additionalProperties"] = false,
+        },
+        _ => throw new InvalidOperationException(),
+    };
+
+    // enforced (Codex was given the schema): one line naming the fields. Otherwise the compact template: every field and its allowed values.
+    public static string Instructions(ContractKind kind, bool enforced)
+    {
+        var shape = Shapes[kind];
+        if (enforced)
+            return $"Answer with ONE JSON object with the fields {string.Join(", ", shape.Props.Select(p => p.Name))} (the output schema gives the exact shape).";
+        return "Answer with ONE JSON object of exactly this shape and nothing else (every field is required; use \"\" or [] for none; a|b means one of these values):\n"
+               + Template(shape);
+    }
+
+    private static string Template(Node node) => node switch
+    {
+        Str { Enum.Length: > 0 } s => '"' + string.Join("|", s.Enum) + '"',
+        Str => "\"…\"",
+        Bool => "true|false",
+        Arr a => "[" + Template(a.Item) + "]",
+        Obj o => "{" + string.Join(",", o.Props.Select(p => $"\"{p.Name}\":{Template(p.Node)}")) + "}",
+        _ => "",
+    };
+
+    // ---- validation: the JSON object (first { to last }), then the shape and limits, with every error named by its path ----------------------
+
+    // null = the answer has this contract's shape and limits (the caller then reads it). Otherwise the errors (at most 10, then a count).
+    public static string? CheckShape(ContractKind kind, string answer)
+    {
+        if (!Read(kind, answer, out var doc, out var error)) return error;
+        doc!.Dispose();
+        return null;
+    }
+
+    private static bool Read(ContractKind kind, string answer, out JsonDocument? doc, out string? error)
+    {
+        doc = null;
+        error = null;
+        if (answer.Length > MaxAnswerChars) { error = $"the answer is longer than {MaxAnswerChars:N0} characters."; return false; }
+        var start = answer.IndexOf('{');
+        var end = answer.LastIndexOf('}');
+        if (start < 0 || end <= start) { error = "the answer contains no JSON object."; return false; }
+        try { doc = JsonDocument.Parse(answer.AsMemory(start, end - start + 1), new JsonDocumentOptions { MaxDepth = 16 }); }
+        catch (JsonException ex) { error = $"the answer is not valid JSON ({ex.Message})."; return false; }
+        var errors = new List<string>();
+        Validate(doc.RootElement, Shapes[kind], "", errors);
+        if (errors.Count == 0) return true;
+        error = Join(errors);
+        doc.Dispose();
+        doc = null;
+        return false;
+    }
+
+    private static string Join(List<string> errors) => string.Join("; ", errors.Take(10)) + (errors.Count > 10 ? $"; and {errors.Count - 10} more" : "");
+
+    private static string At(string path, string name) => path.Length == 0 ? name : $"{path}.{name}";
+
+    private static void Validate(JsonElement e, Node node, string path, List<string> errors)
+    {
+        var where = path.Length == 0 ? "the answer" : path;
+        switch (node)
+        {
+            case Str s:
+                if (e.ValueKind != JsonValueKind.String) { errors.Add($"{where}: must be a text."); return; }
+                var text = e.GetString()!;
+                if (text.Length > s.Max) errors.Add($"{where}: longer than {s.Max} characters (it is never cut: shorten it).");
+                else if (s.Enum.Length > 0 && !s.Enum.Contains(text)) errors.Add($"{where}: must be one of {string.Join(", ", s.Enum)}, not '{Short(text)}'.");
+                return;
+            case Bool:
+                if (e.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) errors.Add($"{where}: must be true or false.");
+                return;
+            case Arr a:
+                if (e.ValueKind != JsonValueKind.Array) { errors.Add($"{where}: must be a list."); return; }
+                if (e.GetArrayLength() > a.Max) { errors.Add($"{where}: more than {a.Max} items."); return; }
+                var i = 0;
+                foreach (var item in e.EnumerateArray()) Validate(item, a.Item, $"{path}[{i++}]", errors);
+                return;
+            case Obj o:
+                if (e.ValueKind != JsonValueKind.Object) { errors.Add($"{where}: must be an object."); return; }
+                foreach (var p in e.EnumerateObject())
+                    if (!o.Props.Any(x => x.Name == p.Name)) errors.Add($"{At(path, p.Name)}: is not a field of this answer.");
+                foreach (var (name, child) in o.Props)
+                {
+                    if (e.TryGetProperty(name, out var value)) Validate(value, child, At(path, name), errors);
+                    else errors.Add($"{At(path, name)}: missing.");
+                }
+                return;
+        }
+    }
+
+    private static string Short(string text) => text.Length <= 40 ? text : text[..40] + "…";
+
+    // Reading a validated element: texts are redacted and trimmed.
+    private static string S(JsonElement o, string name) => Redaction.Redact(o.GetProperty(name).GetString()!).Trim();
+    private static List<string> L(JsonElement o, string name) => [.. o.GetProperty(name).EnumerateArray().Select(x => Redaction.Redact(x.GetString()!).Trim())];
+    private static IEnumerable<JsonElement> Each(JsonElement o, string name) => o.GetProperty(name).EnumerateArray();
+    private static bool B(JsonElement o, string name) => o.GetProperty(name).GetBoolean();
+
+    // A file of the project: relative, inside it (the same rule as the project memory's).
+    public static string? PathProblem(string file)
+    {
+        if (string.IsNullOrWhiteSpace(file) || file.Length > 260 || file.Any(char.IsControl)) return "is not a valid file path.";
+        if (Path.IsPathRooted(file) || file.Contains(':') || file.Split('/', '\\').Any(s => s == "..")) return "must be a path inside the project (relative, without '..').";
+        return null;
+    }
+
+    private static void Paths(IReadOnlyList<string> files, string path, List<string> errors)
+    {
+        for (var i = 0; i < files.Count; i++) if (PathProblem(files[i]) is { } p) errors.Add($"{path}[{i}]: '{Short(files[i])}' {p}");
+    }
+
+    private static void Refs(IReadOnlyList<string> ids, IReadOnlySet<string> known, string path, string what, List<string> errors)
+    {
+        for (var i = 0; i < ids.Count; i++) if (!known.Contains(ids[i])) errors.Add($"{path}[{i}]: unknown {what} {Short(ids[i])}.");
+    }
+
+    private static void NotEmpty(string text, string path, List<string> errors) { if (text.Length == 0) errors.Add($"{path}: empty."); }
+
+    // ---- the Architect ---------------------------------------------------------------------------------------------------------------------
+
+    public static (ArchitectContract? Value, string? Error) ParseArchitect(string answer, IReadOnlySet<string> requirementIds)
+    {
+        if (!Read(ContractKind.Architect, answer, out var doc, out var error)) return (null, error);
+        using (doc)
+        {
+            var r = doc!.RootElement;
+            var errors = new List<string>();
+            var components = Each(r, "components").Select(c => new ArchComponent(S(c, "name"), S(c, "responsibility"), L(c, "requirements"), L(c, "files"))).ToList();
+            var interfaces = Each(r, "interfaces").Select(c => new ArchInterface(S(c, "name"), L(c, "between"), S(c, "description"))).ToList();
+            var data = Each(r, "dataModel").Select(c => new ArchDataItem(S(c, "name"), S(c, "description"))).ToList();
+            var decisions = Each(r, "decisions").Select(c => new ArchDecision(S(c, "decision"), S(c, "reason"), L(c, "requirements"))).ToList();
+            var constraints = Each(r, "constraints").Select(c => new ArchConstraint(S(c, "constraint"), S(c, "kind"))).ToList();
+            var commands = r.GetProperty("commands");
+            for (var i = 0; i < components.Count; i++)
+            {
+                NotEmpty(components[i].Name, $"components[{i}].name", errors);
+                Refs(components[i].Requirements, requirementIds, $"components[{i}].requirements", "requirement", errors);
+                Paths(components[i].Files, $"components[{i}].files", errors);
+            }
+            for (var i = 0; i < interfaces.Count; i++) NotEmpty(interfaces[i].Name, $"interfaces[{i}].name", errors);
+            for (var i = 0; i < data.Count; i++) NotEmpty(data[i].Name, $"dataModel[{i}].name", errors);
+            for (var i = 0; i < decisions.Count; i++)
+            {
+                NotEmpty(decisions[i].Decision, $"decisions[{i}].decision", errors);
+                Refs(decisions[i].Requirements, requirementIds, $"decisions[{i}].requirements", "requirement", errors);
+            }
+            for (var i = 0; i < constraints.Count; i++) NotEmpty(constraints[i].Constraint, $"constraints[{i}].constraint", errors);
+            if (errors.Count > 0) return (null, Join(errors));
+            return (new ArchitectContract(S(r, "summary"), components, interfaces, data, decisions, constraints,
+                new ArchCommands(S(commands, "build"), S(commands, "test"), S(commands, "run")), L(r, "risks"), L(r, "order")), null);
+        }
+    }
+
+    // ---- the Developer ---------------------------------------------------------------------------------------------------------------------
+
+    public static (DeveloperReport? Value, string? Error) ParseDeveloper(string answer)
+    {
+        if (!Read(ContractKind.Developer, answer, out var doc, out var error)) return (null, error);
+        using (doc)
+        {
+            var r = doc!.RootElement;
+            var errors = new List<string>();
+            var report = new DeveloperReport(S(r, "status"), S(r, "summary"), L(r, "filesChanged"),
+                [.. Each(r, "commands").Select(c => new CommandRun(S(c, "command"), S(c, "outcome"), S(c, "note")))],
+                L(r, "decisions"), L(r, "limitations"), L(r, "openIssues"), S(r, "notesForNext"));
+            NotEmpty(report.Summary, "summary", errors);
+            Paths(report.FilesChanged, "filesChanged", errors);
+            for (var i = 0; i < report.Commands.Count; i++) NotEmpty(report.Commands[i].Command, $"commands[{i}].command", errors);
+            return errors.Count > 0 ? (null, Join(errors)) : (report, null);
+        }
+    }
+
+    // What a reformatted report states that the previous answer did not (a file, or a command it says passed or failed), unless the app
+    // observed that command: a correction may change the FORM, never add facts.
+    public static IReadOnlyList<string> Unsupported(DeveloperReport r, string previousAnswer, IReadOnlyList<CommandEvidence> observed)
+    {
+        var previous = Plain(previousAnswer);
+        var list = new List<string>();
+        foreach (var f in r.FilesChanged) if (!previous.Contains(Plain(f))) list.Add($"the file {f} is not in your previous answer");
+        foreach (var c in r.Commands.Where(c => c.Outcome is "passed" or "failed"))
+            if (!previous.Contains(Plain(c.Command)) && !observed.Any(o => Plain(o.Command).Contains(Plain(c.Command))))
+                list.Add($"the command {c.Command} is neither in your previous answer nor among the observed commands");
+        return list;
+    }
+
+    private static string Plain(string text) => Spaces().Replace(text.Replace('\\', '/').ToLowerInvariant(), " ").Trim();
+
+    [GeneratedRegex(@"\s+")] private static partial Regex Spaces();
+
+    // ---- the Reviewer ----------------------------------------------------------------------------------------------------------------------
+
+    // The shape, the limits and the IDs (each known, none twice). The meaning (is the approval consistent?) is Contradictions.
+    public static (ReviewReport? Value, string? Error) ReadReview(string answer, IReadOnlyList<string> criterionIds, IReadOnlyList<string> testIds)
+    {
+        if (!Read(ContractKind.Review, answer, out var doc, out var error)) return (null, error);
+        using (doc)
+        {
+            var r = doc!.RootElement;
+            var errors = new List<string>();
+            var report = new ReviewReport(B(r, "approved"),
+                [.. Each(r, "criteria").Select(c => new CriterionResult(S(c, "id"), B(c, "met"), S(c, "details")))],
+                [.. Each(r, "tests").Select(c => new TestResult(S(c, "id"), S(c, "result"), S(c, "details")))],
+                [.. Each(r, "problems").Select(c => new ReviewProblem(S(c, "criterion"), S(c, "file"), S(c, "problem")))],
+                S(r, "feedback"));
+            void Known(IEnumerable<string> ids, IReadOnlyList<string> allowed, string path, string what)
+            {
+                var seen = new HashSet<string>();
+                var i = 0;
+                foreach (var id in ids)
+                {
+                    if (!allowed.Contains(id)) errors.Add($"{path}[{i}].id: unknown {what} {Short(id)} (this task has {(allowed.Count == 0 ? "none" : string.Join(", ", allowed))}).");
+                    else if (!seen.Add(id)) errors.Add($"{path}[{i}].id: {id} is reported twice.");
+                    i++;
+                }
+            }
+            Known(report.Criteria.Select(c => c.Id), criterionIds, "criteria", "criterion");
+            Known(report.Tests.Select(t => t.Id), testIds, "tests", "test");
+            for (var i = 0; i < report.Problems.Count; i++)
+            {
+                var p = report.Problems[i];
+                if (p.Criterion.Length > 0 && !criterionIds.Contains(p.Criterion)) errors.Add($"problems[{i}].criterion: unknown criterion {Short(p.Criterion)} (\"\" for a general problem).");
+                if (p.File.Length > 0 && PathProblem(p.File) is { } bad) errors.Add($"problems[{i}].file: {bad}");
+                NotEmpty(p.Problem, $"problems[{i}].problem", errors);
+            }
+            return errors.Count > 0 ? (null, Join(errors)) : (report, null);
+        }
+    }
+
+    // Why an assessment does not hold together (empty = it does). An approval must report every criterion met and every required test passed,
+    // list no problem, and no required test may have been OBSERVED failing last in the round. A rejection must say what to fix.
+    public static IReadOnlyList<string> Contradictions(ReviewReport r, IReadOnlyList<string> criterionIds, IReadOnlyList<TaskCheck> tests, IReadOnlyList<CommandEvidence> observed)
+    {
+        var list = new List<string>();
+        if (r.Approved)
+        {
+            foreach (var id in criterionIds)
+                if (!r.Criteria.Any(c => c.Id == id && c.Met)) list.Add($"{id} is not reported met");
+            foreach (var t in tests)
+            {
+                if (r.Tests.FirstOrDefault(x => x.Id == t.Id)?.Result != "passed") list.Add($"{t.Id} ({t.Text}) is not reported passed");
+                else if (LatestFor(t, observed) is { ExitCode: not 0 } failed) list.Add($"{t.Id} ({t.Text}) was observed failing (exit {failed.ExitCode}): {failed.Command}");
+            }
+            if (r.Problems.Count > 0) list.Add("an approval lists problems");
+        }
+        else if (r.Problems.Count == 0 && r.Feedback.Length == 0) list.Add("a rejection must say what to fix (feedback or problems)");
+        return list;
+    }
+
+    public static (ReviewReport? Value, string? Error) ParseReview(string answer, IReadOnlyList<string> criterionIds, IReadOnlyList<TaskCheck> tests, IReadOnlyList<CommandEvidence> observed)
+    {
+        var (report, error) = ReadReview(answer, criterionIds, [.. tests.Select(t => t.Id)]);
+        if (report is null) return (null, error);
+        var contradictions = Contradictions(report, criterionIds, tests, observed);
+        return contradictions.Count == 0 ? (report, null) : (null, "the assessment contradicts itself: " + string.Join("; ", contradictions) + ".");
+    }
+
+    // A required test matches an observed command that contains it as whole words (case and whitespace aside).
+    public static bool MatchesTest(string test, string command)
+    {
+        var t = Spaces().Replace(test.ToLowerInvariant(), " ").Trim();
+        if (t.Length == 0) return false;
+        var c = Spaces().Replace(command.ToLowerInvariant(), " ");
+        return Regex.IsMatch(c, $@"(?<![\w-]){Regex.Escape(t)}(?![\w-])");
+    }
+
+    // The latest observed command that runs this test (by time; the later one on a tie), or null.
+    public static CommandEvidence? LatestFor(TaskCheck test, IEnumerable<CommandEvidence> observed) =>
+        observed.Select((c, i) => (c, i)).Where(x => MatchesTest(test.Text, x.c.Command)).OrderBy(x => x.c.At).ThenBy(x => x.i).Select(x => x.c).LastOrDefault();
+
+    // ---- the final review ------------------------------------------------------------------------------------------------------------------
+
+    public static (FinalReport? Value, string? Error) ParseFinal(string answer, IReadOnlySet<string> requirementIds)
+    {
+        if (!Read(ContractKind.FinalReview, answer, out var doc, out var error)) return (null, error);
+        using (doc)
+        {
+            var r = doc!.RootElement;
+            var errors = new List<string>();
+            var report = new FinalReport(B(r, "approved"), [.. Each(r, "problems").Select(p => new RequirementProblem(S(p, "requirement"), S(p, "problem")))], S(r, "feedback"));
+            for (var i = 0; i < report.Problems.Count; i++)
+            {
+                var p = report.Problems[i];
+                if (p.Requirement.Length > 0 && !requirementIds.Contains(p.Requirement)) errors.Add($"problems[{i}].requirement: unknown requirement {Short(p.Requirement)} (\"\" for a general problem).");
+                NotEmpty(p.Problem, $"problems[{i}].problem", errors);
+            }
+            if (report.Approved && report.Problems.Count > 0) errors.Add("the assessment contradicts itself: an approval lists problems.");
+            if (!report.Approved && report.Problems.Count == 0 && report.Feedback.Length == 0) errors.Add("the assessment contradicts itself: a rejection must say what to fix (feedback or problems).");
+            return errors.Count > 0 ? (null, Join(errors)) : (report, null);
+        }
+    }
+
+    // ---- renderings: what the board shows and later prompts quote (deterministic: the same contract, the same text) ------------------------
+
+    public static string Render(ArchitectContract c)
+    {
+        var sb = new StringBuilder(c.Summary.Length > 0 ? c.Summary + "\n" : "");
+        void Section(string title, IEnumerable<string> lines)
+        {
+            var list = lines.ToList();
+            if (list.Count == 0) return;
+            sb.Append('\n').Append(title).Append(":\n");
+            foreach (var line in list) sb.Append("- ").Append(line).Append('\n');
+        }
+        static string Of(IReadOnlyList<string> ids, string label) => ids.Count == 0 ? "" : $" ({label}: {string.Join(", ", ids)})";
+        Section("Components", c.Components.Select(x => $"{x.Name}: {x.Responsibility}{Of(x.Requirements, "requirements")}{Of(x.Files, "files")}"));
+        Section("Interfaces", c.Interfaces.Select(x => $"{x.Name}{(x.Between.Count > 0 ? " (" + string.Join(" ↔ ", x.Between) + ")" : "")}: {x.Description}"));
+        Section("Data model", c.DataModel.Select(x => $"{x.Name}: {x.Description}"));
+        Section("Decisions", c.Decisions.Select(x => $"{x.Decision}{(x.Reason.Length > 0 ? " — " + x.Reason : "")}{Of(x.Requirements, "requirements")}"));
+        Section("Constraints", c.Constraints.Select(x => $"[{x.Kind}] {x.Constraint}"));
+        var commands = new[] { ("build", c.Commands.Build), ("test", c.Commands.Test), ("run", c.Commands.Run) }.Where(x => x.Item2.Length > 0).ToList();
+        if (commands.Count > 0) sb.Append("\nCommands: ").Append(string.Join("; ", commands.Select(x => $"{x.Item1} `{x.Item2}`"))).Append('\n');
+        Section("Order of the work", c.Order);
+        Section("Risks", c.Risks);
+        return sb.ToString().Trim();
+    }
+
+    public static string Render(DeveloperReport r)
+    {
+        var sb = new StringBuilder(r.Summary).Append('\n');
+        if (r.Status == "blocked") sb.Append("Status: blocked\n");
+        if (r.FilesChanged.Count > 0) sb.Append("Files changed: ").Append(string.Join(", ", r.FilesChanged)).Append('\n');
+        if (r.Commands.Count > 0) sb.Append("Commands (as reported): ").Append(string.Join("; ", r.Commands.Select(c => $"{c.Command} → {c.Outcome}{(c.Note.Length > 0 ? " (" + c.Note + ")" : "")}"))).Append('\n');
+        void List(string title, IReadOnlyList<string> items)
+        {
+            if (items.Count == 0) return;
+            sb.Append(title).Append(":\n");
+            foreach (var i in items) sb.Append("- ").Append(i).Append('\n');
+        }
+        List("Decisions", r.Decisions);
+        List("Limitations", r.Limitations);
+        List("Open issues", r.OpenIssues);
+        if (r.NotesForNext.Length > 0) sb.Append("Notes for the next task: ").Append(r.NotesForNext).Append('\n');
+        return sb.ToString().Trim();
+    }
+
+    public static string Render(FinalReport r)
+    {
+        var sb = new StringBuilder();
+        foreach (var p in r.Problems) sb.Append("- ").Append(p.Requirement.Length > 0 ? p.Requirement : "(general)").Append(": ").Append(p.Problem).Append('\n');
+        if (r.Feedback.Length > 0) sb.Append(sb.Length > 0 ? "\n" : "").Append(r.Feedback);
+        return sb.ToString().Trim();
+    }
+}

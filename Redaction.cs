@@ -46,7 +46,9 @@ public static partial class Redaction
     [GeneratedRegex("""\bsk-[A-Za-z0-9_\-]{16,}""")]
     private static partial Regex OpenAiKey();
 
-    [GeneratedRegex("""(?i)(\w+://)[^/\s:@]+:[^/\s@]+@""")]
+    // user:password@ after a URL scheme. The scheme is not part of the match (a lookbehind checks that one ends there), so it stays as
+    // written - the same result as before - and the rule runs in linear time (a leading \w+ was retried from every position of a long word).
+    [GeneratedRegex("""(?i)(?<=\w)(://)[^/\s:@]+:[^/\s@]+@""")]
     private static partial Regex UrlCredentials();
 
     // --token abc, --password=abc, -p...: an option whose name says it is a secret
@@ -55,6 +57,8 @@ public static partial class Redaction
 
     // MY_API_KEY=abc123, "password": "hunter22", aws_secret_access_key: ...: a name that ENDS in a secret word, followed by a value of 4+ characters
     // (so max_tokens: 100 or token_count = 3 are left alone)
-    [GeneratedRegex("""(?i)\b([\w.-]*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|secret[_-]?key|credentials?|private[_-]?key)"?)(\s*[=:]\s*)(?:"[^"]{4,}"|'[^']{4,}'|[^\s"',;]{4,})""")]
+    // The match starts at the secret word: the rest of the name before it (MY_, aws_) stays as written - the same result as before - and the
+    // rule runs in linear time (a leading \b[\w.-]* rescanned the rest of the text from every word boundary).
+    [GeneratedRegex("""(?i)((?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|secret[_-]?key|credentials?|private[_-]?key)"?)(\s*[=:]\s*)(?:"[^"]{4,}"|'[^']{4,}'|[^\s"',;]{4,})""")]
     private static partial Regex SecretAssignment();
 }

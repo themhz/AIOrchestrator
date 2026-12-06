@@ -10,6 +10,7 @@ tests/
 ├── unit/                  .NET console tests (no browser, no Codex)
 │   ├── AIOrchestrator.Tests/   executor + history: retry, Continue Loop, limits, live activity per run (fake agents); local access rules (loopback, token)
 │   ├── AgentActivity.Tests/    live agent activity: the event parser, redaction, limits, history
+│   ├── Contracts.Tests/        agent contracts: the schemas, the instructions, strict validation, contradictory reviews, observed evidence, renderings
 │   ├── SharedMemory.Tests/     shared memory: validation, limits, thread safety
 │   ├── TaskBoard.Tests/        Task Board: validation, circular dependencies, persistence, isolation, untrusted files
 │   ├── TaskRunner.Tests/       Project Manager plan validation and the task runner: scheduling, review, limits, Stop (fake agents)
