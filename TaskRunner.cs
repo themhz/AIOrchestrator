@@ -336,7 +336,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                         {
                             (agentId, previous) = (t.AssignedAgentId!, t.State);
                             board.Start(id);
-                            try { prompt = TaskPrompts.Implement(requirements, t, board, options?.Limits, contract: UseContracts, context: Context) + TaskPrompts.WorktreeNote(branch); }
+                            try { prompt = TaskPrompts.Implement(requirements, t, board, options?.Limits, contract: UseContracts, context: Context, branch: branch); }
                             catch (ContextRefusedException refused) { board.Block(id, refusal = Refused(refused)); }
                         }
                         await Changed();
@@ -608,7 +608,8 @@ public static class TaskPrompts
     // contract: the answer is the Developer's report (ContractStep adds its format), so the closing asks for no free-text summary
     // context (a project contract run with a memory, see ContextBuilder): the built context replaces the requirements excerpt and the dependency
     // results; the rest of the prompt is unchanged and counts against the budget. ContextRefusedException when the essentials do not fit.
-    public static string Implement(string requirements, TaskItem task, TaskBoard board, PromptLimits? limits = null, bool contract = false, PromptContext? context = null)
+    // branch (worktree mode): the WorktreeNote ends the prompt, and counts against the budget
+    public static string Implement(string requirements, TaskItem task, TaskBoard board, PromptLimits? limits = null, bool contract = false, PromptContext? context = null, string? branch = null)
     {
         var items = contract && context is not null ? ContextBuilder.Select("implement", task, board, context.Memory) : null;
         var sb = new StringBuilder();
@@ -631,6 +632,7 @@ public static class TaskPrompts
         else sb.Append("\nWork only on this task and meet every acceptance criterion.").Append(contract ? Tests(task) : " Finish with a short summary of what you did.");
         if (limits is not null)
             sb.Append(contract ? $" Keep the summary short: at most {limits.SummaryWords} words." : $" Keep that final message short: at most {limits.SummaryWords} words (what changed, where, and anything the reviewer must know).");
+        if (branch is not null) sb.Append(WorktreeNote(branch));
         return items is null ? sb.ToString() : WithContext(items, context!.Budget, sb.ToString());
     }
 

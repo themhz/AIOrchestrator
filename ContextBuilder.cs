@@ -96,10 +96,11 @@ public static partial class ContextBuilder
         if (task.Requirements.Count == 0) return null;
         var blueprint = memory.Blueprint;
         var byId = blueprint.ToDictionary(i => i.Id);
+        // a requirement the blueprint no longer holds (reworded since the plan): today's prompt, never a context that lacks it
+        if (task.Requirements.Any(id => !byId.TryGetValue(id, out var r) || r.Kind != BlueprintKind.Requirement)) return null;
         var reqs = task.Requirements.ToHashSet();
         var items = new List<ContextItem>();
-        foreach (var id in task.Requirements.Distinct())
-            if (byId.TryGetValue(id, out var r) && r.Kind == BlueprintKind.Requirement) items.Add(new(id, "Requirements", r.Text, "", ContextKeep.Essential, 0));
+        foreach (var id in task.Requirements.Distinct()) items.Add(new(id, "Requirements", byId[id].Text, "", ContextKeep.Essential, 0));
 
         var approved = blueprint.Where(i => i.Status == MemoryStatus.Approved).ToList();
         bool Touches(BlueprintItem i) => i.Refs.Count == 0 || i.Refs.Any(r => reqs.Contains(r) || task.Components.Contains(r));

@@ -622,6 +622,9 @@ Console.WriteLine("14. project runs get the built context (ContextBuilder): smal
     Check(review.Contains($"[{R(8)}]") && !review.Contains("[task-7]") && Tok(review) < Tok(TaskPrompts.Review(reqText, task, "Developer", limits: limits, contract: true)), "the review prompt too (without the dependencies' reports)");
 
     Check(TaskPrompts.Implement(reqText, task, b, limits) == TaskPrompts.Implement(reqText, task, b, limits, context: ctx), "a manual (non-contract) prompt ignores the context");
+    var inTree = TaskPrompts.Implement(reqText, task, b, limits, contract: true, context: ctx with { Budget = new ContextBudget(100_000, after.Length + 100) }, branch: "aio/wf/task-8");
+    Check(inTree.EndsWith(TaskPrompts.WorktreeNote("aio/wf/task-8")) && inTree.Length <= after.Length + 100 && TaskPrompts.Implement(reqText, task, b, limits, branch: "aio/wf/task-8") == TaskPrompts.Implement(reqText, task, b, limits) + TaskPrompts.WorktreeNote("aio/wf/task-8"),
+          $"the worktree note counts against the budget ({inTree.Length} <= {after.Length + 100})");
     task.Requirements = [];
     Check(TaskPrompts.Implement(reqText, task, b, limits, contract: true, context: ctx) == TaskPrompts.Implement(reqText, task, b, limits, contract: true), "a task without requirement IDs keeps today's prompt");
     task.Requirements = [R(8)];

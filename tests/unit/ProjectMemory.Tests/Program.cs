@@ -514,6 +514,9 @@ try
         Check(m.Refresh() == 0, "refreshing again changes nothing");
         m.Observe(b);
         Check(m.Entries.Count(e => Is(e, "done:task-1")) == 1, "the task is not verified again by the next observation: only a new completion does that");
+        b.Get("task-1")!.UpdatedAt = DateTime.UtcNow.AddMinutes(1);   // touched without completing again (its title edited, its worktree removed)
+        m.Observe(b);
+        Check(m.Entries.Count(e => Is(e, "done:task-1")) == 1 && ByKey(m, "done:task-1") is { Status: MemoryStatus.Outdated }, "an edit of the completed task does not verify it again either");
 
         Complete("task-2", "src/b.ts");
         m.Observe(b);
@@ -542,6 +545,13 @@ try
         Check(ByKey(m2, "done:task-1") is { Files.Count: 0, Hashes: null }, "a path that leaves the workspace is never recorded nor hashed");
         m2.Remember(MemoryLayer.Task, MemoryStatus.Verified, "task-9 completed", "app", "done:task-9@1", "task-9");
         Check(m2.Refresh() == 0 && ByKey(m2, "done:task-9") is { Status: MemoryStatus.Verified }, "an entry without hashes (an older file) is never outdated by freshness");
+        var (bp, mp) = (NewBoard(), new ProjectMemory("wf", ws));
+        bp.SetIsolation(true, 2);
+        bp.Start("task-1"); bp.Submit("task-1", "done");
+        bp.Get("task-1")!.Report = new DeveloperReport("done", "x", ["src/a.ts"], [], [], [], [], "");
+        bp.ApproveForIntegration("task-1"); bp.MarkIntegrated("task-1", null);
+        mp.Observe(bp);
+        Check(ByKey(mp, "done:task-1") is { Status: MemoryStatus.Verified, Hashes: null }, "Parallel (worktrees): the work is in the integration worktree, not the workspace - no hashes, never outdated by freshness");
         var (b3, m3) = (NewBoard(), new ProjectMemory("wf", ws));
         b3.SetState("task-1", TaskState.Completed);
         m3.Observe(b3);

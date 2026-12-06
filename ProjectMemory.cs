@@ -377,8 +377,9 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
                 if (Remember(layer, status, text, "app", key, task, files: files) is { } error) throw new InvalidOperationException(error);
                 changed = true;
             }
-            // an entry is recorded again only when none stands; one that freshness outdated waits for the task to change (complete again)
-            bool Due(string key, TaskItem t) => Latest(key) is not { } last || last.Status == MemoryStatus.Outdated && (last.OutdatedBecause is null || t.UpdatedAt > last.UpdatedAt);
+            // an entry is recorded again only when none stands; one that freshness outdated waits for the task to COMPLETE again (an edit of the
+            // completed task, or the removal of its worktree, does not verify it again)
+            bool Due(string key, TaskItem t) => Latest(key) is not { } last || last.Status == MemoryStatus.Outdated && (last.OutdatedBecause is null || t.CompletedAt > last.UpdatedAt);
             void Mark(ProjectMemoryEntry e, MemoryStatus status, string by)
             {
                 if (e.Status == status) return;
@@ -451,7 +452,8 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
                         // a completion names the files of the Developer's validated report (those inside the project); a Verified one keeps their hashes
                         var files = state == TaskState.Completed && t.Report is { } rep ? rep.FilesChanged.Where(f => FilesProblem([f]) is null).Distinct().Take(MaxFiles).ToList() : [];
                         Add(state == TaskState.Completed ? MemoryLayer.Task : MemoryLayer.Knowledge, status, text, prefix + TaskKey(t), t.Id, files);
-                        if (status == MemoryStatus.Verified && Workspace is { } ws && HashesOf(ws, files) is { Count: > 0 } hashes) entries[^1].Hashes = hashes;
+                        // (not in worktree mode: the work is in the integration worktree, not in the Project Workspace that freshness reads)
+                        if (status == MemoryStatus.Verified && !board.UseWorktrees && Workspace is { } ws && HashesOf(ws, files) is { Count: > 0 } hashes) entries[^1].Hashes = hashes;
                     }
                 var current = holding.Select(t => prefix + TaskKey(t)).ToHashSet();
                 foreach (var e in entries.Where(e => e.Key.StartsWith(prefix, StringComparison.Ordinal) && e.Status != MemoryStatus.Outdated && !current.Contains(e.Key)).ToList())

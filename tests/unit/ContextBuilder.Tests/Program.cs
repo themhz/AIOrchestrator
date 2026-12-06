@@ -107,6 +107,8 @@ Console.WriteLine("2. the selection per role: the approved blueprint, the depend
     var (pb, pm) = Project(approved: false);
     var proposed = ContextBuilder.Select("implement", pb.Get("task-3")!, pb, pm)!;
     Check(proposed.All(x => x.Section is "Requirements" or "Dependencies"), "items the person has not approved are not used (the approved blueprint is the source)");
+    pay.Requirements = ["R2", "R9"];
+    Check(ContextBuilder.Select("implement", pay, board, memory) is null, "a task naming a requirement the blueprint no longer holds (reworded since): no context (today's prompt), never a context without it");
     pay.Requirements = [];
     Check(ContextBuilder.Select("implement", pay, board, memory) is null, "a task without requirement IDs: no context (today's prompt)");
 }

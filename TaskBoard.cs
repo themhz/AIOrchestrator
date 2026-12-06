@@ -100,6 +100,7 @@ public sealed class TaskItem
     // Token economy (see ExecutionProfiles.cs)
     public TaskComplexity Complexity { get; set; } = TaskComplexity.Normal;   // set by the Project Manager (or by hand): chooses the reasoning effort in a project
     public bool ReviewDeferred { get; set; }                       // its own review was left to the project's final review (Economy, simple tasks)
+    public DateTime? CompletedAt { get; set; }                     // when it last became Completed (an edit of a completed task does not change it)
     public bool ReviewApproved { get; set; }                       // the Reviewer approved it (not set by hand): only this makes a completed task Verified in the memory
     public TaskCost? Cost { get; set; }                            // tokens and estimated cost of every agent run of this task (implementation and review)
     // Agent contracts (Phase 2). Stable IDs: AC1.. for the acceptance criteria (an unchanged criterion keeps its ID when the task is edited; a new
@@ -275,6 +276,7 @@ public sealed class TaskBoard
         {
             (task.State, task.UpdatedAt) = (state, DateTime.UtcNow);
             if (state == TaskState.Pending) StartOver(task); // started over by the user
+            if (state == TaskState.Completed) task.CompletedAt = task.UpdatedAt;
         }
         return null;
     }
@@ -499,6 +501,7 @@ public sealed class TaskBoard
         var t = InState(id, TaskState.InReview);
         if (t.Integration != TaskIntegration.Approved) throw new InvalidOperationException($"{id} was not approved for integration.");
         (t.State, t.Integration, t.IntegratedCommit, t.Note, t.UpdatedAt) = (TaskState.Completed, TaskIntegration.Merged, commit is not null && CommitPattern.IsMatch(commit) ? commit : null, null, DateTime.UtcNow);
+        t.CompletedAt = t.UpdatedAt;
     }
 
     // The merge conflicted (or could not be done): the task is Blocked; its worktree and branch stay exactly as they are.
@@ -526,6 +529,7 @@ public sealed class TaskBoard
     {
         var t = InState(id, TaskState.InReview);
         (t.State, t.Note, t.ReviewApproved, t.UpdatedAt) = (TaskState.Completed, null, true, DateTime.UtcNow);
+        t.CompletedAt = t.UpdatedAt;
     }
 
     // The reviewer sent the task back. It returns to the agent with the feedback, until the round limit: then it is blocked.
@@ -686,6 +690,7 @@ public sealed class TaskBoard
         if (integrate) (t.Integration, t.Note) = (TaskIntegration.Approved, null);
         else (t.State, t.Note) = (TaskState.Completed, null);
         t.UpdatedAt = DateTime.UtcNow;
+        if (t.State == TaskState.Completed) t.CompletedAt = t.UpdatedAt;
     }
 
     // ---- file ----------------------------------------------------------------------------------------------------------
