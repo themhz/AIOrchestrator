@@ -28,25 +28,25 @@ Console.WriteLine("2. the checkpoint index");
     var store = new CheckpointStore(Fresh("store1"));
     Check(store.List("wf", null).Count == 0, "no file: no checkpoints (an old project loads)");
     var a = store.Add("wf", null, "initial", CheckpointKind.Shadow, "abc123", 3, "Baseline");
-    var b = store.Add("wf", null, "T1", CheckpointKind.Shadow, "def456", 5, "T1: password=hunter2secret done", "includes external changes");
+    var b = store.Add("wf", null, "task-1", CheckpointKind.Shadow, "def456", 5, "T1: password=hunter2secret done", "includes external changes");
     Check(a.Id == "C1" && b.Id == "C2" && store.List("wf", null).Count == 2 && store.Latest("wf", null)!.Id == "C2", "ids count up; the index round-trips");
     Check(!store.Find("wf", null, "C2")!.Summary.Contains("hunter2secret"), "texts are redacted: " + store.Find("wf", null, "C2")!.Summary);
     store.SaveCopy("wf", null, "C2", "board.json", "{\"a\":1}");
     Check(store.ReadCopy("wf", null, "C2", "board.json") == "{\"a\":1}" && store.ReadCopy("wf", null, "C2", "memory.json") is null, "the board copy round-trips; a missing copy is null");
     var threw = false; try { store.SaveCopy("wf", null, "..\\x", "board.json", "{}"); } catch (ArgumentException) { threw = true; }
     Check(threw, "a copy outside the checkpoint folder is refused");
-    for (var i = 3; i <= 9; i++) store.Add("wf", null, "T" + i, CheckpointKind.Shadow, "r" + i, 1, "s");
+    for (var i = 3; i <= 9; i++) store.Add("wf", null, "task-" + i, CheckpointKind.Shadow, "r" + i, 1, "s");
     store.SaveCopy("wf", null, "C1", "board.json", "{}");
     var removed = store.Prune("wf", null, 5);
     Check(removed.Count == 4 && store.List("wf", null).Select(c => c.Id).SequenceEqual(["C5", "C6", "C7", "C8", "C9"]) && !Directory.Exists(Path.Combine(store.CopiesFolder("wf", null), "C1")), "prune keeps the newest N and deletes the old copies");
-    Check(store.Add("wf", null, "T10", CheckpointKind.Shadow, "r", 1, "s").Id == "C10", "an id is never reused after a prune");
-    var undo = store.Add("wf", null, "T11", CheckpointKind.PreRestore, "u", 1, "before restore");
-    for (var i = 0; i < 8; i++) store.Add("wf", null, "T12", CheckpointKind.Shadow, "r", 1, "s");
+    Check(store.Add("wf", null, "task-10", CheckpointKind.Shadow, "r", 1, "s").Id == "C10", "an id is never reused after a prune");
+    var undo = store.Add("wf", null, "task-11", CheckpointKind.PreRestore, "u", 1, "before restore");
+    for (var i = 0; i < 8; i++) store.Add("wf", null, "task-12", CheckpointKind.Shadow, "r", 1, "s");
     store.Prune("wf", null, 5);
     Check(store.Find("wf", null, undo.Id) is not null, "the undo of the latest restore survives a prune");
     File.WriteAllText(store.IndexPath("wf", null), "{ not json");
     var damaged = false; try { store.List("wf", null); } catch (InvalidDataException) { damaged = true; }
-    var thrownOnAdd = false; try { store.Add("wf", null, "T1", CheckpointKind.Shadow, "x", 1, "s"); } catch (InvalidDataException) { thrownOnAdd = true; }
+    var thrownOnAdd = false; try { store.Add("wf", null, "task-1", CheckpointKind.Shadow, "x", 1, "s"); } catch (InvalidDataException) { thrownOnAdd = true; }
     Check(damaged && thrownOnAdd && File.ReadAllText(store.IndexPath("wf", null)) == "{ not json", "a damaged index is refused and never overwritten");
     File.WriteAllText(store.IndexPath("wf", null), "{\"Version\":1,\"NextNumber\":2,\"Items\":[{\"Id\":\"../x\",\"TaskId\":\"T1\",\"Kind\":0,\"Ref\":\"a\",\"At\":\"2026-01-01T00:00:00Z\",\"Files\":1,\"Summary\":\"s\"}]}");
     var badId = false; try { store.List("wf", null); } catch (InvalidDataException) { badId = true; }
@@ -181,6 +181,8 @@ Console.WriteLine("5. file snapshots (no Git)");
     Check(!File.Exists(Path.Combine(dir, "manifests", "S1.json")) && File.Exists(Path.Combine(dir, "manifests", "S2.json")) && freed > 0 && blobs() == 3, "retain keeps the chosen snapshots and the blobs they use");
 }
 
-try { Directory.Delete(temp, true); } catch (Exception) { /* the temp folder is left */ }
+var removedAll = false;
+try { CheckpointStore.DeleteFolder(temp); removedAll = !Directory.Exists(temp); } catch (Exception ex) { Console.WriteLine("  (delete: " + ex.Message + ")"); }
+Check(removedAll, "a folder holding shadow repositories (read-only Git objects) is deleted completely");
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;

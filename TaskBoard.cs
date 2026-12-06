@@ -918,7 +918,7 @@ public static class TaskStore
         lock (gate)
         {
             var folder = FolderOf(workflow);
-            if (System.IO.Directory.Exists(folder)) System.IO.Directory.Delete(folder, recursive: true);
+            CheckpointStore.DeleteFolder(folder);   // (a shadow repository inside has read-only files)
         }
     }
 

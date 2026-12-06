@@ -59,7 +59,7 @@ public partial class Home
         await InvokeAsync(StateHasChanged);
     }
 
-    private ProjectDirector NewDirector() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save, memoryStore: ProjectMemoryStore.Default);
+    private ProjectDirector NewDirector() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save, memoryStore: ProjectMemoryStore.Default, checkpointStore: CheckpointStore.Default);
 
     // The panel shows long memory texts shortened (the memory itself keeps them whole; an entry can show all of it).
     private const int MemoryExcerptChars = 400;

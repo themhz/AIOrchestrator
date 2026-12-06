@@ -28,7 +28,7 @@ using System.Text.Json;
 // are kept as the task's evidence, and each required test's result records what was reported and what was observed. Without it (manual runs)
 // nothing of this applies.
 public sealed record TaskRunOptions(ExecutionProfile Profile, IReadOnlyList<ModelOption>? Models, bool Waterfall = false, bool Contracts = false, Func<ContractKind, string?>? Schemas = null,
-                                    ProjectMemory? Memory = null)
+                                    ProjectMemory? Memory = null, Func<TaskItem, string?, CancellationToken, Task<string?>>? Checkpoint = null)
 {
     public PromptLimits Limits => ExecutionProfiles.Limits(Profile);
 }
@@ -39,7 +39,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     public const int MaxAgentRuns = 100;
 
     // Halted = the task whose Block stopped a waterfall run.
-    public sealed record Summary(int AgentRuns, int Completed, int Blocked, int Waiting, string? Stopped, string? Error, IReadOnlyList<string> Waits, string? Halted = null);
+    public sealed record Summary(int AgentRuns, int Completed, int Blocked, int Waiting, string? Stopped, string? Error, IReadOnlyList<string> Waits, string? Halted = null, string? CheckpointFailure = null);
 
     private bool Waterfall => options?.Waterfall == true;
     private bool UseContracts => options?.Contracts == true;
@@ -48,6 +48,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     private static string Refused(ContextRefusedException e) => char.ToUpperInvariant(e.Message[0]) + e.Message[1..];
     public const int MaxEvidence = 50;          // the latest observed commands kept on a task
     private AgentStepRunner? steps;
+    private string? checkpointFailure;          // why the checkpoint after an approved task could not be taken (the run then stops before the next task; see TaskRunOptions.Checkpoint)
     private readonly object noGate = new();     // (the sequential run changes the board from one place)
 
     // Why the tasks cannot be run now, or null.
@@ -99,6 +100,10 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
         .ThenByDescending(t => (int)t.Priority)
         .ThenBy(t => int.Parse(t.Id[5..]))
         .FirstOrDefault();
+
+    // The checkpoint after an approved task (project runs only): why it could not be taken, or null. Never throws; the task stays Completed.
+    private async Task<string?> TakeCheckpointAsync(TaskItem task, string? integrationCommit, CancellationToken ct) =>
+        options?.Checkpoint is { } take ? await take(task, integrationCommit, ct) : null;
 
     private sealed class Flags { public volatile bool Failed, LimitReached; public string? Error; }
 
@@ -215,6 +220,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                     if (verdict.Approve) { WriteTestResults(task, reviewed.Report!); board.Approve(task.Id); }
                     else sentBackBlocked = board.Reject(task.Id, verdict.Feedback!);
                     await Changed();
+                    if (verdict.Approve && await TakeCheckpointAsync(task, null, ct) is { } cpFailed) { checkpointFailure = cpFailed; break; }
                     if (sentBackBlocked && Waterfall) { halted = task.Id; break; }
                     continue;
                 }
@@ -233,13 +239,14 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                 if (decision!.Approved) board.Approve(task.Id);
                 else blocked = board.Reject(task.Id, decision.Feedback);
                 await Changed();
+                if (decision.Approved && await TakeCheckpointAsync(task, null, ct) is { } notTaken) { checkpointFailure = notTaken; break; }
                 if (blocked && Waterfall) { halted = task.Id; break; }
             }
         }
 
         var open = board.Tasks.Where(t => t.State is TaskState.Pending or TaskState.InProgress or TaskState.InReview).ToList();
         return new Summary(runs, board.Tasks.Count(t => t.State == TaskState.Completed) - completedBefore, board.Tasks.Count(t => t.State == TaskState.Blocked),
-            open.Count, stopped, error, [.. open.Take(10).Select(Why)], halted);
+            open.Count, stopped, error, [.. open.Take(10).Select(Why)], halted, checkpointFailure);
     }
 
     // ---- worktree isolation ----------------------------------------------------------------------------------------------------------------
@@ -248,7 +255,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     {
         var open = board.Tasks.Where(t => t.State is TaskState.Pending or TaskState.InProgress or TaskState.InReview).ToList();
         return new Summary(runs, board.Tasks.Count(t => t.State == TaskState.Completed) - completedBefore, board.Tasks.Count(t => t.State == TaskState.Blocked),
-            open.Count, stopped, error, [.. open.Take(10).Select(Why)]);
+            open.Count, stopped, error, [.. open.Take(10).Select(Why)], null, checkpointFailure);
     }
 
     private async Task<Summary> RunIsolatedAsync(int completedBefore, Func<string, NodeStatus, string?, Task> report, Func<Task> changed,
@@ -273,7 +280,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
         var inFlight = new HashSet<string>();
         var parallel = Math.Clamp(board.ParallelTasks, 1, TaskBoard.MaxParallelTasks);
 
-        bool Halt() => flags.Failed || ct.IsCancellationRequested;
+        bool Halt() => flags.Failed || ct.IsCancellationRequested || checkpointFailure is not null;
 
         // One task, from its worktree to its merge. Returns false when the whole run must stop (an agent failed).
         async Task<bool> WorkOn(TaskItem t)
@@ -313,6 +320,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                             else lock (gate) board.MarkConflict(id, conflictNote = merged.Conflicts.Count > 0
                                 ? $"Merge conflict in {string.Join(", ", merged.Conflicts.Take(8))}{(merged.Conflicts.Count > 8 ? ", …" : "")}. The branch {branch} and the worktree {path} are kept as they are: resolve it there (or merge the branch yourself), then move the task on."
                                 : $"The merge into {integrationBranch} failed: {merged.Error}");
+                            if (merged.Ok && await TakeCheckpointAsync(t, merged.Commit, ct) is { } notTaken) checkpointFailure = notTaken;   // (the integration commit is recorded as the checkpoint)
                             // the merge is a step of the execution too (history): what was merged where, or why it was not
                             recorder?.Add(new StepRecord
                             {

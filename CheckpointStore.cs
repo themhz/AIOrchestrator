@@ -34,7 +34,21 @@ public sealed partial class CheckpointStore(string root)
     private readonly object gate = new();
 
     [GeneratedRegex(@"^C\d{1,6}$")] private static partial Regex IdPattern();
-    [GeneratedRegex(@"^(initial|T\d{1,6})$")] private static partial Regex TaskPattern();
+    [GeneratedRegex(@"^(initial|task-\d{1,6})$")] private static partial Regex TaskPattern();
+
+    // Deletes a folder tree of this app even when it holds a shadow repository: Git writes its objects read-only, which a plain recursive delete refuses.
+    public static void DeleteFolder(string folder)
+    {
+        if (!Directory.Exists(folder)) return;
+        foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos().ToList())
+        {
+            if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint)) { entry.Delete(); continue; }   // a link is removed itself, its target is never entered
+            if (entry is DirectoryInfo) { DeleteFolder(entry.FullName); continue; }
+            if (entry.Attributes.HasFlag(FileAttributes.ReadOnly)) entry.Attributes &= ~FileAttributes.ReadOnly;
+            entry.Delete();
+        }
+        Directory.Delete(folder, recursive: false);
+    }
 
     public string FolderOf(string workflow)
     {
@@ -66,8 +80,8 @@ public sealed partial class CheckpointStore(string root)
     public Checkpoint? Find(string workflow, string? workspace, string id) => List(workflow, workspace).FirstOrDefault(c => c.Id == id);
     public Checkpoint? Latest(string workflow, string? workspace, Func<Checkpoint, bool>? where = null) => List(workflow, workspace).LastOrDefault(c => where?.Invoke(c) ?? true);
 
-    // Adds one checkpoint (its Id is given here) and saves. The texts are redacted and cut.
-    public Checkpoint Add(string workflow, string? workspace, string taskId, CheckpointKind kind, string reference, int files, string summary, string? note = null)
+    // Adds one checkpoint (its Id is given here) with its board and memory copies, and saves. The texts are redacted and cut.
+    public Checkpoint Add(string workflow, string? workspace, string taskId, CheckpointKind kind, string reference, int files, string summary, string? note = null, string? boardJson = null, string? memoryJson = null)
     {
         lock (gate)
         {
@@ -79,6 +93,9 @@ public sealed partial class CheckpointStore(string root)
                 Summary = Cut(Clean(Redaction.Redact(summary)), 300), Note = note is null ? null : Cut(Clean(Redaction.Redact(note)), 1000),
             };
             if (Validate(c) is { } why) throw new InvalidOperationException("The checkpoint is invalid: " + why);
+            // the copies first: a checkpoint is only in the index when its board (and memory) can be restored
+            if (boardJson is not null) SaveCopy(workflow, workspace, c.Id, "board.json", boardJson);
+            if (memoryJson is not null) SaveCopy(workflow, workspace, c.Id, "memory.json", memoryJson);
             index.Items.Add(c);
             Write(workflow, workspace, index);
             return c;
