@@ -207,11 +207,11 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             if (transient is null) { transient = new ProjectMemory(workflow, board.Workspace); transient.SyncRequirements(requirements, "user"); }
             return transient;
         }
-        // the requirements as the agents of a project read them: with their IDs (R1: ...), or as written when there are none
+        // the requirements as the planning and judging agents read them: as written, each marked with its ID in place ([R1] ...)
         string Listed()
         {
-            var ids = Known().Blueprint.Where(i => i.Kind == BlueprintKind.Requirement).ToList();
-            return ids.Count > 0 ? string.Join("\n", ids.Select(i => $"{i.Id}: {i.Text}")) : requirements;
+            var known = Known().Blueprint;
+            return known.Any(i => i.Kind == BlueprintKind.Requirement) ? RequirementText.Annotate(requirements, known) : requirements;
         }
         // The final review (contract): null = it answered (see Report); otherwise the run has ended, and this is its result.
         async Task<(ProjectResult? Ended, FinalReport? Report)> FinalReviewAsync(string prompt, string where, string doneText)

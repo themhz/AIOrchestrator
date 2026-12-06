@@ -68,5 +68,9 @@ public partial class Home
     private static string CriteriaTitle(TaskItem t) => string.Join("\n", t.AcceptanceCriteria.Select((c, i) => (i < t.CriteriaIds.Count ? t.CriteriaIds[i] + ": " : "") + c));
     private static string TestsTitle(TaskItem t) => string.Join("\n", t.Tests.Select(x => x.Id + ": " + x.Text));
     // "T1 npm test — passed (observed: exit 0)", or "(reported only)": what the Reviewer reported is never shown as evidence
+    // A task's references with what they name (the project memory's blueprint), and what a proposed plan leaves out.
+    private string RefsText(IEnumerable<string> ids) => string.Join(", ", ids.Select(id => ProjectManager.RefLabel(id, projMemory?.Blueprint ?? [])));
+    private string CoverageText(IEnumerable<TaskItem> proposed, IReadOnlyList<Deferral> deferred) =>
+        string.Join(" ", ProjectManager.Coverage(proposed, deferred, projMemory?.Blueprint ?? [], requirements));
     private static string TestLine(TaskTestResult r) => $"{r.Id} {r.Text} — {r.Reported} " + (r.ObservedExit is int exit ? $"(observed: exit {exit})" : "(reported only)");
 }

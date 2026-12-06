@@ -101,7 +101,9 @@ console.log("-- 1: a waterfall project whose agents answer their contracts stric
   const planText = await txt(".proj-plan-text");
   check("the plan shown for approval names the Architect's components", /CatalogPage/.test(planText ?? "") && /CheckoutFlow/.test(planText ?? ""), planText);
   const coverage = await txt("p.proj-coverage");
-  check("the coverage line lists the deferred requirement with its reason", /R3/.test(coverage ?? "") && /the export comes after the launch/.test(coverage ?? ""), coverage);
+  check("the coverage line lists the deferred requirement with its text and reason", /R3 \(Users export their orders\) - the export comes after the launch/.test(coverage ?? ""), coverage);
+  const refs = await txt(".proj-proposed-refs");
+  check("a proposed task names what it covers", /R1 \(Users browse the catalog\)/.test(refs ?? ""), refs);
   await click(".proj-approve-plan");
   check("the project is Completed", await waitFor(async () => (await status()) === "Completed", 240), await status());
 

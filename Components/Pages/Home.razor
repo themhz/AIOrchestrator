@@ -698,7 +698,7 @@
                                     @if (t.Description.Length > 0) { <div class="mcp-meta">@t.Description</div> }
                                     @if (t.Requirements.Count + t.Components.Count > 0 || t.Risk is not null)
                                     {
-                                        <div class="mcp-meta proj-proposed-refs">@string.Join(" · ", new[] { t.Requirements.Count > 0 ? "covers " + string.Join(", ", t.Requirements) : "", t.Components.Count > 0 ? "components " + string.Join(", ", t.Components) : "", t.Risk is null ? "" : "risk " + t.Risk }.Where(x => x.Length > 0))</div>
+                                        <div class="mcp-meta proj-proposed-refs">@string.Join(" · ", new[] { t.Requirements.Count > 0 ? "covers " + RefsText(t.Requirements) : "", t.Components.Count > 0 ? "components " + RefsText(t.Components) : "", t.Risk is null ? "" : "risk " + t.Risk }.Where(x => x.Length > 0))</div>
                                     }
                                     @if (t.AcceptanceCriteria.Count > 0)
                                     {
@@ -713,7 +713,7 @@
                         </ol>
                         @if (proposed.Any(t => t.Requirements.Count > 0) || pj.Deferred.Count > 0)
                         {
-                            <p class="hint proj-coverage">@(pj.Deferred.Count == 0 ? "Every mandatory requirement is covered by a task." : "Deferred (not built by this plan): " + string.Join("; ", pj.Deferred.Select(d => d.Requirement + " - " + d.Reason)))</p>
+                            <p class="hint proj-coverage">@CoverageText(proposed, pj.Deferred)</p>
                         }
                         <div class="task-pm-row">
                             <button class="proj-approve-plan" @onclick="ApprovePlanAsync" disabled="@(!PlanDecisionReady)">Approve plan</button>
@@ -1051,7 +1051,7 @@
                                     @if (t.Dependencies.Count > 0) { <div class="task-meta task-depends">Depends on: @string.Join(", ", t.Dependencies)</div> }
                                     @if (waiting.Count > 0) { <div class="task-meta task-waiting">Waiting for: @string.Join(", ", waiting)</div> }
                                     @if (t.AcceptanceCriteria.Count > 0) { <div class="task-meta task-criteria-count" title="@CriteriaTitle(t)">@t.AcceptanceCriteria.Count acceptance criteria@(t.CriteriaIds.Count > 0 ? " (" + string.Join(", ", t.CriteriaIds) + ")" : "")</div> }
-                                    @if (t.Requirements.Count + t.Components.Count > 0) { <div class="task-meta task-refs">Covers: @string.Join(", ", t.Requirements.Concat(t.Components))</div> }
+                                    @if (t.Requirements.Count + t.Components.Count > 0) { <div class="task-meta task-refs">Covers: @RefsText(t.Requirements.Concat(t.Components))</div> }
                                     @if (t.Tests.Count > 0 && t.TestResults.Count == 0) { <div class="task-meta task-tests" title="@TestsTitle(t)">Tests: @string.Join(", ", t.Tests.Select(x => x.Id))</div> }
                                     @foreach (var result in t.TestResults) { <div class="task-meta task-test-result">@TestLine(result)</div> }
                                     @if (t.Report is { } report) { <div class="task-meta task-report" title="@report.Summary">Developer: @report.Status</div> }

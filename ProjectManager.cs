@@ -50,14 +50,9 @@ public static class ProjectManager
                                      string? reviewerId, IEnumerable<TaskItem> existing, string? feedback = null, bool project = false, PlanContext? context = null)
     {
         var sb = new StringBuilder();
-        var reqs = context?.Blueprint.Where(i => i.Kind == BlueprintKind.Requirement).OrderBy(i => int.Parse(i.Id[1..])).ToList() ?? [];
-        // with a context, the requirements are given ONCE, with their IDs (the text they were captured from is not repeated)
-        if (reqs.Count > 0)
-        {
-            sb.Append("Requirements:");
-            foreach (var r in reqs) sb.Append($"\n- {r.Id}: {r.Text}").Append(context!.MustCover.Contains(r.Id) ? "" : " (not mandatory)");
-        }
-        else sb.Append("Requirements:\n").Append(requirements.Trim());
+        // with a context, the requirements as written, each marked with its ID in place (given once; the mandatory ones are listed below)
+        sb.Append("Requirements:\n").Append(context is not null && context.Blueprint.Any(i => i.Kind == BlueprintKind.Requirement)
+            ? RequirementText.Annotate(requirements, context.Blueprint) : requirements.Trim());
         if (!string.IsNullOrWhiteSpace(source))
         {
             var text = ExecutionStore.Clean(source.Trim())!;
@@ -75,6 +70,10 @@ public static class ProjectManager
             if (context.MustCover.Count > 0)
                 sb.Append("\n\nMandatory requirements: ").Append(string.Join(", ", context.MustCover.OrderBy(id => int.Parse(id[1..]))))
                   .Append("\nCover EACH of them: put its ID in the requirements of at least one task (a component that serves it does not count), or defer it in deferred with the reason.");
+            sb.Append("\n\nThe other fields of a task: requirements: the IDs of the requirements it builds; components: the IDs of the components it changes; " +
+                      "files: the files it should change (relative paths); tests: the exact commands that must pass for it (such as the Architect's test command), " +
+                      "each one a gate the Reviewer must report passed and the app checks against the commands it sees run - never a description; [] when none; " +
+                      "deliverables: what it produces, in a few words; risk: low, medium or high.");
         }
         sb.Append("\n\nAgents of the team (id - name - what it is for). Assign every task to one of them:");
         foreach (var (id, name, instructions) in agents)
@@ -178,6 +177,31 @@ public static class ProjectManager
     }
 
     // The mandatory requirements of the blueprint (RequirementText.IsMandatory), in ID order.
+    // For the person (the plan approval, the task card): an ID with what it names - "C1 (CatalogPage)", "R2 (Users pay)" - or the ID alone.
+    public static string RefLabel(string id, IEnumerable<BlueprintItem> blueprint)
+    {
+        if (blueprint.FirstOrDefault(i => i.Id == id) is not { } item) return id;
+        var text = item.Kind == BlueprintKind.Component ? ComponentName(item.Text) : item.Text;
+        return $"{id} ({(text.Length > 80 ? text[..80] + "…" : text)})";
+    }
+
+    // What a proposed plan leaves out, for the person who approves it: the deferred requirements (their text and the reason), and the
+    // requirements that say they are optional and that no proposed task covers - nothing is left out without the person seeing it.
+    public static IReadOnlyList<string> Coverage(IEnumerable<TaskItem> proposed, IReadOnlyList<Deferral> deferred, IReadOnlyCollection<BlueprintItem> blueprint, string requirementsText)
+    {
+        var lines = new List<string>
+        {
+            deferred.Count == 0 ? "Every mandatory requirement is covered by a task."
+                : "Deferred (not built by this plan): " + string.Join("; ", deferred.Select(d => RefLabel(d.Requirement, blueprint) + " - " + d.Reason)),
+        };
+        var headings = RequirementText.Headings(requirementsText);
+        var covered = proposed.SelectMany(t => t.Requirements).ToHashSet();
+        var optional = blueprint.Where(i => i.Kind == BlueprintKind.Requirement && RequirementText.IsOptional(i.Text, headings) && !covered.Contains(i.Id)
+                                            && deferred.All(d => d.Requirement != i.Id)).OrderBy(i => int.Parse(i.Id[1..])).ToList();
+        if (optional.Count > 0) lines.Add("Not mandatory and in no task (not built): " + string.Join("; ", optional.Select(i => RefLabel(i.Id, blueprint))));
+        return lines;
+    }
+
     public static IReadOnlySet<string> Mandatory(IReadOnlyCollection<BlueprintItem> blueprint, string requirementsText)
     {
         var headings = RequirementText.Headings(requirementsText);
@@ -354,6 +378,11 @@ public static class ProjectManager
                 else if (deferrals.All(x => x.Requirement != d.Requirement)) deferrals.Add(new Deferral { Requirement = d.Requirement!, Reason = reason });
             }
             var covered = plan.Where(p => !dropped.ContainsKey(p.Key)).SelectMany(p => p.Requirements).Select(r => r.Trim()).ToHashSet();
+            // the project keeps the earlier deferrals this plan neither covers nor defers again (see the end): together at most MaxList
+            var named = plan.SelectMany(p => p.Requirements).Select(r => r.Trim()).ToHashSet();
+            var stillDeferred = board.Project.Deferred.Count(d => !named.Contains(d.Requirement) && deferrals.All(x => x.Requirement != d.Requirement));
+            if (stillDeferred + deferrals.Count > Contracts.MaxList)
+                Err($"deferred: with the {stillDeferred} earlier deferral(s) the project would have more than {Contracts.MaxList}: cover some of them with tasks.");
             foreach (var id in context.MustCover.OrderBy(id => id.Length).ThenBy(id => id, StringComparer.Ordinal))
                 if (!covered.Contains(id) && deferrals.All(d => d.Requirement != id))
                 {
@@ -454,8 +483,10 @@ public static class ProjectManager
         if (p.Files.Count > Contracts.MaxTaskList) return $"files: at most {Contracts.MaxTaskList}.";
         foreach (var f in p.Files) if (Contracts.PathProblem(f.Trim()) is { } bad) return $"files: '{(f.Length > 60 ? f[..60] : f)}' {bad}";
         if (p.Tests.Count > Contracts.MaxTaskList) return $"tests: at most {Contracts.MaxTaskList} required tests.";
-        if (p.Tests.Any(t => t.Trim().Length > Contracts.MaxName)) return $"tests: a test is longer than {Contracts.MaxName} characters.";
-        if (p.Deliverables.Count > Contracts.MaxTaskList || p.Deliverables.Any(d => d.Trim().Length > Contracts.MaxName)) return $"deliverables: at most {Contracts.MaxTaskList}, each at most {Contracts.MaxName} characters.";
+        // (measured as stored: cleaned, so a redacted credential counts with its replacement)
+        static int Stored(string text) => (ExecutionStore.Clean(text.Trim()) ?? "").Length;
+        if (p.Tests.Any(t => Stored(t) > Contracts.MaxName)) return $"tests: a test is longer than {Contracts.MaxName} characters.";
+        if (p.Deliverables.Count > Contracts.MaxTaskList || p.Deliverables.Any(d => Stored(d) > Contracts.MaxName)) return $"deliverables: at most {Contracts.MaxTaskList}, each at most {Contracts.MaxName} characters.";
         if (p.Risk.Trim().Length > 0 && !Risks.Contains(p.Risk.Trim().ToLowerInvariant())) return $"unknown risk '{(p.Risk.Length > 20 ? p.Risk[..20] : p.Risk)}' (low, medium or high).";
         return null;
     }

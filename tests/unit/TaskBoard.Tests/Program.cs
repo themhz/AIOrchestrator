@@ -323,6 +323,50 @@ try
         proposal.RejectPlan("no");
         Check(proposal.Project.Deferred.Count == 0, "a rejected plan's deferrals go with it");
     }
+
+    Console.WriteLine("12. every contract answer the app accepts reloads; a task started over drops the evidence of its earlier attempt");
+    {
+        string Dev(string summary, string[]? decisions = null, string[]? openIssues = null) => JsonSerializer.Serialize(new { status = "done", summary, filesChanged = Array.Empty<string>(),
+            commands = Array.Empty<object>(), decisions = decisions ?? [], limitations = Array.Empty<string>(), openIssues = openIssues ?? [], notesForNext = "" }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });   // UTF-8 as Codex writes it
+        bool Reloads(DeveloperReport r) { var b = new TaskBoard("wf", WsA); var t = Add(b, In("one")); t.Report = r; return Throws(() => TaskBoard.Parse(b.ToJson(), "wf", WsA)) is null; }
+        var greek = string.Concat(Enumerable.Repeat("Ελληνικό κείμενο ", 60))[..900];
+        foreach (var (what, answer, mustAccept) in new (string, string, bool)[]
+        {
+            ("a summary near its limit with a secret in it", Dev(new string('a', 3985) + " token=abcd"), false),
+            ("an open issue near its limit with a secret in it", Dev("ok", openIssues: [new string('b', 985) + " password: abcd"]), false),
+            ("a long Greek report (48 decisions of 900 characters)", Dev("έγινε", decisions: [.. Enumerable.Repeat(greek, 48)]), true),
+        })
+        {
+            var (report, error) = Contracts.ParseDeveloper(answer);
+            Check(report is null ? !mustAccept : Reloads(report), $"{what}: refused as a mismatch, or stored so that the board reloads (accepted {report is not null}; {error})");
+        }
+
+        var b2 = new TaskBoard("wf", WsA);
+        var t2 = Add(b2, In("rework"));
+        t2.Evidence = [new CommandEvidence { Command = "npm test", ExitCode = 0, Role = "implement", Round = 0, At = DateTime.UtcNow }];
+        t2.TestResults = [new TaskTestResult { Id = "T1", Text = "npm test", Reported = "passed", ObservedCommand = "npm test", ObservedExit = 0 }];
+        b2.SetState(t2.Id, TaskState.Blocked);
+        Check(b2.SetState(t2.Id, TaskState.Pending) is null && t2.Evidence.Count == 0 && t2.TestResults.Count == 0,
+              "moved back to Pending by the person: the earlier attempt's evidence and test results are gone (its round 0 is not the new round 0)");
+        t2.Evidence = [new CommandEvidence { Command = "npm test", ExitCode = 0, Role = "implement", Round = 0, At = DateTime.UtcNow }];
+        b2.SetState(t2.Id, TaskState.Blocked);
+        Check(b2.Update(t2.Id, In("rework", state: TaskState.Pending), null) is null && t2.Evidence.Count == 0, "... also when it is edited back to Pending");
+    }
+
+    Console.WriteLine("13. a board too large for its loader is never written: the save is refused and the last saved board stays loadable");
+    {
+        var big = TaskStore.Load("big", WsA);
+        Add(big, In("small"));
+        TaskStore.Save(big);
+        for (var n = 0; n < 3; n++)
+        {
+            var t = Add(big, In("heavy " + n));
+            t.Evidence = [.. Enumerable.Range(0, TaskBoard.MaxEvidence).Select(i => new CommandEvidence { Command = $"npm test {i} " + new string('x', 3900), ExitCode = 0, Role = "implement", At = DateTime.UtcNow })];
+        }
+        var refused = Throws(() => TaskStore.Save(big));
+        Check(refused is IOException && refused.Message.Contains("too large") && refused.Message.Contains("not saved"), "the save is refused with a clear message: " + refused?.Message);
+        Check(Throws(() => TaskStore.Load("big", WsA)) is null && TaskStore.Load("big", WsA).Count == 1, "the board saved before is still there and loads");
+    }
 }
 finally
 {

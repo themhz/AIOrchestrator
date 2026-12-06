@@ -414,7 +414,7 @@ try
         var prompt = calls.First(c => c.Agent == "Architect").Prompt;
         var m = store.Load("flow", folder);
         var expected = Contracts.Render(Contracts.ParseArchitect(Json(ArchJson("Cart1")), new HashSet<string> { "R1", "R2" }).Value!);
-        Check(prompt.Contains("R1: Build the shop") && prompt.Contains("R2: Pay by card") && prompt.Contains("the fields summary, components"), "the Architect gets the requirements with their IDs, and its contract");
+        Check(prompt.Contains("[R1] Build the shop") && prompt.Contains("[R2] Pay by card") && prompt.Contains("the fields summary, components"), "the Architect gets the requirements with their IDs, and its contract");
         Check(r.Status == ProjectStatus.AwaitingApproval && board.Project.Plan == expected && board.Project.Plan!.Contains("Cart1: holds items (requirements: R1)"), "the plan is the contract's rendering");
         Check(m.Revisions.Count(x => x.Reason == ProjectMemory.ArchitectReason) == 1 && m.Blueprint.FirstOrDefault(i => i.Id == "C1") is { Text: "Cart1: holds items", Status: MemoryStatus.Proposed, Refs: ["R1"] }
               && m.Blueprint.FirstOrDefault(i => i.Id == "K1") is { Essential: true, Status: MemoryStatus.Proposed }, "one Architect plan revision: its items are Proposed");

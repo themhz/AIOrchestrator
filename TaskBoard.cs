@@ -258,7 +258,7 @@ public sealed class TaskBoard
         // an unchanged criterion keeps its ID (the first unused one with the same text); a new or changed one gets the next ID
         var free = Enumerable.Range(0, Math.Min(oldCriteria.Count, oldIds.Count)).ToList();
         task.CriteriaIds = [.. task.AcceptanceCriteria.Select(c => free.FirstOrDefault(i => oldCriteria[i] == c, -1) is var i and >= 0 && free.Remove(i) ? oldIds[i] : $"AC{task.NextCheck++}")];
-        if (restarted) (task.Rounds, task.Note, task.Integration) = (0, null, TaskIntegration.None);
+        if (restarted) StartOver(task);
         task.UpdatedAt = DateTime.UtcNow;
         return null;
     }
@@ -272,10 +272,15 @@ public sealed class TaskBoard
         if (task.State != state)
         {
             (task.State, task.UpdatedAt) = (state, DateTime.UtcNow);
-            if (state == TaskState.Pending) (task.Rounds, task.Note, task.Integration) = (0, null, TaskIntegration.None); // started over by the user
+            if (state == TaskState.Pending) StartOver(task); // started over by the user
         }
         return null;
     }
+
+    // A task the person moves back to Pending starts over: a new round 0, so the evidence and test results of the earlier attempt go
+    // (otherwise its observed commands would count as the new round's).
+    private static void StartOver(TaskItem task) =>
+        (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults) = (0, null, TaskIntegration.None, [], []);
 
     private const string ProposedByHand = "Only a project's plan proposes tasks.", AwaitsApproval = "It is part of a plan that waits for your approval in Project.";
 
@@ -600,7 +605,7 @@ public sealed class TaskBoard
         if (t.Evidence.Count > MaxEvidence || t.Evidence.Any(e => e is null || e.Command is null || e.Command.Length > 4000 || e.Role is null || e.Role.Length > 20 || e.Round is < 0 or > 1000)) return "evidence";
         if (t.TestResults.Count > Contracts.MaxTaskList || t.TestResults.Any(r => r is null || r.Id is null || !TestId.IsMatch(r.Id) || r.Text is null || r.Text.Length > Contracts.MaxName
             || !Outcomes.Contains(r.Reported) || (r.ObservedCommand?.Length ?? 0) > 4000)) return "test results";
-        if (t.Report is not null && Contracts.CheckShape(ContractKind.Developer, Contracts.ToJson(t.Report)) is not null) return "report";
+        if (t.Report is not null && Contracts.CheckStored(t.Report) is not null) return "report";
         return null;
     }
 
@@ -829,14 +834,19 @@ public static class TaskStore
         }
     }
 
-    // Saves the whole board atomically (a failed save never leaves half a file).
+    // Saves the whole board atomically (a failed save never leaves half a file). A board larger than Load accepts is never written: the save is
+    // refused (IOException) and the board saved before stays as it was - a project run stops there with this message.
     public static void Save(TaskBoard board)
     {
         lock (gate)
         {
             var path = PathOf(board.Workflow, board.Workspace);
+            var json = board.ToJson();
+            var bytes = System.Text.Encoding.UTF8.GetByteCount(json);
+            if (bytes > MaxFileBytes)
+                throw new IOException($"The task board is too large to save ({bytes:N0} bytes, at most {MaxFileBytes:N0}): it was not saved, and the board saved before is kept. Delete finished tasks to make room.");
             System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            AtomicFile.WriteAllText(path, board.ToJson());
+            AtomicFile.WriteAllText(path, json);
         }
     }
 

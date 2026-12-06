@@ -631,8 +631,15 @@ public static class TaskPrompts
                 sb.Append("\nRequired tests the app observed being run in this round (command → exit code; the latest counts):\n");
                 foreach (var e in seen) sb.Append($"- {e.Command} → exit {e.ExitCode}\n");
             }
-            sb.Append("\nCheck the work against every acceptance criterion").Append(task.Tests.Count > 0 ? " and run the required tests" : "")
-              .Append(". Report EVERY criterion and EVERY required test by its ID. Approve only when every criterion is met and every required test passed; otherwise list what must be fixed.");
+            // no redundant test runs: a required test the app saw pass (its latest run) in this round is not run again
+            var round = task.Evidence.Where(e => e.Round == task.Rounds).ToList();
+            var passed = task.Tests.Where(t => Contracts.LatestFor(t, round) is { ExitCode: 0 }).Select(t => t.Id).ToList();
+            var toRun = task.Tests.Select(t => t.Id).Except(passed).ToList();
+            sb.Append("\nCheck the work against every acceptance criterion");
+            if (toRun.Count > 0) sb.Append(" and run the required tests ").Append(string.Join(", ", toRun));
+            if (passed.Count > 0) sb.Append(passed.Count == 1 ? $". {passed[0]} was observed passing in this round: do not run it again"
+                                                              : $". {string.Join(", ", passed)} were observed passing in this round: do not run them again");
+            sb.Append(". Report EVERY criterion and EVERY required test by its ID. Approve only when every criterion is met and every required test passed; otherwise list what must be fixed.");
         }
         else sb.Append("\nCheck the work against every acceptance criterion. Answer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what must be fixed (required when not approved)\"}");
         if (limits is not null) sb.Append($" Keep the feedback short and concrete: at most {limits.SummaryWords} words.");

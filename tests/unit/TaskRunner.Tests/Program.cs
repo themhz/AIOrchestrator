@@ -459,6 +459,25 @@ Console.WriteLine("12. the Project Manager covers every mandatory requirement, o
           && !ApplyC(b3, PC([TC("a", "Login", ["R1"]), .. Covered()], [new { requirement = "R9", reason = "no" }])).Ok && b3.Count == 0 && b3.Project.Deferred.Count == 0,
           "a deferral without a reason, or of a requirement that does not exist, is refused");
 
+    Console.WriteLine("    what a plan leaves on the board always reloads");
+    {
+        var secret = new string('t', 286) + " token=abcd";   // 297 characters as written, longer once the token is redacted
+        var withDeliverable = JsonSerializer.Serialize(new { tasks = new object[] { new { key = "a", title = "Login", description = "d", priority = "Medium", complexity = "normal", acceptanceCriteria = new[] { "it works" },
+            dependsOn = Array.Empty<string>(), agent = "agent-2", requirements = new[] { "R1" }, components = Array.Empty<string>(), files = Array.Empty<string>(), tests = Array.Empty<string>(), risk = "low",
+            deliverables = new[] { secret } } }.Concat(Covered()).ToArray(), deferred = Array.Empty<object>() });
+        foreach (var (what, json) in new[] { ("a required test", PC([TC("a", "Login", ["R1"], tests: [secret]), .. Covered()])), ("a deliverable", withDeliverable) })
+        {
+            var b = NewBoard();
+            var o = ApplyC(b, json);
+            Check(Throws(() => TaskBoard.Parse(b.ToJson(), "wf", null)) is null, $"{what} near its limit with a secret in it: the board reloads (applied {o.Ok}: {string.Join(" ", o.Errors)})");
+        }
+        var full = NewBoard();
+        full.Project.Deferred = [.. Enumerable.Range(10, Contracts.MaxList).Select(i => new Deferral { Requirement = "R" + i, Reason = "later" })];
+        var om = ApplyC(full, PC([TC("a", "Login", ["R1"]), TC("c", "Logout", ["R3"])], [new { requirement = "R2", reason = "later release" }]));
+        Check(Throws(() => TaskBoard.Parse(full.ToJson(), "wf", null)) is null && !om.Ok && om.Errors.Any(e => e.Contains("deferr")),
+              $"a plan whose deferrals would exceed {Contracts.MaxList} with the earlier ones is refused, and the board reloads: " + string.Join(" ", om.Errors));
+    }
+
     Console.WriteLine("    mandatory requirements");
     var text = "# Shop\nFeatures:\n- Users can log in\n- Dark mode (optional)\n- Export, if time permits";
     var memory = new ProjectMemory("wf", null);
@@ -466,12 +485,59 @@ Console.WriteLine("12. the Project Manager covers every mandatory requirement, o
     Check(ProjectManager.Mandatory(memory.Blueprint, text).SequenceEqual(["R3"]) && RequirementText.IsMandatory("Users can log in", RequirementText.Headings(text)) && !RequirementText.IsMandatory("Shop", RequirementText.Headings(text)),
           "a heading, a line ending with ':' and an optional item are not mandatory; 'Users can log in' is: " + string.Join(",", ProjectManager.Mandatory(memory.Blueprint, text)));
 
+    Console.WriteLine("    what the person sees of the plan's coverage");
+    {
+        var shopText = "# Shop\nFeatures:\n- Users can log in\n- Users pay\n- Dark mode (optional)\n- The user can add an optional note to each order";
+        var shop = new ProjectMemory("wf", null);
+        shop.SyncRequirements(shopText, "user");
+        string Id(string t) => shop.Blueprint.First(i => i.Text == t).Id;
+        var bp = shop.Blueprint.Append(new BlueprintItem { Id = "C1", Kind = BlueprintKind.Component, Text = "CatalogPage: lists the products", Status = MemoryStatus.Proposed }).ToList();
+        var planned = new[] { new TaskItem { Id = "task-1", Title = "Login", Requirements = [Id("Users can log in")], Components = ["C1"] } };
+        var lines = ProjectManager.Coverage(planned, [new Deferral { Requirement = Id("Users pay"), Reason = "after launch" }], bp, shopText);
+        Check(lines.Any(l => l.Contains($"{Id("Users pay")} (Users pay) - after launch")), "a deferral shows the requirement's text and the reason: " + string.Join(" | ", lines));
+        Check(lines.Any(l => l.StartsWith("Not mandatory") && l.Contains("Dark mode (optional)") && l.Contains("optional note")) && !lines.Any(l => l.Contains("Features:") || l.Contains("(Shop)")),
+              "the optional requirements no task covers are listed (headings and list labels are not): " + string.Join(" | ", lines));
+        Check(ProjectManager.RefLabel("C1", bp) == "C1 (CatalogPage)" && ProjectManager.RefLabel("C9", bp) == "C9" && ProjectManager.RefLabel(Id("Users pay"), bp) == $"{Id("Users pay")} (Users pay)",
+              "a reference is shown with what it names");
+    }
+
+    Console.WriteLine("    the planning prompts read the requirements as written, with their IDs in place");
+    {
+        var written = "# Login page\n- Password: minimum 8 characters\n- Must be responsive\n\n# Dashboard\n- Shows totals\n- Must be responsive";
+        var mem = new ProjectMemory("wf", null);
+        mem.SyncRequirements(written, "user");
+        var grown = written.Replace("- Must be responsive\n\n# Dashboard", "- Must be responsive\n- Remember me\n\n# Dashboard");
+        mem.SyncRequirements(grown, "user");
+        var shown = RequirementText.Annotate(grown, mem.Blueprint);
+        var responsive = System.Text.RegularExpressions.Regex.Matches(shown, @"\[(R\d+)\] Must be responsive").Select(m => m.Groups[1].Value).ToList();
+        Check(shown.Contains("] Password: minimum 8 characters") && !shown.Contains("[redacted]"), "the text is not redacted for the planning agents (as before the contracts): " + shown);
+        Check(shown.IndexOf("Remember me") < shown.IndexOf("Dashboard") && System.Text.RegularExpressions.Regex.IsMatch(shown, @"- \[R\d+\] Remember me"), "a requirement added later stays under its heading, with its ID: " + shown);
+        Check(responsive.Count == 2 && responsive.Distinct().Count() == 1, "a repeated requirement is shown in each place, with its one ID: " + shown);
+        Check(RequirementText.Annotate("- Users log in", [new BlueprintItem { Id = "R1", Kind = BlueprintKind.Requirement, Text = "Users log in" }, new BlueprintItem { Id = "R2", Kind = BlueprintKind.Requirement, Text = "Users pay" }])
+              is var gone && gone.Contains("- [R1] Users log in") && gone.Contains("[R2] Users pay"), "a recorded requirement the text no longer holds is listed after it");
+        var planPrompt = ProjectManager.BuildPrompt(grown, "Architect", "PLAN", [("agent-2", "Dev", "builds")], "agent-3", [], context: new PlanContext(mem.Blueprint, new HashSet<string>()));
+        Check(planPrompt.Contains("] Password: minimum 8 characters") && planPrompt.IndexOf("Remember me") < planPrompt.IndexOf("Dashboard"), "the Project Manager's prompt carries that text");
+    }
+
     Console.WriteLine("    a corrective plan covers what the final review found");
     var fix = new PlanContext(blueprint, new HashSet<string> { "R2" });
     Check(ApplyC(NewBoard(), PC([TC("f", "Fix payments", ["R2"])]), fix).Ok && !ApplyC(NewBoard(), PC([TC("f", "Fix login", ["R1"])]), fix).Ok, "a corrective plan must cover the requirements the final review named");
 
     var prompt = ProjectManager.BuildPrompt("Users log in", "Architect", "PLAN", [("agent-2", "Dev", "builds")], "agent-3", [], context: ctx);
-    Check(prompt.Contains("R1: Users log in") && prompt.Contains("C1: Payments") && !prompt.Contains("charges cards") && prompt.Contains("Mandatory requirements: R1, R2, R3"), "the prompt lists the requirements and components (by name: the plan describes them) with their IDs, and the mandatory ones");
+    Check(prompt.Contains("[R1] Users log in") && prompt.Contains("[R2] Users pay") && prompt.Contains("C1: Payments") && !prompt.Contains("charges cards") && prompt.Contains("Mandatory requirements: R1, R2, R3"), "the prompt lists the requirements and components (by name: the plan describes them) with their IDs, and the mandatory ones");
+
+    Check(prompt.Contains("tests: the exact commands that must pass") && prompt.Contains("never a description") && prompt.Contains("risk: low, medium or high")
+          && !ProjectManager.BuildPrompt("Users log in", "Architect", "PLAN", [("agent-2", "Dev", "builds")], "agent-3", []).Contains("tests: the exact commands"),
+          "with a context the prompt says what tests, files, deliverables and risk mean (a test is a command, a hard gate); a manual plan's prompt is unchanged");
+
+    Console.WriteLine("    the review prompt asks for no redundant test runs");
+    TaskItem Reviewed(params CommandEvidence[] evidence) => new() { Id = "task-1", Title = "Pay", AcceptanceCriteria = ["it works"], CriteriaIds = ["AC1"],
+        Tests = [new TaskCheck { Id = "T1", Text = "npm test" }, new TaskCheck { Id = "T2", Text = "npm run lint" }], Evidence = [.. evidence] };
+    var observedPass = TaskPrompts.Review("R", Reviewed(new CommandEvidence { Command = "npm test", ExitCode = 0, Role = "implement", Round = 0, At = DateTime.UtcNow }), "Dev", contract: true);
+    Check(observedPass.Contains("T1 was observed passing in this round: do not run it again") && observedPass.Contains("run the required tests T2") && !observedPass.Contains("run the required tests T1"),
+          "a required test observed passing in the round is not to be run again; only the others are: " + observedPass[observedPass.IndexOf("Check the work")..]);
+    var nothingSeen = TaskPrompts.Review("R", Reviewed(new CommandEvidence { Command = "npm test", ExitCode = 1, Role = "implement", Round = 0, At = DateTime.UtcNow }), "Dev", contract: true);
+    Check(nothingSeen.Contains("run the required tests T1, T2") && !nothingSeen.Contains("do not run"), "a test observed failing, or not observed, is to be run");
 
     Console.WriteLine("    RunPlanAsync with a context: one correction, then a clear error");
     var steps = new AgentStepRunner(new StepCallbacks(), null, null, null);

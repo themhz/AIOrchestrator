@@ -131,17 +131,19 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   as Proposed. The memory is saved with every save of the board, and no phase starts before it is saved: if it cannot be written
   (a full disk, a locked file) the project stops before its next step and Continue picks it up. The Project panel shows both under **Blueprint
   and memory** (read-only, also while the project runs). A damaged memory file is never overwritten: the project waits until it is fixed or
-  deleted. Prompts take only the requirements with their IDs from it; the memory itself is never sent to an agent.
+  deleted. The Architect, the Project Manager and the final review read the Requirements as written, each marked with its ID ([R1] …);
+  the memory itself is never sent to an agent.
 - **Agent contracts** (both modes): the Architect, the Project Manager, every Developer and the Reviewer answer with a JSON contract that the
   app validates strictly. Codex gets its schema (`--output-schema`); without a usable schema file the prompt carries a compact template
   and the validation is just as strict. The Architect's contract (components, interfaces, data model, decisions, constraints, build and test
   commands) is the plan you approve. The Project Manager must cover every mandatory requirement (R1, R2 …) with a task or defer it with a
-  reason, shown under the plan; a component that names a requirement covers nothing by itself. Acceptance criteria and required tests keep
+  reason, shown under the plan with its text (so are the optional requirements no task covers); a component that names a requirement
+  covers nothing by itself. Acceptance criteria and required tests keep
   stable IDs (AC1 …, T1 …). A Developer reports *done* or *blocked*; the Reviewer reports every criterion and every required test. A task
   completes only on a valid, consistent approval - every criterion met, every required test passed and none observed failing - also in
   Economy mode. The commands the app saw Codex run, with their exit codes, are kept as the task's evidence, apart from what the agents
-  report: the card shows each test as "passed (observed: exit 0)" or "(reported only)", never a report as an observation, and no test is
-  run again for it. An answer that does not match gets ONE correction run with all the errors (for a Developer a read-only reformat of its
+  report: the card shows each test as "passed (observed: exit 0)" or "(reported only)", never a report as an observation, and the
+  Reviewer is told not to run again a required test the app saw pass in the round. An answer that does not match gets ONE correction run with all the errors (for a Developer a read-only reformat of its
   whole answer that may invent nothing and does no work); after that the step fails clearly: a contradictory approval sends the task back,
   an invalid one blocks it. Manual task runs (Run tasks) are unchanged.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**

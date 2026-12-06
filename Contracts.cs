@@ -164,11 +164,20 @@ public static partial class Contracts
         return null;
     }
 
-    private static bool Read(ContractKind kind, string answer, out JsonDocument? doc, out string? error)
+    // A Developer report as the board stores it (redacted, re-serialised): the same shape and limits, without the cap on an answer's size,
+    // which a re-serialised text may pass (non-ASCII characters are written as \uXXXX).
+    public static string? CheckStored(DeveloperReport report)
+    {
+        if (!Read(ContractKind.Developer, ToJson(report), out var doc, out var error, capped: false)) return error;
+        doc!.Dispose();
+        return null;
+    }
+
+    private static bool Read(ContractKind kind, string answer, out JsonDocument? doc, out string? error, bool capped = true)
     {
         doc = null;
         error = null;
-        if (answer.Length > MaxAnswerChars) { error = $"the answer is longer than {MaxAnswerChars:N0} characters."; return false; }
+        if (capped && answer.Length > MaxAnswerChars) { error = $"the answer is longer than {MaxAnswerChars:N0} characters."; return false; }
         var start = answer.IndexOf('{');
         var end = answer.LastIndexOf('}');
         if (start < 0 || end <= start) { error = "the answer contains no JSON object."; return false; }
@@ -195,7 +204,10 @@ public static partial class Contracts
             case Str s:
                 if (e.ValueKind != JsonValueKind.String) { errors.Add($"{where}: must be a text."); return; }
                 var text = e.GetString()!;
+                // the limit holds for the text as it is stored: redacted (a credential becomes [redacted], which can be longer)
                 if (text.Length > s.Max) errors.Add($"{where}: longer than {s.Max} characters (it is never cut: shorten it).");
+                else if (s.Enum.Length == 0 && Redaction.Redact(text).Trim().Length > s.Max)
+                    errors.Add($"{where}: longer than {s.Max} characters once the credentials in it are redacted (it is never cut: shorten it).");
                 else if (s.Enum.Length > 0 && !s.Enum.Contains(text)) errors.Add($"{where}: must be one of {string.Join(", ", s.Enum)}, not '{Short(text)}'.");
                 return;
             case Bool:
