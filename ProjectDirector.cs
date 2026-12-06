@@ -30,6 +30,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     public TimeSpan MemoryRetryDelay { get; init; } = TimeSpan.FromMilliseconds(250);  // waited after the 1st failed try, twice that after the 2nd
     public Action? MemorySaved { get; set; }                                           // after every save of the memory (the page shows it again)
     public const int PromptPlanChars = 30_000;                                         // the most of the plan a prompt ever gets (the board keeps all of it)
+    public Func<ContractKind, string?>? Schemas { get; init; }                         // where a contract's schema file is (default SchemaFiles.PathOf; see ContractStep)
 
     public WorktreeManager Manager { get; } = new(workspace, workflow);
 
@@ -194,6 +195,14 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 catch (OperationCanceledException) { return await End(ProjectStatus.Stopped, "Stopped by the user."); }
             }
         }
+        // The requirements with their IDs: the project memory's, or - when no memory is kept - the same deterministic capture, not saved.
+        ProjectMemory? transient = null;
+        ProjectMemory Known()
+        {
+            lock (memoryGate) if (memory is not null) return memory;
+            if (transient is null) { transient = new ProjectMemory(workflow, board.Workspace); transient.SyncRequirements(requirements, "user"); }
+            return transient;
+        }
         if (await MemoryReady() is { } notReady) return notReady;
         var devs = p.DeveloperIds.Select(id => (id, agents[id].Name, agents[id].Instructions)).ToList();
         var devSet = p.DeveloperIds.ToHashSet();
@@ -213,15 +222,30 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     {
                         var id = p.ArchitectId!;
                         var architect = ExecutionProfiles.ForRole(agents[id].AsReadOnly(), profile, "architect", models);
-                        var prompt = ArchitectPrompt(requirements, devs.Select(d => d.Name), limits.PlanWords, board.EffectiveMode, p.RejectedPlan, p.PlanFeedback, limits.PlanChars);
-                        var (plan, error, cancelled) = await steps.RunAsync(id, architect, prompt, new StepInfo(null, "architect"), workspace, id, ct);
-                        if (cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
-                        if (error is not null) return await End(ProjectStatus.Failed, $"The Architect failed: {error}");
-                        if (string.IsNullOrWhiteSpace(plan)) return await End(ProjectStatus.Failed, "The Architect returned no plan.");
-                        // the whole plan is kept (on the board and in the memory); the prompts get the profile's part of it
-                        var whole = Redaction.Redact(plan.Trim());
-                        if (whole.Length > TaskBoard.MaxPlanText) return await End(ProjectStatus.Failed, $"The Architect's plan is longer than {TaskBoard.MaxPlanText:N0} characters: it is never cut. Ask for a shorter plan (fewer words) and start again.");
-                        p.Plan = whole;
+                        // the requirements with their IDs (R1: ...), which the contract's components and decisions refer to
+                        var known = Known();
+                        var ids = known.Blueprint.Where(i => i.Kind == BlueprintKind.Requirement).ToList();
+                        var listed = ids.Count > 0 ? string.Join("\n", ids.Select(i => $"{i.Id}: {i.Text}")) : requirements;
+                        var prompt = ArchitectPrompt(listed, devs.Select(d => d.Name), limits.PlanWords, board.EffectiveMode, p.RejectedPlan, p.PlanFeedback, limits.PlanChars);
+                        if (ids.Count > 0) prompt += "\n\nRefer to the requirements by their IDs (R1, R2, ...) in the components and decisions.";
+                        var idSet = ids.Select(i => i.Id).ToHashSet();
+                        var spec = new ContractSpec<ArchitectContract>(ContractKind.Architect, (answer, _) =>
+                        {
+                            var (contract, problem) = Contracts.ParseArchitect(answer, idSet);
+                            if (contract is null) return (null, problem);
+                            if (known.CheckArchitecture(contract) is { } refused) return (null, refused);
+                            // the whole plan is kept (on the board and in the memory): never cut
+                            if (Contracts.Render(contract).Length > TaskBoard.MaxPlanText || Contracts.ToJson(contract).Length > TaskBoard.MaxPlanText)
+                                return (null, $"the plan is longer than {TaskBoard.MaxPlanText:N0} characters (it is never cut): make it shorter.");
+                            return (contract, null);
+                        });
+                        var run = await ContractStep.RunAsync(steps, id, architect, spec, prompt, new StepInfo(null, "architect"), workspace, id, ct, Schemas);
+                        if (run.Cancelled) return await End(ProjectStatus.Stopped, "Stopped by the user.");
+                        if (run.Error is not null) return await End(ProjectStatus.Failed, $"The Architect failed: {run.Error}");
+                        if (run.Value is null) return await End(ProjectStatus.Failed, $"The Architect's answer did not match its contract twice: {run.Mismatch}");
+                        // the board keeps the contract and its rendering (the plan the person approves and the Project Manager reads); the memory
+                        // records the contract as the blueprint's Proposed items with the plan (see ProjectMemory.Observe)
+                        (p.Architecture, p.Plan) = (Contracts.ToJson(run.Value), Contracts.Render(run.Value));
                     }
                     p.Phase = ProjectPhase.Planning;
                     await Save();

@@ -122,10 +122,13 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   The **Blueprint** is versioned: every change is a numbered revision that is never rewritten. The requirements are read from the Requirements text,
   one per bullet, paragraph or heading, and keep stable IDs (R1, R2 …) across reordering and clear edits; an edit that could match more than one
   requirement, or shares only boilerplate words, gets a new ID instead of a guessed one. Extracted requirements are *Assumed* until they are
-  confirmed, and the original text is kept with each revision. The **memory** records what the board shows: the whole plan (Proposed, then Verified
-  once you approve it, Outdated when it is rejected or replaced), completed tasks, blocked tasks and final-review problems, and the project's
-  completion. Nothing in it is ever cut. Only these facts can be *Verified*: a hand-edited memory file is redacted again and its other "Verified"
-  claims are read as Assumed. The memory is saved with every save of the board, and no phase starts before it is saved: if it cannot be written
+  confirmed, and the original text is kept with each revision. The Architect's components, interfaces, data model, decisions and
+  constraints become blueprint items too: *Proposed* with its plan, *Approved* when you approve the plan, removed when it is rejected. The
+  **memory** records what the board shows: the whole plan (Proposed, then Approved once you approve it, Outdated when it is rejected or
+  replaced), completed tasks, blocked tasks, final-review problems (Assumed: an agent's claim) and the project's completion. Nothing in it is
+  ever cut. An approval is never a verification: only what the app observes itself (completed and blocked tasks, the completion) is *Verified*;
+  a hand-edited memory file is redacted again, its other "Verified" claims are read as Assumed and an "Approved" item without your approval
+  as Proposed. The memory is saved with every save of the board, and no phase starts before it is saved: if it cannot be written
   (a full disk, a locked file) the project stops before its next step and Continue picks it up. The Project panel shows both under **Blueprint
   and memory** (read-only, also while the project runs). A damaged memory file is never overwritten: the project waits until it is fixed or
   deleted. No prompt uses it yet, so token use is unchanged.

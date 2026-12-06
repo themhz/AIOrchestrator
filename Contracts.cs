@@ -421,6 +421,10 @@ public static partial class Contracts
         }
     }
 
+    // The validated contract as the board stores it (ProjectInfo.Architecture): the contract's own JSON, read back with ParseArchitect.
+    private static readonly JsonSerializerOptions ContractJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    public static string ToJson(ArchitectContract c) => JsonSerializer.Serialize(c, ContractJson);
+
     // ---- renderings: what the board shows and later prompts quote (deterministic: the same contract, the same text) ------------------------
 
     public static string Render(ArchitectContract c)

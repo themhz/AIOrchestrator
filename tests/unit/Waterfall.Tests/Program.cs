@@ -5,6 +5,7 @@
 using System.Text.Json;
 
 const string NL = "\n";
+Environment.SetEnvironmentVariable("AIORCHESTRATOR_TASKS", Path.Combine(Path.GetTempPath(), "aio-waterfall-" + Guid.NewGuid().ToString("N")[..8], "tasks"));   // the app's data (the contracts' schema files) goes to a temp folder: a test never touches the real one
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
 
@@ -25,7 +26,7 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
 // The team: the Architect answers "PLAN #n", the Developer writes task-N.txt into the folder it runs in, the Reviewer answers with <review> (task reviews) or
 // <final> (the final review). The Project Manager answers with <pm>.
 (ProjectDirector Dir, TaskBoard Board, string Folder) Team(Func<string, string>? review = null, Func<string, string>? final = null, Func<string, string>? pm = null, TaskBoard? board = null, string? folder = null,
-                                                       ProjectMemoryStore? memory = null, string requirements = "Build the shop", Func<int, string>? plan = null)
+                                                       ProjectMemoryStore? memory = null, string requirements = "Build the shop", Func<int, string>? plan = null, bool strictArchitect = false)
 {
     folder ??= NewFolder();
     if (board is null)
@@ -36,7 +37,7 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
     var plans = calls.Count(c => c.Agent == "Architect");
     var agents = new Dictionary<string, Agent>
     {
-        ["agent-1"] = new Fake("Architect", (_, _) => (plan ?? (n => "PLAN #" + n))(++plans), calls, Enter, Leave, SandboxMode.ReadOnly),
+        ["agent-1"] = new Fake("Architect", (_, _) => (plan ?? (n => "PLAN #" + n))(++plans), calls, Enter, Leave, SandboxMode.ReadOnly) { Strict = strictArchitect },
         ["agent-2"] = new Fake("DevOne", (ws, p) =>
         {
             var id = System.Text.RegularExpressions.Regex.Match(p, @"[Tt]ask (task-\d+)").Groups[1].Value;
@@ -51,6 +52,9 @@ var twoTasks = PlanJson(("a", "First step", []), ("b", "Second step", []));
 }
 Task<ProjectResult> Run(ProjectDirector dir) => dir.RunAsync(new StepCallbacks(), new ExecutionRecorder("flow", "Build the shop"), new AgentSessions(), null, CancellationToken.None);
 void Reset() { calls.Clear(); active = maxActive = 0; }
+ArchAnswer ArchJson(string component) => new("A shop.", [new ArchC(component, "holds items", ["R1"], ["src/cart.ts"])], [], [], [new ArchD("TypeScript", "typed", ["R1"])],
+    [new ArchK("No secrets in the client", "security")], new ArchCmd("", "npm test", ""), [], []);
+string Json(ArchAnswer a) => JsonSerializer.Serialize(a);
 List<string> Names() { lock (calls) return calls.Select(c => c.Agent + (c.Task.Length > 0 ? ":" + c.Task : "")).ToList(); }
 
 try
@@ -226,8 +230,8 @@ try
         var m = store.Load("flow", folder);
         Check(r.Status == ProjectStatus.Completed && m.Revisions.Count == 1 && m.Blueprint.Single() is { Id: "R1", Text: "Build the shop", Status: MemoryStatus.Assumed },
               "revision 1 holds the requirements as R1, Assumed (extracted, not verified)");
-        Check(Last(m, "plan") is { Status: MemoryStatus.Verified, Text: "PLAN #1" } && Last(m, "done:task-1") is { Status: MemoryStatus.Verified } && Last(m, "done:task-2") is { Status: MemoryStatus.Verified },
-              "the approved plan and both completed tasks are Verified");
+        Check(Last(m, "plan") is { Status: MemoryStatus.Approved, StatusBy: "user", Text: "PLAN #1" } && Last(m, "done:task-1") is { Status: MemoryStatus.Verified } && Last(m, "done:task-2") is { Status: MemoryStatus.Verified },
+              "the plan is Approved (by the person) and both completed tasks are Verified (observed by the app)");
         Check(m.Entries.Count(e => e.Text == "Project completed") == 1, "one Project completed entry");
         Check(!Directory.EnumerateFiles(folder, "*.json", SearchOption.AllDirectories).Any(), "nothing of it is in the project folder");
     }
@@ -257,7 +261,7 @@ try
         (board.Project.Plan, board.Project.PlanningDone, board.Project.Phase) = ("OLD PLAN", true, ProjectPhase.Execution);   // a project of the previous version, half done
         var r = await Run(dir);
         var m = store.Load("flow", folder);
-        Check(r.Status == ProjectStatus.Completed && m.Blueprint.Single().Id == "R1" && Last(m, "plan") is { Status: MemoryStatus.Verified, Text: "OLD PLAN" } && Last(m, "done:task-1") is { Status: MemoryStatus.Verified },
+        Check(r.Status == ProjectStatus.Completed && m.Blueprint.Single().Id == "R1" && Last(m, "plan") is { Status: MemoryStatus.Approved, Text: "OLD PLAN" } && Last(m, "done:task-1") is { Status: MemoryStatus.Verified },
               "an old project gets its memory on its first run: R1, its (approved) plan, its completed task");
 
         Reset();
@@ -354,12 +358,15 @@ try
     {
         Reset();
         var store = new ProjectMemoryStore(Path.Combine(temp, "memory21"));
-        var longPlan = string.Concat(Enumerable.Repeat("component and interface ", 1_000)) + "LAST LINE";   // ~24,000 characters (Balanced: 8,000 in the prompt)
-        var (dir, board, folder) = Team(memory: store, plan: _ => longPlan);
+        // the plan is the Architect's contract: 20 components of ~1,100 characters (~24,000 characters rendered; Balanced: 8,000 in the prompt)
+        var part = string.Concat(Enumerable.Repeat("component and interface ", 45));
+        var contract = ArchJson("Cart") with { components = [.. Enumerable.Range(1, 20).Select(i => new ArchC("Part" + i, part + (i == 20 ? "LAST LINE" : ""), ["R1"], []))] };
+        var longPlan = Contracts.Render(Contracts.ParseArchitect(Json(contract), new HashSet<string> { "R1" }).Value!);
+        var (dir, board, folder) = Team(memory: store, plan: _ => Json(contract), strictArchitect: true);
         board.BeginProject();
         await Run(dir);
         var pmPrompt = calls.First(c => c.Agent == "Project Manager").Prompt;
-        Check(board.Project.Plan == longPlan, "the board keeps the whole plan");
+        Check(longPlan.Length > 20_000 && longPlan.Contains("LAST LINE") && board.Project.Plan == longPlan, "the board keeps the whole plan (" + longPlan.Length + " characters)");
         Check(Last(store.Load("flow", folder), "plan") is { Text: var kept } && kept == longPlan, "the memory keeps the whole plan");
         Check(!pmPrompt.Contains("LAST LINE") && pmPrompt.Contains("… (cut)") && pmPrompt.Length < 12_000, "the Project Manager's prompt has the shortened plan, as before");
     }
@@ -375,6 +382,63 @@ try
         await Run(dir);
         Check(seen.Count >= 3 && seen.Contains(true) && seen.IndexOf(true) < seen.Count - 1, "task-1's completion is in the memory before the run ends (" + seen.Count + " saves)");
     }
+
+    Console.WriteLine("23. the Architect answers with its contract: validated, rendered, and recorded as the blueprint (Proposed, then Approved by the person)");
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory23"));
+        var (dir, board, folder) = Team(memory: store, plan: n => Json(ArchJson("Cart" + n)), strictArchitect: true, requirements: "Build the shop\n- Pay by card");
+        board.BeginProject();
+        var r = await Run(dir);
+        var prompt = calls.First(c => c.Agent == "Architect").Prompt;
+        var m = store.Load("flow", folder);
+        var expected = Contracts.Render(Contracts.ParseArchitect(Json(ArchJson("Cart1")), new HashSet<string> { "R1", "R2" }).Value!);
+        Check(prompt.Contains("R1: Build the shop") && prompt.Contains("R2: Pay by card") && prompt.Contains("the fields summary, components"), "the Architect gets the requirements with their IDs, and its contract");
+        Check(r.Status == ProjectStatus.AwaitingApproval && board.Project.Plan == expected && board.Project.Plan!.Contains("Cart1: holds items (requirements: R1)"), "the plan is the contract's rendering");
+        Check(m.Revisions.Count(x => x.Reason == ProjectMemory.ArchitectReason) == 1 && m.Blueprint.FirstOrDefault(i => i.Id == "C1") is { Text: "Cart1: holds items", Status: MemoryStatus.Proposed, Refs: ["R1"] }
+              && m.Blueprint.FirstOrDefault(i => i.Id == "K1") is { Essential: true, Status: MemoryStatus.Proposed }, "one Architect plan revision: its items are Proposed");
+
+        board.ApprovePlan();
+        await Run(dir);
+        m = store.Load("flow", folder);
+        Check(m.Revisions.Count(x => x.Reason == ProjectMemory.ApprovedReason && x.Author == "user") == 1 && m.Blueprint.Where(i => i.Kind != BlueprintKind.Requirement).All(i => i.Status == MemoryStatus.Approved)
+              && !m.Blueprint.Any(i => i.Status == MemoryStatus.Verified), "the approval makes them Approved (by the person) - not Verified");
+    }
+    {
+        Reset();
+        var store = new ProjectMemoryStore(Path.Combine(temp, "memory23b"));
+        var (dir, board, folder) = Team(memory: store, plan: n => Json(ArchJson("Cart" + n)), strictArchitect: true);
+        board.BeginProject(); await Run(dir);
+        board.RejectPlan("use a basket");
+        await Run(dir);
+        var m = store.Load("flow", folder);
+        Check(board.Project.Plan!.Contains("Cart2") && m.Blueprint.FirstOrDefault(i => i.Id == "C2") is { Text: "Cart2: holds items", Status: MemoryStatus.Proposed } && m.Blueprint.All(i => i.Id != "C1")
+              && m.Revisions.Any(x => x.Reason == ProjectMemory.OutdatedReason), "a rejected plan's items are removed; the new plan's items get new IDs");
+    }
+    {
+        Reset();
+        var (dir, board, _) = Team(plan: n => n == 1 ? "Here is my plan: components and so on." : Json(ArchJson("Cart" + n)), strictArchitect: true);
+        board.BeginProject();
+        var r = await Run(dir);
+        var architects = calls.Where(c => c.Agent == "Architect").ToList();
+        Check(r.Status == ProjectStatus.AwaitingApproval && architects.Count == 2 && architects[1].Prompt.Contains("did not match the required format") && board.Project.Plan!.Contains("Cart2"),
+              "an answer that is not the contract gets ONE correction run, and then the plan goes on");
+    }
+    {
+        Reset();
+        var (dir, board, _) = Team(plan: _ => "Just prose, no JSON.", strictArchitect: true);
+        board.BeginProject();
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Failed && calls.Count(c => c.Agent == "Architect") == 2 && board.Project.Plan is null && !calls.Any(c => c.Agent == "Project Manager")
+              && r.Message!.Contains("did not match its contract"), "twice not the contract: the project fails, nothing is planned: " + r.Message);
+    }
+    {
+        Reset();
+        var (dir, board, _) = Team(plan: _ => Json(ArchJson("Cart") with { components = [new ArchC("Cart", "holds items", ["R7"], [])] }), strictArchitect: true);
+        board.BeginProject();
+        var r = await Run(dir);
+        Check(r.Status == ProjectStatus.Failed && r.Message!.Contains("R7"), "a component for a requirement that does not exist is a mismatch: " + r.Message);
+    }
 }
 finally
 {
@@ -385,6 +449,13 @@ Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
 
 record Call(string Agent, string Workspace, string Task, string Prompt, SandboxMode Sandbox);
+
+// The Architect's contract, as an agent writes it (JSON)
+record ArchC(string name, string responsibility, string[] requirements, string[] files);
+record ArchD(string decision, string reason, string[] requirements);
+record ArchK(string constraint, string kind);
+record ArchCmd(string build, string test, string run);
+record ArchAnswer(string summary, ArchC[] components, object[] interfaces, object[] dataModel, ArchD[] decisions, ArchK[] constraints, ArchCmd commands, string[] risks, string[] order);
 
 // A store that cannot be written (disk full, a locked file): always, or for its next <Failures> writes.
 sealed class FlakyStore(string root) : ProjectMemoryStore(root)

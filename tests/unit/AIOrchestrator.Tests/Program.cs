@@ -2,6 +2,7 @@
 // Run: dotnet run --project AIOrchestrator.Tests
 using Microsoft.Extensions.Configuration;
 
+Environment.SetEnvironmentVariable("AIORCHESTRATOR_TASKS", Path.Combine(Path.GetTempPath(), "aio-aiorchestrator-" + Guid.NewGuid().ToString("N")[..8], "tasks"));   // the app's data (the contracts' schema files) goes to a temp folder: a test never touches the real one
 var failures = 0;
 void Check(bool ok, string what) { Console.WriteLine((ok ? "  ok   " : "  FAIL ") + what); if (!ok) failures++; }
 Exception? Throws(Action a) { try { a(); return null; } catch (Exception ex) { return ex; } }

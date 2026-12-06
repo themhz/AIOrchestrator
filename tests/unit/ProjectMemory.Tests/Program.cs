@@ -190,11 +190,11 @@ try
         Check(m.Observe(b) && ByKey(m, "plan") is { Layer: MemoryLayer.Architecture, Status: MemoryStatus.Proposed, Text: "PLAN A" }, "a plan waiting for approval is Proposed");
         (b.Project.Status, b.Project.Phase) = (ProjectStatus.Running, ProjectPhase.Execution);
         m.Observe(b);
-        Check(ByKey(m, "plan") is { Status: MemoryStatus.Verified, StatusBy: "user" } && m.Entries.Count(e => e.Key == "plan") == 1, "once executing, the same entry is Verified (approved by the person)");
+        Check(ByKey(m, "plan") is { Status: MemoryStatus.Approved, StatusBy: "user" } && m.Entries.Count(e => e.Key == "plan") == 1, "once executing, the same entry is Approved by the person (approval is not verification)");
         b.Project.Plan = "PLAN B";
         m.Observe(b);
         var plans = m.Entries.Where(e => e.Key == "plan").ToList();
-        Check(plans.Count == 2 && plans[0].Status == MemoryStatus.Outdated && plans[1] is { Status: MemoryStatus.Verified, Text: "PLAN B" }, "a new plan text makes the old one Outdated");
+        Check(plans.Count == 2 && plans[0].Status == MemoryStatus.Outdated && plans[1] is { Status: MemoryStatus.Approved, Text: "PLAN B" }, "a new plan text makes the old one Outdated");
 
         var (b2, m2) = (NewBoard(), new ProjectMemory("wf", null));
         (b2.Project.Status, b2.Project.Phase, b2.Project.Plan) = (ProjectStatus.AwaitingApproval, ProjectPhase.PlanApproval, "PLAN X");
@@ -345,6 +345,78 @@ try
         pm.Commit("user", "drop", [Rem(Req, "R1")]);
         var removal = JsonNode.Parse(pm.ToJson())!["revisions"]![1]!["changes"]![0]!.AsObject();
         Check(!removal.ContainsKey("status") && !removal.ContainsKey("text"), "a removal is stored without a status or text: " + removal.ToJsonString());
+    }
+
+    Console.WriteLine("22. the Architect's contract becomes the blueprint: Proposed, then Approved by the person - never Verified");
+    {
+        ArchitectContract Arch(string name = "Cart") => new("A shop.", [new ArchComponent(name, "holds items", ["R1"], ["src/cart.ts"])], [new ArchInterface("CartApi", ["Cart", "UI"], "REST")],
+            [new ArchDataItem("Item", "id, price")], [new ArchDecision("TypeScript", "typed", ["R1"])], [new ArchConstraint("No secrets in the client", "security"), new ArchConstraint("ESLint", "convention")],
+            new ArchCommands("", "npm test", ""), [], []);
+        BlueprintItem? Item(ProjectMemory mm, string id) => mm.Blueprint.FirstOrDefault(i => i.Id == id);
+        var m = new ProjectMemory("wf", null);
+        m.SyncRequirements("- Build the shop\n- Pay", "user");
+        Check(m.CommitArchitecture(Arch(), "agent-1/architect") is null && m.Revisions.Last() is { Author: "agent-1/architect", Reason: ProjectMemory.ArchitectReason }, "the contract is one revision by the Architect");
+        Check(Item(m, "C1") is { Text: "Cart: holds items", Status: MemoryStatus.Proposed } c1 && c1.Refs.SequenceEqual(["R1"]) && c1.Files.SequenceEqual(["src/cart.ts"])
+              && Item(m, "D1") is { Status: MemoryStatus.Proposed } d1 && d1.Refs.SequenceEqual(["R1"]) && Item(m, "I1") is not null && Item(m, "M1") is not null,
+              "components, decisions, interfaces and the data model are Proposed items, with their requirement refs and files");
+        Check(Item(m, "K1") is { Essential: true, Status: MemoryStatus.Proposed } && Item(m, "K2") is { Essential: false }, "a security constraint is essential, a convention is not");
+        Check(m.CommitArchitecture(Arch("Basket"), "agent-1/architect") is null && Item(m, "C1") is null && Item(m, "C2") is { Text: "Basket: holds items" } && Item(m, "K3") is not null && m.Blueprint.Count(i => i.Kind == Req) == 2,
+              "a new contract replaces the items with new IDs (never reused); the requirements stay");
+        Check(m.CheckArchitecture(Arch() with { Components = [new ArchComponent("X", new string('r', 5000), [], [])] }) is { } tooLong && tooLong.Contains("4000"), "a contract that cannot be recorded is found before it is committed: " + m.CheckArchitecture(Arch() with { Components = [new ArchComponent("X", new string('r', 5000), [], [])] }));
+
+        // through the board: Observe commits the contract with the plan, approves it with the person, removes it with a rejection
+        var (b, mm) = (NewBoard(), new ProjectMemory("wf", null));
+        mm.SyncRequirements("- Build the shop\n- Pay", "user");
+        (b.Project.Status, b.Project.Phase, b.Project.ArchitectId, b.Project.Architecture, b.Project.Plan) = (ProjectStatus.AwaitingApproval, ProjectPhase.PlanApproval, "agent-1", Contracts.ToJson(Arch()), Contracts.Render(Arch()));
+        mm.Observe(b);
+        var revisions = mm.Revisions.Count;
+        Check(mm.Revisions.Last().Reason == ProjectMemory.ArchitectReason && Item(mm, "C1") is { Status: MemoryStatus.Proposed } && ByKey(mm, "plan") is { Status: MemoryStatus.Proposed },
+              "the board's contract is committed together with the plan entry (one save: a lost write is caught up, never doubled)");
+        Check(!mm.Observe(b) && mm.Revisions.Count == revisions, "observing again changes nothing");
+        (b.Project.Status, b.Project.Phase) = (ProjectStatus.Running, ProjectPhase.Execution);
+        mm.Observe(b);
+        Check(mm.Revisions.Last() is { Reason: ProjectMemory.ApprovedReason, Author: "user" } && mm.Blueprint.Where(i => i.Kind != Req).All(i => i.Status == MemoryStatus.Approved)
+              && mm.Blueprint.Where(i => i.Kind == Req).All(i => i.Status == MemoryStatus.Assumed) && ByKey(mm, "plan") is { Status: MemoryStatus.Approved, StatusBy: "user" },
+              "the person's approval makes the Architect's items Approved (the requirements stay Assumed)");
+        Check(!mm.Observe(b) && mm.Revisions.Count == revisions + 1 && !mm.Blueprint.Any(i => i.Status == MemoryStatus.Verified), "once, and nothing is Verified");
+
+        var (b2, m2) = (NewBoard(), new ProjectMemory("wf", null));
+        m2.SyncRequirements("- Build the shop\n- Pay", "user");
+        b2.Add(new TaskInput("Proposed task", "", TaskPriority.Low, ["x"], [], null, TaskState.Proposed), null, out _);
+        (b2.Project.Status, b2.Project.Phase, b2.Project.ArchitectId, b2.Project.Architecture, b2.Project.Plan) = (ProjectStatus.AwaitingApproval, ProjectPhase.PlanApproval, "agent-1", Contracts.ToJson(Arch()), Contracts.Render(Arch()));
+        m2.Observe(b2);
+        Check(b2.RejectPlan("smaller") is null && b2.Project.Architecture is null, "a rejected plan takes the contract off the board");
+        m2.Observe(b2);
+        Check(m2.Revisions.Last() is { Reason: ProjectMemory.OutdatedReason, Author: "app" } && m2.Blueprint.All(i => i.Kind == Req) && ByKey(m2, "plan") is { Status: MemoryStatus.Outdated },
+              "and the memory removes its items (Plan outdated)");
+        (b2.Project.Architecture, b2.Project.Plan, b2.Project.Phase, b2.Project.Status) = (Contracts.ToJson(Arch("Basket")), Contracts.Render(Arch("Basket")), ProjectPhase.PlanApproval, ProjectStatus.AwaitingApproval);
+        m2.Observe(b2);
+        Check(Item(m2, "C2") is { Text: "Basket: holds items", Status: MemoryStatus.Proposed } && Item(m2, "C1") is null, "the next plan's items get new IDs");
+
+        // the rules hold at runtime
+        Check(m2.Commit("app", ProjectMemory.ApprovedReason, [new() { Op = ChangeOp.Update, Kind = BlueprintKind.Component, Id = "C2", Text = "Basket: holds items", Status = MemoryStatus.Approved }]) is not null
+              && m2.Commit("user", "looks right", [new() { Op = ChangeOp.Update, Kind = BlueprintKind.Component, Id = "C2", Text = "Basket: holds items", Status = MemoryStatus.Approved }]) is not null
+              && m2.Commit("user", ProjectMemory.ApprovedReason, [new() { Op = ChangeOp.Update, Kind = Req, Id = "R1", Text = "Build the shop", Status = MemoryStatus.Approved }]) is not null,
+              "Approved only by the person's plan approval, and never for a requirement");
+        Check(m2.Remember(MemoryLayer.Knowledge, MemoryStatus.Verified, "problems", "app", "final:abc") is not null && m2.Remember(MemoryLayer.Knowledge, MemoryStatus.Approved, "x", "app", "note") is not null,
+              "a final review's claims are never Verified, and only the plan can be Approved");
+        var (b3, m3) = (NewBoard(), new ProjectMemory("wf", null));
+        (b3.Project.Status, b3.Project.Phase, b3.Project.Plan, b3.Project.FinalFeedback) = (ProjectStatus.NeedsAttention, ProjectPhase.FinalReview, "PLAN", "checkout is missing");
+        m3.Observe(b3);
+        Check(m3.Entries.Single(e => e.Key.StartsWith("final:")).Status == MemoryStatus.Assumed, "the final review's problems are recorded as Assumed (an agent's claim)");
+
+        // loading: an Approved item stands only when the person's approval made it so; files of Phase 1.1 are migrated quietly
+        var approved = ProjectMemory.Parse(mm.ToJson(), "wf", null);
+        Check(approved.Blueprint.Where(i => i.Kind != Req).All(i => i.Status == MemoryStatus.Approved) && approved.LoadCorrections.Count == 0, "the person's approval survives a save and a load");
+        var forged = JsonNode.Parse(mm.ToJson())!;
+        forged["revisions"]![1]!["changes"]![0]!["status"] = "Approved";   // the Architect's own revision, claiming approval
+        var back = ProjectMemory.Parse(forged.ToJsonString(), "wf", null);
+        Check(back.Revisions[1].Changes[0].Status == MemoryStatus.Proposed && back.LoadCorrections.Any(c => c.Contains("Approved")), "an item Approved in the file by anyone but the person's approval is read as Proposed, with a correction: " + string.Join(" ", back.LoadCorrections));
+        var old = JsonNode.Parse(m3.ToJson())!;
+        foreach (var e in old["entries"]!.AsArray()) e!["status"] = "Verified";   // what Phase 1.1 wrote: the approved plan and the final review's problems Verified
+        var migrated = ProjectMemory.Parse(old.ToJsonString(), "wf", null);
+        Check(ByKey(migrated, "plan") is { Status: MemoryStatus.Approved } && migrated.Entries.Single(e => e.Key.StartsWith("final:")).Status == MemoryStatus.Assumed && migrated.LoadCorrections.Count == 0,
+              "a Phase 1.1 file: its Verified plan is Approved and its Verified final-review problems are Assumed, without a correction warning");
     }
 
     Console.WriteLine("15. the store: save and load");

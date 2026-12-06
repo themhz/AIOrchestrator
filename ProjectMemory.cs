@@ -5,14 +5,19 @@
 //    and the data model (M). It is ONLY the replay of its revisions: a revision is appended (Commit) and never changed or removed, and an
 //    ID is never used twice, even after its item was removed. A stored file whose history does not replay is damaged.
 //  - The MEMORY is what is known about the project, in five layers. An entry's text never changes; only its status does (Verified, Assumed,
-//    Proposed, Outdated), recorded with who changed it. Entries are never deleted.
+//    Proposed, Approved, Outdated), recorded with who changed it. Entries are never deleted.
+//
+// Three states are kept apart (Phase 2): PROPOSED is what an agent proposed (the Architect's plan and its blueprint items); APPROVED is what
+// the person accepted (the plan approval: the plan entry and the Architect's items, by "user", in a "Plan approved" revision); VERIFIED is
+// what the app itself observed. An approval is never a verification, and an agent's claim (the final review's findings) is only Assumed.
 //
 // Everything is validated here (the only way in) and redacted with the app's credential rules. Nothing authoritative is ever cut: a text
 // that is too long is refused (display and prompts may shorten it; the record never does).
-// VERIFIED is a claim only the app's own checks make. In this version the app verifies only facts it derives from the board (the approved
-// plan, completed and blocked tasks, the final review's findings, the completion), so only those entries can be Verified; a blueprint item
-// cannot be Verified yet (no evidence is recorded). A stored file is not trusted: on load every other Verified is read as Assumed and every
-// text is redacted again (LoadCorrections says what was corrected).
+// VERIFIED is a claim only the app's own checks make: completed and blocked tasks and the completion, which it derives from the board. A
+// blueprint item cannot be Verified (no evidence is recorded for it). A stored file is not trusted: on load every other Verified is read as
+// Assumed, an Approved item that no approval made is read as Proposed, and every text is redacted again (LoadCorrections says what was
+// corrected). A file of Phase 1.1, which recorded the approved plan and the final review's findings as Verified, is read as Approved and
+// Assumed: that is what they always were, so it is no correction.
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -20,7 +25,7 @@ using System.Text.RegularExpressions;
 public enum BlueprintKind { Objective, Requirement, Constraint, Decision, Component, Interface, DataModel }
 public enum ChangeOp { Add, Update, Remove }
 public enum MemoryLayer { Requirements, Architecture, ProjectState, Task, Knowledge }
-public enum MemoryStatus { Verified, Assumed, Proposed, Outdated }
+public enum MemoryStatus { Verified, Assumed, Proposed, Outdated, Approved }   // (Approved last: the stored names, and the order of the others, are unchanged)
 
 public sealed class BlueprintItem
 {
@@ -84,6 +89,11 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
     public const int MaxFiles = 50;
     private const int MaxRefs = 50;
     private const string CutMark = "\n… (cut)";
+
+    // The reasons of the revisions that carry the Architect's blueprint, and who may write them
+    public const string ArchitectReason = "Architect plan";   // the Architect's contract: Proposed items (author agent-N/architect)
+    public const string ApprovedReason = "Plan approved";     // the person's approval: the same items Approved (author user)
+    public const string OutdatedReason = "Plan outdated";     // the plan was sent back or the project restarted: the items are removed (author app)
 
     private static readonly Dictionary<BlueprintKind, char> Prefix = new()
     {
@@ -198,6 +208,12 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             if (c.Refs is null || c.Refs.Count > MaxRefs) return (null, Err($"at most {MaxRefs} refs."));
             if (c.Refs.FirstOrDefault(r => r is null || !(TaskId().IsMatch(r) || ids.Contains(r) || r == c.Id)) is { } unknown) return (null, Err($"unknown ref '{unknown}'."));
             var status = c.Status ?? MemoryStatus.Assumed;
+            if (status == MemoryStatus.Approved && !(author == "user" && why == ApprovedReason && c.Op == ChangeOp.Update && c.Kind != BlueprintKind.Requirement))
+            {
+                if (corrections is null) return (null, Err("an item is Approved only by the person's plan approval (and a requirement never is)."));
+                corrections.Add($"{c.Id} was Approved in the file without the person's approval: it is read as Proposed.");
+                status = MemoryStatus.Proposed;
+            }
             if (status == MemoryStatus.Verified)
             {
                 if (corrections is null) return (null, Err("an item is Verified only by evidence the app records, and none is recorded yet: add it as Assumed or Proposed."));
@@ -221,6 +237,51 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             if (Path.IsPathRooted(f) || f.Contains(':') || f.Split('/', '\\').Any(s => s == "..")) return $"the file '{f}' must be a path inside the project (relative, without '..').";
         }
         return null;
+    }
+
+    // ---- the Architect's contract: the blueprint's components, interfaces, data model, decisions and constraints ----
+
+    // The revision a contract makes: every active item of the Architect's kinds is removed and the contract's items are added, Proposed, with
+    // new IDs (never reused). The requirements stay. None when there is nothing to remove or add.
+    private List<BlueprintChange> ArchitectureChanges(ArchitectContract c)
+    {
+        var changes = active.Values.Where(i => i.Kind != BlueprintKind.Requirement).OrderBy(i => i.Kind).ThenBy(i => Number(i.Id))
+            .Select(i => new BlueprintChange { Op = ChangeOp.Remove, Kind = i.Kind, Id = i.Id }).ToList();
+        var next = new Dictionary<BlueprintKind, int>();
+        void Add(BlueprintKind kind, string text, bool essential = false, IReadOnlyList<string>? refs = null, IReadOnlyList<string>? files = null)
+        {
+            var n = next.TryGetValue(kind, out var x) ? x : Number(NextIdLocked(kind, used));
+            next[kind] = n + 1;
+            changes.Add(new BlueprintChange { Op = ChangeOp.Add, Kind = kind, Id = $"{Prefix[kind]}{n}", Text = text, Essential = essential, Status = MemoryStatus.Proposed, Refs = [.. refs ?? []], Files = [.. files ?? []] });
+        }
+        foreach (var x in c.Components) Add(BlueprintKind.Component, $"{x.Name}: {x.Responsibility}", refs: x.Requirements, files: x.Files);
+        foreach (var x in c.Interfaces) Add(BlueprintKind.Interface, $"{x.Name}{(x.Between.Count > 0 ? " (" + string.Join(" ↔ ", x.Between) + ")" : "")}: {x.Description}");
+        foreach (var x in c.DataModel) Add(BlueprintKind.DataModel, $"{x.Name}: {x.Description}");
+        foreach (var x in c.Decisions) Add(BlueprintKind.Decision, x.Reason.Length > 0 ? $"{x.Decision} — {x.Reason}" : x.Decision, refs: x.Requirements);
+        foreach (var x in c.Constraints) Add(BlueprintKind.Constraint, x.Constraint, essential: x.Kind == "security");
+        return changes;
+    }
+
+    // Whether the contract can be committed (nothing changes): null = it can, otherwise why not. The director checks this before it shows the plan.
+    public string? CheckArchitecture(ArchitectContract c)
+    {
+        lock (gate)
+        {
+            var changes = ArchitectureChanges(c);
+            if (changes.Count == 0) return null;
+            if (revisions.Count >= MaxRevisions) return $"The blueprint has {MaxRevisions} revisions: no more can be added.";
+            return Prepare(revisions.Count + 1, DateTime.UtcNow, "app", ArchitectReason, changes, null, active, used, null).Error;
+        }
+    }
+
+    // Commits the contract as one "Architect plan" revision (author: the Architect, agent-N/architect). null = committed (or nothing to do).
+    public string? CommitArchitecture(ArchitectContract c, string author)
+    {
+        lock (gate)
+        {
+            var changes = ArchitectureChanges(c);
+            return changes.Count == 0 ? null : Commit(author, ArchitectReason, changes);
+        }
     }
 
     // ---- requirements: captured from the Requirements text (deterministic), with stable IDs ----
@@ -296,9 +357,10 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
 
     // ---- what the board shows, recorded (deterministic and idempotent: the key of an entry says what it stands for) ----
 
-    // Turns the board's facts into entries: the plan (Proposed while it waits, Verified once the person approved it, Outdated when it is
-    // rejected, replaced or the project is reset), completed tasks, blocked tasks and the final review's problems (known issues), and the
-    // completion of the project. Facts that no longer hold become Outdated; nothing is deleted. The board is the authority: observing it
+    // Turns the board's facts into entries: the plan (Proposed while it waits, Approved once the person approved it, Outdated when it is
+    // rejected, replaced or the project is reset), completed tasks, blocked tasks and the final review's problems (known issues, Assumed: an
+    // agent's claim), and the completion of the project. The Architect's contract (ProjectInfo.Architecture) is committed with the plan entry
+    // as Proposed items, Approved with the plan ("Plan approved", by the person), and removed when the plan no longer stands ("Plan outdated"). Facts that no longer hold become Outdated; nothing is deleted. The board is the authority: observing it
     // again after a crash between the two saves records what was missed, and never twice. True when anything changed.
     public bool Observe(TaskBoard board)
     {
@@ -329,12 +391,36 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
                 if (plan is null || plan.Status == MemoryStatus.Outdated || plan.Text != StoredText(planText))
                 {
                     if (plan is not null) Mark(plan, MemoryStatus.Outdated, "app");
-                    Add(MemoryLayer.Architecture, executing ? MemoryStatus.Verified : MemoryStatus.Proposed, planText, "plan");
+                    Add(MemoryLayer.Architecture, MemoryStatus.Proposed, planText, "plan");
+                    plan = Latest("plan")!;
+                    // the contract the plan was rendered from (validated by the director against these requirements; a file changed by hand that no
+                    // longer fits is left out: the plan entry holds the whole plan anyway)
+                    if (p.Architecture is { } json && p.ArchitectId is { } architect)
+                    {
+                        var ids = active.Values.Where(i => i.Kind == BlueprintKind.Requirement).Select(i => i.Id).ToHashSet();
+                        if (Contracts.ParseArchitect(json, ids).Value is { } contract && CommitArchitecture(contract, $"{architect}/architect") is null) changed = true;
+                    }
                 }
-                else if (executing && plan.Status == MemoryStatus.Proposed) Mark(plan, MemoryStatus.Verified, "user");
+                if (executing && plan.Status == MemoryStatus.Proposed) Mark(plan, MemoryStatus.Approved, "user");
+                if (executing && active.Values.Where(i => i.Kind != BlueprintKind.Requirement && i.Status == MemoryStatus.Proposed).OrderBy(i => i.Kind).ThenBy(i => Number(i.Id)).ToList() is { Count: > 0 } proposed)
+                {
+                    if (Commit("user", ApprovedReason, [.. proposed.Select(i => new BlueprintChange { Op = ChangeOp.Update, Kind = i.Kind, Id = i.Id, Text = i.Text, Essential = i.Essential, Status = MemoryStatus.Approved, Files = i.Files, Refs = i.Refs })]) is { } error)
+                        throw new InvalidOperationException(error);
+                    changed = true;
+                }
             }
-            else if (plan is not null && plan.Status != MemoryStatus.Outdated && (restarted || p.PlanFeedback is not null && plan.Status == MemoryStatus.Proposed))
-                Mark(plan, MemoryStatus.Outdated, "user");   // sent back, or the project was reset (and maybe started again)
+            else
+            {
+                if (plan is not null && plan.Status != MemoryStatus.Outdated && (restarted || p.PlanFeedback is not null && plan.Status == MemoryStatus.Proposed))
+                    Mark(plan, MemoryStatus.Outdated, "user");   // sent back, or the project was reset (and maybe started again)
+                // no plan stands: neither do the Architect's items
+                if (active.Values.Where(i => i.Kind != BlueprintKind.Requirement).OrderBy(i => i.Kind).ThenBy(i => Number(i.Id)).ToList() is { Count: > 0 } stale)
+                {
+                    if (Commit("app", OutdatedReason, [.. stale.Select(i => new BlueprintChange { Op = ChangeOp.Remove, Kind = i.Kind, Id = i.Id })]) is { } error)
+                        throw new InvalidOperationException(error);
+                    changed = true;
+                }
+            }
 
             // a task is known by its identity (its id AND when it was created): a number used again - a board made again, a lost write - is
             // another task, so the entries of the earlier one become Outdated instead of standing for the new one
@@ -353,7 +439,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             if (p.Status == ProjectStatus.NeedsAttention && !string.IsNullOrWhiteSpace(p.FinalFeedback))
             {
                 var key = "final:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(p.FinalFeedback)))[..12].ToLowerInvariant();
-                if (Latest(key) is null) Add(MemoryLayer.Knowledge, MemoryStatus.Verified, "Final review found problems: " + p.FinalFeedback, key);
+                if (Latest(key) is null) Add(MemoryLayer.Knowledge, MemoryStatus.Assumed, "Final review found problems: " + p.FinalFeedback, key);
             }
             if (p.Status == ProjectStatus.Completed || restarted)
                 foreach (var e in entries.Where(e => e.Key.StartsWith("final:", StringComparison.Ordinal) && e.Status != MemoryStatus.Outdated).ToList()) Mark(e, MemoryStatus.Outdated, "app");
@@ -372,10 +458,15 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
     // The text as an entry stores it (redacted and trimmed; never cut), to compare with what is stored.
     private static string StoredText(string text) => Redaction.Redact(text).Trim();
 
-    // Only what the app derives from the board can be Verified (see the top of this file).
-    private static readonly string[] DerivedKeys = ["done:", "blocked:", "final:", "completed:"];
+    // Only what the app derives from the board can be Verified, and only the plan can be Approved (see the top of this file).
+    private static readonly string[] DerivedKeys = ["done:", "blocked:", "completed:"];
     private static bool Derived(string? source, string? key) =>
-        source == "app" && key is not null && (key == "plan" || DerivedKeys.Any(k => key.StartsWith(k, StringComparison.Ordinal)));
+        source == "app" && key is not null && DerivedKeys.Any(k => key.StartsWith(k, StringComparison.Ordinal));
+    private static bool Approvable(string? source, string? key) => source == "app" && key == "plan";
+    private static string? StatusProblem(MemoryStatus status, string? source, string? key) =>
+        status == MemoryStatus.Verified && !Derived(source, key) ? "Only a fact the app derives from the board can be Verified."
+        : status == MemoryStatus.Approved && !Approvable(source, key) ? "Only the plan can be Approved (by the person's approval)."
+        : null;
 
     // ---- the memory: entries are added and change status; nothing is deleted ----
 
@@ -389,7 +480,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             if ((text ?? "").Length > MaxEntryText) return tooLong;   // (before the redaction, which is slow on huge texts)
             var clean = StoredText(text ?? "");
             if (clean.Length > MaxEntryText) return tooLong;
-            if (status == MemoryStatus.Verified && !Derived(source, key)) return "Only a fact the app derives from the board can be Verified.";
+            if (StatusProblem(status, source, key) is { } wrong) return wrong;
             var entry = new ProjectMemoryEntry { Id = "E" + nextEntry, Layer = layer, Status = status, Text = clean, Source = source, TaskId = taskId, Refs = [.. refs ?? []], Files = [.. files ?? []],
                                           Key = key, CreatedAt = now, UpdatedAt = now };
             if (EntryProblem(entry, used) is { } error) return error;
@@ -407,7 +498,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             if (entries.Find(e => e.Id == entryId) is not { } entry) return $"There is no entry {entryId}.";
             if (!Enum.IsDefined(status)) return "Unknown status.";
             if (by is null || !Author().IsMatch(by)) return $"Unknown author '{by}'.";
-            if (status == MemoryStatus.Verified && !Derived(entry.Source, entry.Key)) return "Only a fact the app derives from the board can be Verified.";
+            if (StatusProblem(status, entry.Source, entry.Key) is { } wrong) return wrong;
             (entry.Status, entry.StatusBy, entry.UpdatedAt) = (status, by, DateTime.UtcNow);
             return null;
         }
@@ -486,6 +577,14 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
                 entry = new ProjectMemoryEntry { Id = e.Id, Layer = e.Layer, Status = e.Status, Text = redacted, Source = e.Source, TaskId = e.TaskId, Refs = e.Refs, Files = e.Files,
                                                  Key = e.Key, CreatedAt = e.CreatedAt, UpdatedAt = e.UpdatedAt, StatusBy = e.StatusBy };
                 corrections.Add($"{e.Id} held text that looks like a credential: it is redacted.");
+            }
+            // Phase 1.1 recorded the approved plan and the final review's findings as Verified: they are Approved and Assumed (no correction)
+            if (entry.Status == MemoryStatus.Verified && entry.Source == "app" && entry.Key == "plan") entry.Status = MemoryStatus.Approved;
+            else if (entry.Status == MemoryStatus.Verified && entry.Source == "app" && entry.Key.StartsWith("final:", StringComparison.Ordinal)) entry.Status = MemoryStatus.Assumed;
+            if (entry.Status == MemoryStatus.Approved && !Approvable(entry.Source, entry.Key))
+            {
+                (entry.Status, entry.StatusBy, entry.UpdatedAt) = (MemoryStatus.Assumed, "app", DateTime.UtcNow);
+                corrections.Add($"{e.Id} was Approved in the file, but only the plan can be: it is read as Assumed.");
             }
             if (entry.Status == MemoryStatus.Verified && !Derived(entry.Source, entry.Key))
             {

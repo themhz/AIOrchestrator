@@ -33,6 +33,7 @@ public sealed class ProjectInfo
     public string? ArchitectId { get; set; }                       // the team: stable agent ids of the canvas
     public List<string> DeveloperIds { get; set; } = [];
     public string? Plan { get; set; }                              // the Architect's plan (given to the Project Manager); present = the Architect phase is done
+    public string? Architecture { get; set; }                      // the Architect's validated contract (JSON) the Plan was rendered from; none for a plan of Phase 1
     public bool PlanningDone { get; set; }                         // the Project Manager has planned: it is not asked again (only for the final review's corrections)
     public int FinalRounds { get; set; }                           // how many times the final review sent the project back for corrections
     public string? FinalFeedback { get; set; }                     // the final review's latest feedback
@@ -368,9 +369,9 @@ public sealed class TaskBoard
         if (Project.FinalRounds > 0)
             (Project.Status, Project.Message, Project.Phase) = (ProjectStatus.NeedsAttention, Cut($"You rejected the corrections of the final review: {why}. Fix the work yourself and continue (the final review runs again), or reset the project.", MaxNote), ProjectPhase.FinalReview);
         else if (Project.PlanRejections > MaxPlanRejections)
-            (Project.Status, Project.Message, Project.Phase, Project.Plan) = (ProjectStatus.NeedsAttention, $"The plan was rejected {Project.PlanRejections} times: reset the project to start over.", ProjectPhase.Architect, null);
+            (Project.Status, Project.Message, Project.Phase, Project.Plan, Project.Architecture) = (ProjectStatus.NeedsAttention, $"The plan was rejected {Project.PlanRejections} times: reset the project to start over.", ProjectPhase.Architect, null, null);
         else
-            (Project.RejectedPlan, Project.Plan, Project.PlanFeedback, Project.Phase, Project.Status, Project.Message) = (Project.Plan, null, why, ProjectPhase.Architect, ProjectStatus.Running, null);
+            (Project.RejectedPlan, Project.Plan, Project.Architecture, Project.PlanFeedback, Project.Phase, Project.Status, Project.Message) = (Project.Plan, null, null, why, ProjectPhase.Architect, ProjectStatus.Running, null);
         return null;
     }
 
@@ -665,7 +666,7 @@ public sealed class TaskBoard
             || (file.BaseCommit is not null && !CommitPattern.IsMatch(file.BaseCommit)) || (file.BaseBranch is not null && !BaseBranchPattern.IsMatch(file.BaseBranch)))
             throw Bad("the integration data is invalid.");
         var project = file.Project ?? new ProjectInfo();
-        if (!Enum.IsDefined(project.Status) || !Enum.IsDefined(project.Phase) || project.FinalRounds is < 0 or > 10 || (project.Plan?.Length ?? 0) > MaxPlanText + 20 || (project.FinalFeedback?.Length ?? 0) > MaxFeedback + 20
+        if (!Enum.IsDefined(project.Status) || !Enum.IsDefined(project.Phase) || project.FinalRounds is < 0 or > 10 || (project.Plan?.Length ?? 0) > MaxPlanText + 20 || (project.Architecture?.Length ?? 0) > MaxPlanText || (project.FinalFeedback?.Length ?? 0) > MaxFeedback + 20
             || (project.Message?.Length ?? 0) > MaxNote + 20 || (project.ArchitectId is not null && !AgentIdPattern.IsMatch(project.ArchitectId)) || (project.TargetBranch is not null && !BaseBranchPattern.IsMatch(project.TargetBranch))
             || (project.TargetCommit is not null && !CommitPattern.IsMatch(project.TargetCommit)) || (project.ExecutionId is not null && ExecutionStore.ValidateId(project.ExecutionId) is not null) || (project.IntegratedCommit is not null && !CommitPattern.IsMatch(project.IntegratedCommit)))
             throw Bad("the project data is invalid.");
