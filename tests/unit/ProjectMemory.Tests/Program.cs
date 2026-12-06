@@ -483,6 +483,70 @@ try
         TaskStore.DeleteWorkflow("wf");
         Check(!File.Exists(path), "DeleteWorkflow removes the store with the board");
     }
+
+    Console.WriteLine("23. memory updates from the Developer's validated report, and freshness by file hashes");
+    {
+        Exception? Throws(Action a) { try { a(); return null; } catch (Exception ex) { return ex; } }
+        var ws = Path.Combine(temp, "ws23");
+        Directory.CreateDirectory(Path.Combine(ws, "src"));
+        File.WriteAllText(Path.Combine(ws, "src", "a.ts"), "A");
+        File.WriteAllText(Path.Combine(ws, "src", "b.ts"), "B");
+        var (b, m) = (NewBoard(), new ProjectMemory("wf", ws));
+        void Complete(string id, params string[] files)
+        {
+            b.Start(id); b.Submit(id, "done");
+            b.Get(id)!.Report = new DeveloperReport("done", "did it", files, [], [], ["only EUR"], ["no refunds yet"], "");
+            b.Approve(id);
+        }
+        Complete("task-1", "src/a.ts", "src/missing.ts");
+        m.Observe(b);
+        var issues = m.Entries.Where(e => e.Key.StartsWith("issue:")).ToList();
+        Check(issues.Count == 2 && issues.All(e => e is { Layer: MemoryLayer.Knowledge, Status: MemoryStatus.Assumed, TaskId: "task-1" }) && issues.Any(e => e.Text == "task-1 open issue (reported by its Developer): no refunds yet")
+              && issues.Any(e => e.Text == "task-1 limitation (reported by its Developer): only EUR"), "a completed task's open issues and limitations are Assumed knowledge: " + string.Join(" | ", issues.Select(e => e.Text)));
+        Check(!m.Observe(b) && m.Entries.Count(e => e.Key.StartsWith("issue:")) == 2, "recorded once");
+        var done = ByKey(m, "done:task-1")!;
+        Check(done.Files.SequenceEqual(["src/a.ts", "src/missing.ts"]) && done.Hashes is { Count: 1 } h && h.ContainsKey("src/a.ts") && h["src/a.ts"].Length == 64,
+              "the done entry names the report's files and keeps the hash of each that exists");
+        Check(m.Refresh() == 0 && ByKey(m, "done:task-1") is { Status: MemoryStatus.Verified }, "nothing changed: still Verified");
+
+        File.WriteAllText(Path.Combine(ws, "src", "a.ts"), "A changed");
+        Check(m.Refresh() == 1 && ByKey(m, "done:task-1") is { Status: MemoryStatus.Outdated, OutdatedBecause: { } why } && why.Contains("src/a.ts"), "a changed file makes the entry Outdated, saying which");
+        Check(m.Refresh() == 0, "refreshing again changes nothing");
+        m.Observe(b);
+        Check(m.Entries.Count(e => Is(e, "done:task-1")) == 1, "the task is not verified again by the next observation: only a new completion does that");
+
+        Complete("task-2", "src/b.ts");
+        m.Observe(b);
+        File.Delete(Path.Combine(ws, "src", "b.ts"));
+        Check(m.Refresh() == 1 && ByKey(m, "done:task-2") is { Status: MemoryStatus.Outdated, OutdatedBecause: { } gone } && gone.Contains("src/b.ts"), "a removed file too (never an exception)");
+
+        b.SetState("task-1", TaskState.Pending);
+        m.Observe(b);
+        Check(m.Entries.Where(e => e.Key.StartsWith("issue:") && e.TaskId == "task-1").All(e => e.Status == MemoryStatus.Outdated), "a task started over: its issues are Outdated");
+        Complete("task-1", "src/a.ts");
+        m.Observe(b);
+        Check(m.Entries.Count(e => Is(e, "done:task-1")) == 2 && ByKey(m, "done:task-1") is { Status: MemoryStatus.Verified }, "completed again (and approved): verified again, with the new hashes");
+
+        var back = ProjectMemory.Parse(m.ToJson(), "wf", ws);
+        Check(back.Entries.Single(e => e.Id == done.Id) is { Status: MemoryStatus.Outdated, OutdatedBecause: not null, Hashes.Count: 1 }, "the hashes and the reason survive a save and a load");
+        var bad = System.Text.Json.Nodes.JsonNode.Parse(m.ToJson())!;
+        bad["entries"]!.AsArray().First(e => e!["id"]!.GetValue<string>() == done.Id)!["hashes"]!["src/a.ts"] = "not a hash";
+        Check(Throws(() => ProjectMemory.Parse(bad.ToJsonString(), "wf", ws)) is InvalidDataException, "a damaged hash is refused on load");
+
+        var (b2, m2) = (NewBoard(), new ProjectMemory("wf", ws));
+        b2.Start("task-1"); b2.Submit("task-1", "done");
+        b2.Get("task-1")!.Report = new DeveloperReport("done", "x", ["../outside.ts", "C:/abs.ts"], [], [], [], [], "");
+        b2.Approve("task-1");
+        File.WriteAllText(Path.Combine(temp, "outside.ts"), "O");
+        m2.Observe(b2);
+        Check(ByKey(m2, "done:task-1") is { Files.Count: 0, Hashes: null }, "a path that leaves the workspace is never recorded nor hashed");
+        m2.Remember(MemoryLayer.Task, MemoryStatus.Verified, "task-9 completed", "app", "done:task-9@1", "task-9");
+        Check(m2.Refresh() == 0 && ByKey(m2, "done:task-9") is { Status: MemoryStatus.Verified }, "an entry without hashes (an older file) is never outdated by freshness");
+        var (b3, m3) = (NewBoard(), new ProjectMemory("wf", ws));
+        b3.SetState("task-1", TaskState.Completed);
+        m3.Observe(b3);
+        Check(!m3.Entries.Any(e => e.Key.StartsWith("issue:")), "a completed task without a validated report records no issue");
+    }
 }
 finally
 {

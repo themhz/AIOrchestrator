@@ -141,9 +141,12 @@ public static partial class ContextBuilder
         return sb.ToString();
     }
 
-    // What a dependency's report is worth: a report is the Developer's claim; the Reviewer's approval is what the app recorded
+    // What a dependency's report is worth: a report is the Developer's claim; the Reviewer's approval is what the app recorded, and it no longer
+    // stands once freshness found the task's files changed
     private static string ReportLabel(TaskItem dep, ProjectMemory memory) =>
-        (dep.Report is null ? "no report; " : "reported by its Developer; ") + (dep.ReviewApproved ? "approved by the Reviewer" : "not reviewed");
+        (dep.Report is null ? "no report; " : "reported by its Developer; ")
+        + (memory.CompletionOf(dep) is { Status: MemoryStatus.Outdated, OutdatedBecause: not null } ? "its files changed since its review"
+           : dep.ReviewApproved ? "approved by the Reviewer" : "not reviewed");
 
     // A long text: its first 100 characters as the title, the whole text as the body (shown when it fits)
     private static ContextItem Split(string id, string section, string text, ContextKeep keep, int priority)

@@ -74,6 +74,10 @@ public sealed class ProjectMemoryEntry
     public DateTime CreatedAt { get; init; }
     [JsonInclude] public DateTime UpdatedAt { get; internal set; }
     [JsonInclude] public string? StatusBy { get; internal set; }
+    // freshness (Phase 3): the hash of each file when the entry was verified (SHA-256, or size:ticks for a file over 5 MB), and why it became
+    // Outdated when one of them changed or went (Refresh). Absent in older files: such an entry is never outdated by freshness.
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, string>? Hashes { get; internal set; }
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? OutdatedBecause { get; internal set; }
 }
 
 public sealed partial class ProjectMemory(string workflow, string? workspace)
@@ -368,11 +372,13 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         {
             var changed = false;
             ProjectMemoryEntry? Latest(string key) => entries.FindLast(e => e.Key == key);
-            void Add(MemoryLayer layer, MemoryStatus status, string text, string key, string? task = null)
+            void Add(MemoryLayer layer, MemoryStatus status, string text, string key, string? task = null, IReadOnlyList<string>? files = null)
             {
-                if (Remember(layer, status, text, "app", key, task) is { } error) throw new InvalidOperationException(error);
+                if (Remember(layer, status, text, "app", key, task, files: files) is { } error) throw new InvalidOperationException(error);
                 changed = true;
             }
+            // an entry is recorded again only when none stands; one that freshness outdated waits for the task to change (complete again)
+            bool Due(string key, TaskItem t) => Latest(key) is not { } last || last.Status == MemoryStatus.Outdated && (last.OutdatedBecause is null || t.UpdatedAt > last.UpdatedAt);
             void Mark(ProjectMemoryEntry e, MemoryStatus status, string by)
             {
                 if (e.Status == status) return;
@@ -434,7 +440,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             {
                 var holding = board.Tasks.Where(t => t.State == state).ToList();
                 foreach (var t in holding)
-                    if (Latest(prefix + TaskKey(t)) is not { Status: not MemoryStatus.Outdated })
+                    if (Due(prefix + TaskKey(t), t))
                     {
                         // a completion is Verified only with the Reviewer's approval; completed by hand, or with its review left to the final
                         // review, it is Assumed and says so
@@ -442,12 +448,30 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
                             : t.ReviewApproved ? (MemoryStatus.Verified, $"{t.Id} completed (approved by the Reviewer): {t.Title}")
                             : t.ReviewDeferred ? (MemoryStatus.Assumed, $"{t.Id} completed (its review is left to the final review): {t.Title}")
                             : (MemoryStatus.Assumed, $"{t.Id} completed (no Reviewer approval recorded): {t.Title}");
-                        Add(state == TaskState.Completed ? MemoryLayer.Task : MemoryLayer.Knowledge, status, text, prefix + TaskKey(t), t.Id);
+                        // a completion names the files of the Developer's validated report (those inside the project); a Verified one keeps their hashes
+                        var files = state == TaskState.Completed && t.Report is { } rep ? rep.FilesChanged.Where(f => FilesProblem([f]) is null).Distinct().Take(MaxFiles).ToList() : [];
+                        Add(state == TaskState.Completed ? MemoryLayer.Task : MemoryLayer.Knowledge, status, text, prefix + TaskKey(t), t.Id, files);
+                        if (status == MemoryStatus.Verified && Workspace is { } ws && HashesOf(ws, files) is { Count: > 0 } hashes) entries[^1].Hashes = hashes;
                     }
                 var current = holding.Select(t => prefix + TaskKey(t)).ToHashSet();
                 foreach (var e in entries.Where(e => e.Key.StartsWith(prefix, StringComparison.Ordinal) && e.Status != MemoryStatus.Outdated && !current.Contains(e.Key)).ToList())
                     Mark(e, MemoryStatus.Outdated, "app");
             }
+
+            // a completed task's open issues and limitations, from its Developer's VALIDATED report (TaskItem.Report): Assumed knowledge (its claim)
+            var issueKeys = new HashSet<string>();
+            foreach (var t in board.Tasks.Where(t => t.State == TaskState.Completed && t.Report is not null))
+            {
+                var n = 0;
+                foreach (var (kind, line) in t.Report!.OpenIssues.Select(x => ("open issue", x)).Concat(t.Report.Limitations.Select(x => ("limitation", x))).Where(x => !string.IsNullOrWhiteSpace(x.Item2)).Take(MaxIssuesPerTask))
+                {
+                    var key = $"issue:{TaskKey(t)}:{++n}";
+                    issueKeys.Add(key);
+                    if (Due(key, t)) Add(MemoryLayer.Knowledge, MemoryStatus.Assumed, $"{t.Id} {kind} (reported by its Developer): {line.Trim()}", key, t.Id);
+                }
+            }
+            foreach (var e in entries.Where(e => e.Key.StartsWith("issue:", StringComparison.Ordinal) && e.Status != MemoryStatus.Outdated && !issueKeys.Contains(e.Key)).ToList())
+                Mark(e, MemoryStatus.Outdated, "app");
 
             if (p.Status == ProjectStatus.NeedsAttention && !string.IsNullOrWhiteSpace(p.FinalFeedback))
             {
@@ -464,6 +488,58 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             return changed;
         }
     }
+
+    public const int MaxIssuesPerTask = 10;
+    public const long MaxHashedBytes = 5 * 1024 * 1024;
+    private const string Unreadable = "?";
+
+    // The latest completion entry of a task (done:<task identity>), or null.
+    public ProjectMemoryEntry? CompletionOf(TaskItem t) { lock (gate) return entries.FindLast(e => e.Key == "done:" + TaskKey(t)); }
+
+    // Freshness: every entry that is not Outdated and holds hashes is checked against the files in the workspace; one whose file changed or
+    // went becomes Outdated, saying which. A file that cannot be read now is left as it is. Returns how many entries became Outdated.
+    public int Refresh()
+    {
+        if (Workspace is not { } ws) return 0;
+        lock (gate)
+        {
+            var count = 0;
+            foreach (var e in entries.Where(e => e.Status != MemoryStatus.Outdated && e.Hashes is { Count: > 0 }))
+            {
+                var changed = e.Hashes!.Where(kv => HashOf(ws, kv.Key) is var now && now != Unreadable && now != kv.Value).Select(kv => kv.Key).ToList();
+                if (changed.Count == 0) continue;
+                var why = "files changed since it was verified: " + string.Join(", ", changed);
+                (e.Status, e.StatusBy, e.UpdatedAt, e.OutdatedBecause) = (MemoryStatus.Outdated, "app", DateTime.UtcNow, why.Length > 300 ? why[..299] + "…" : why);
+                count++;
+            }
+            return count;
+        }
+    }
+
+    private static Dictionary<string, string> HashesOf(string workspace, IEnumerable<string> files) =>
+        files.Select(f => (File: f, Hash: HashOf(workspace, f))).Where(x => x.Hash is not null && x.Hash != Unreadable).ToDictionary(x => x.File, x => x.Hash!);
+
+    // A file's hash, or null when it is not there (or not a plain file inside the workspace: a path that leaves it, or a link on the way);
+    // Unreadable when it cannot be read now. A file over MaxHashedBytes is known by its size and time.
+    private static string? HashOf(string workspace, string file)
+    {
+        try
+        {
+            var root = Path.GetFullPath(workspace).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            var full = Path.GetFullPath(Path.Combine(root, file));
+            if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return null;
+            var info = new FileInfo(full);
+            if (!info.Exists) return null;
+            for (FileSystemInfo? x = info; x is not null && x.FullName.Length >= root.Length; x = x is FileInfo f ? f.Directory : ((DirectoryInfo)x).Parent)
+                if (x.Attributes.HasFlag(FileAttributes.ReparsePoint)) return null;
+            if (info.Length > MaxHashedBytes) return $"size:{info.Length}:{info.LastWriteTimeUtc.Ticks}";
+            using var stream = File.OpenRead(full);
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream)).ToLowerInvariant();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return Unreadable; }
+    }
+
+    [GeneratedRegex(@"^([0-9a-f]{64}|size:\d{1,19}:\d{1,19})$")] private static partial Regex HashValue();
 
     // A task's identity in the entry keys: its id and its creation time.
     private static string TaskKey(TaskItem t) => $"{t.Id}@{t.CreatedAt.Ticks}";
@@ -526,6 +602,8 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
         if (string.IsNullOrWhiteSpace(e.Text) || e.Text.Length > MaxEntryText) return "An entry needs a text of at most " + MaxEntryText + " characters.";
         if (e.TaskId is not null && !TaskId().IsMatch(e.TaskId)) return $"Unknown task '{e.TaskId}'.";
         if (e.Refs is null || e.Refs.Count > MaxRefs || e.Refs.Any(r => r is null || !(TaskId().IsMatch(r) || usedIds.Contains(r)))) return "An entry refers to an unknown ID.";
+        if (e.Hashes is { } hashes && (hashes.Count > MaxFiles || FilesProblem([.. hashes.Keys]) is not null || hashes.Values.Any(v => v is null || !HashValue().IsMatch(v)))) return "An entry holds invalid file hashes.";
+        if (e.OutdatedBecause is { } why && (why.Length > 300 || why.Any(char.IsControl))) return "An entry's outdated reason is invalid.";
         return FilesProblem(e.Files);
     }
 
@@ -588,7 +666,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             if (Redaction.Redact(e.Text) is var redacted && redacted != e.Text)
             {
                 entry = new ProjectMemoryEntry { Id = e.Id, Layer = e.Layer, Status = e.Status, Text = redacted, Source = e.Source, TaskId = e.TaskId, Refs = e.Refs, Files = e.Files,
-                                                 Key = e.Key, CreatedAt = e.CreatedAt, UpdatedAt = e.UpdatedAt, StatusBy = e.StatusBy };
+                                                 Key = e.Key, CreatedAt = e.CreatedAt, UpdatedAt = e.UpdatedAt, StatusBy = e.StatusBy, Hashes = e.Hashes, OutdatedBecause = e.OutdatedBecause };
                 corrections.Add($"{e.Id} held text that looks like a credential: it is redacted.");
             }
             // Phase 1.1 recorded the approved plan and the final review's findings as Verified: they are Approved and Assumed (no correction)

@@ -111,5 +111,31 @@ Console.WriteLine("2. the selection per role: the approved blueprint, the depend
     Check(ContextBuilder.Select("implement", pay, board, memory) is null, "a task without requirement IDs: no context (today's prompt)");
 }
 
+Console.WriteLine("3. a dependency whose files changed since its review says so");
+{
+    var ws = Path.Combine(Path.GetTempPath(), "aio-ctx-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(ws, "src"));
+        File.WriteAllText(Path.Combine(ws, "src", "login.ts"), "v1");
+        var agents = new HashSet<string> { "agent-1", "agent-2", "agent-3" };
+        var b = new TaskBoard("wf", null);
+        b.SetTeam("agent-1", ["agent-2"], "agent-3", agents);
+        b.Add(new TaskInput("Login", "", TaskPriority.Medium, ["ok"], [], "agent-2", TaskState.Pending), agents, out var login);
+        b.Add(new TaskInput("Session", "", TaskPriority.Medium, ["ok"], [login!.Id], "agent-2", TaskState.Pending), agents, out var session);
+        (login.State, login.ReviewApproved, login.Report) = (TaskState.Completed, true, new DeveloperReport("done", "login done", ["src/login.ts"], [], [], [], [], ""));
+        session!.Requirements = ["R1"];
+        var m = new ProjectMemory("wf", ws);
+        m.SyncRequirements("- Users log in", "user");
+        m.Observe(b);
+        string Label() => ContextBuilder.Select("implement", session, b, m)!.Single(x => x.Id == login.Id).Label!;
+        Check(Label() == "reported by its Developer; approved by the Reviewer", "fresh: approved");
+        File.WriteAllText(Path.Combine(ws, "src", "login.ts"), "v2");
+        m.Refresh();
+        Check(Label() == "reported by its Developer; its files changed since its review", "after its file changed: never shown as approved: " + Label());
+    }
+    finally { try { Directory.Delete(ws, true); } catch (IOException) { } }
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASSED" : $"{failures} FAILED");
 return failures == 0 ? 0 : 1;

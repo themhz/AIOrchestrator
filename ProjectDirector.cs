@@ -140,7 +140,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             lock (memoryGate)
             {
                 if (memory is null) return;
-                try { if (memory.Observe(board)) unsaved = true; }
+                try { if (memory.Refresh() > 0) unsaved = true; if (memory.Observe(board)) unsaved = true; }   // freshness first: a changed file outdates what it verified
                 catch (InvalidOperationException ex) { MemoryProblem = "The project memory could not record everything: " + ex.Message; unsaved = true; }   // (what it did record is saved)
                 if (!unsaved) return;
                 try
