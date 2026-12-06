@@ -170,6 +170,20 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   the project continues and before each task (the memory about those files becomes Outdated and you are told). A passed test is **reused** by the Reviewer only
   while its files, dependency manifests, configuration and tool executables (SHA-256) are unchanged; if that cannot be established it is run again. A task that
   fails the same way again with no criterion newly met and no meaningful file change is blocked with the reason (2 rounds by default, configurable). No AI calls.
+- **Approval modes, Project Chat and interventions**: the project has one **approval mode**, switchable at any time (it counts from the next gate):
+  *Supervised* (today's behaviour: you approve the plan), *Manual* (you also **accept** every task the Reviewer approved, or send it back with
+  feedback, which counts as a round and reaches the Developer) and *Autonomous* (a validated plan is approved by the app, recorded as the app's approval,
+  and the project goes on after every successful review). In every mode the merge into your branch, an architecture change, a push, a deployment and
+  anything outside the project stay yours, and the budget and round limits apply.
+  **Steer the project**: requests are accepted at any time and applied at the earliest safe boundary (between agent runs; at once when nothing runs;
+  a running agent is never interrupted): an instruction for a task (it reaches the next prompt of the Developer and the Reviewer), a priority,
+  a requirement added, changed or withdrawn (a blueprint revision by you; a change made after the screen was shown is refused, never merged; completed
+  work is kept and only its memory becomes Outdated), a note or an Outdated mark in the project memory, and an **architecture change** (the Architect plans it
+  against the approved architecture, you see the diff and approve it in every mode; completed tasks stay). **Project Chat** answers common questions
+  (progress, what runs now, what is next or blocked or waits for you, a task, a requirement, decisions, cost, checkpoints, changes) from the stored data with
+  **no AI call**; for anything else, *Ask with AI* is one read-only run of the Reviewer's model with only the stored data that concerns the question, no tools
+  and no changes. The chat history (last 200 messages, redacted) is kept with the project and never sent to an agent on its own. A task whose plan or reported commands name an external action (a Git push, a deployment, publishing, a network or system change) does not
+  start, or is blocked, until you **authorize that action for that task** (not inherited, not widening any sandbox); the app itself never pushes or deploys.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
   merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->
@@ -358,6 +372,7 @@ Agent.cs                     one `codex exec` run, with every security check
 ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, MCP calls and the live agent activity (redaction, limits)
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
+Approval.cs, Interventions.cs, ProjectChat.cs, ChatStore.cs, ProjectMemoryPerson.cs   approval modes, the person's requests, external-action authorizations, the Project Chat and the person's blueprint revisions (Phase 5)
 CheckpointService.cs, CheckpointRestore.cs, CheckpointStore.cs, ShadowRepo.cs, FileSnapshots.cs, RestoreWriter.cs, CheckpointPolicy.cs, TestEvidence.cs, ProgressTracker.cs   checkpoints, restore, test evidence and no-progress detection (Phase 4)
 ProjectDirector.cs, AgentSteps.cs   the autonomous team (phases, correction limits, the approval merge) and the shared "run an agent as a step"
 GitWorktrees.cs               Git worktree isolation: the guarded Git command runner (verified metadata, no hooks or repository programs) and the worktree / integration manager
@@ -366,8 +381,8 @@ UsageBudget.cs                the usage budget: the arithmetic and the gate that
 SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
-tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles, checkpoints)
-tests/e2e                    46 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
+tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles, checkpoints, approval modes)
+tests/e2e                    47 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README
@@ -453,6 +468,7 @@ What was built and fixed on the way to v1.0, in order. Every step was tested aga
 - **Waterfall projects and plan approval** - a project's plan waits for your approval before anything reaches the backlog (reject it with feedback and the Architect plans again); Waterfall mode builds one task at a time in the folder itself, without Git; a blocked task stops the project. Every running agent shows its last 5 events on its node.
 - **Project memory** - a versioned Blueprint (requirements with stable IDs, revisions that are never rewritten) and a memory of the plan, the tasks and the known issues, kept by the app beside the board and shown in the Project panel. No new AI calls.
 - **Context Builder** - project prompts are built from the approved blueprint and the memory within a configurable budget (essentials never cut); memory updates only from validated reports; freshness by file hashes; cost per verified task, estimated apart from reported.
+- **Approval modes and interventions** - Manual / Supervised / Autonomous at project level, switchable at safe boundaries; requests applied between agent runs; versioned requirement and architecture changes with completed work kept; a read-only Project Chat answering from stored data (optional *Ask with AI*); external actions blocked until explicitly authorized.
 - **Checkpoints and recovery** - a checkpoint (files, board, memory) after every approved task, restore with typed confirmation and Undo, outside changes never overwritten silently, secrets never captured; test evidence reused only while its files, manifests, configuration and tool executables are unchanged; no-progress detection.
 - **Agent contracts** - every project role answers a JSON contract the app validates (one correction run, never a loop); every mandatory requirement is covered by a task or deferred with a reason; stable criterion and test IDs; a task completes only on a valid, consistent review, also in Economy; observed command evidence kept apart from what agents report.
 

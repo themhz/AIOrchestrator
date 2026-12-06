@@ -470,3 +470,18 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .proj-memory-error { margin: 8px 0; }
 .proj-memory .proj-entry-more summary { font-weight: normal; font-size: 0.8em; color: #57606a; }
 .proj-entry-full { white-space: pre-wrap; max-height: 20em; overflow: auto; margin: 2px 0; font-size: 0.85em; }
+
+/* Phase 5: approval mode, acceptance of tasks, authorizations, requests and the Project Chat */
+.proj-approval-row .proj-approval-mode { min-width: 9rem; }
+.proj-accept-box, .proj-authorize-box, .proj-arch-diff { margin: .5rem 0; padding: .5rem .75rem; border: 1px solid var(--border, #3a3f4b); border-radius: 6px; }
+.proj-accept-task { margin: .35rem 0; }
+.proj-sendback-text, .proj-req-text { width: 100%; box-sizing: border-box; margin: .35rem 0; }
+.proj-steer, .proj-chat { margin: .6rem 0; }
+.proj-req-row { flex-wrap: wrap; gap: .4rem; }
+.proj-requests { margin: .4rem 0 0 1rem; padding: 0; font-size: .85rem; }
+.proj-request[data-status="Refused"] .proj-request-status { color: #e5736b; }
+.proj-request[data-status="Applied"] .proj-request-status { color: #6bbf7a; }
+.proj-chat-log { max-height: 16rem; overflow-y: auto; margin: .35rem 0; }
+.proj-chat-line { margin: .25rem 0; }
+.proj-chat-text { white-space: pre-wrap; }
+.proj-chat-input { flex: 1; min-width: 12rem; }

@@ -58,6 +58,20 @@ public sealed class ProjectInfo
     public int PlanRejections { get; set; }                        // how many times the person sent a plan back
     public List<Deferral> Deferred { get; set; } = [];             // mandatory requirements the approved plan does not build, each with the Project Manager's reason
     public List<string> FinalRequirements { get; set; } = [];      // the requirements the latest final review found unmet: a corrective plan must cover them
+    // Phase 5 (see Approval.cs): the approval mode, how the current plan was approved, an architecture change the person asked for, interventions and authorizations
+    public ApprovalMode Approval { get; set; }                     // Supervised (today's behaviour) when the file has none
+    public string? PlanApprovedBy { get; set; }                    // "you" or "automatically (Autonomous mode)"
+    public bool ArchitectureChange { get; set; }                   // the plan being made answers an architecture change request: only the person approves it, in every mode
+    public string? ArchitectureRequest { get; set; }               // what the person asked for
+    public string? PreviousArchitecture { get; set; }              // the architecture contract (JSON) before the change: the plan's diff is computed against it
+    private readonly object extrasGate = new();
+    private List<Intervention> interventions = [];
+    private List<Authorization> authorizations = [];
+    public List<Intervention> Interventions { get { lock (extrasGate) return [.. interventions]; } set { lock (extrasGate) interventions = value ?? []; } }
+    public List<Authorization> Authorizations { get { lock (extrasGate) return [.. authorizations]; } set { lock (extrasGate) authorizations = value ?? []; } }
+    internal object ExtrasGate => extrasGate;
+    internal List<Intervention> InterventionList => interventions;
+    internal List<Authorization> AuthorizationList => authorizations;
 }
 
 // A mandatory requirement the plan does not build, and why (the person sees it before approving the plan).
@@ -117,6 +131,8 @@ public sealed class TaskItem
     public List<string> Files { get; set; } = [];                  // the files the plan expects it to touch
     public List<string> Deliverables { get; set; } = [];
     public string? Risk { get; set; }                              // low | medium | high
+    public bool AwaitingAcceptance { get; set; }                   // Manual mode: the Reviewer approved it and it waits for the person's Accept (or Send back)
+    public List<string> PersonFeedback { get; set; } = [];         // the person's instructions for this task (interventions), given to the Developer and the Reviewer
     public ProgressState? Progress { get; set; }                   // the no-progress detection's memory of the last rejection (see ProgressTracker.cs)
     public DeveloperReport? Report { get; set; }                   // the Developer's latest report (its contract)
     public List<CommandEvidence> Evidence { get; set; } = [];      // commands the app observed in the task's runs, with their exit codes
@@ -289,7 +305,7 @@ public sealed class TaskBoard
     // A task the person moves back to Pending starts over: a new round 0, so the evidence and test results of the earlier attempt go
     // (otherwise its observed commands would count as the new round's).
     private static void StartOver(TaskItem task) =>
-        (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults, task.ReviewApproved, task.Progress) = (0, null, TaskIntegration.None, [], [], false, null);
+        (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults, task.ReviewApproved, task.Progress, task.AwaitingAcceptance) = (0, null, TaskIntegration.None, [], [], false, null, false);
 
     private const string ProposedByHand = "Only a project's plan proposes tasks.", AwaitsApproval = "It is part of a plan that waits for your approval in Project.";
 
@@ -383,7 +399,7 @@ public sealed class TaskBoard
         if (mode == ProjectMode.Parallel && (targetBranch is null || targetCommit is null || !BaseBranchPattern.IsMatch(targetBranch) || !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         if (mode == ProjectMode.Waterfall && (targetBranch is not null && !BaseBranchPattern.IsMatch(targetBranch) || targetCommit is not null && !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Mode = mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes };
+        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Approval = Project.Approval, Interventions = Project.Interventions, Authorizations = Project.Authorizations, Mode = mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes };
         (Project.ArchitectId, Project.DeveloperIds) = team;
         return null;
     }
@@ -399,12 +415,13 @@ public sealed class TaskBoard
         return null;
     }
 
-    public string? ApprovePlan()
+    public string? ApprovePlan(string by = "you")
     {
-        if (Project.Status != ProjectStatus.AwaitingApproval) return "No plan is waiting for your approval.";
+        if (Project.Status != ProjectStatus.AwaitingApproval || Project.Phase != ProjectPhase.PlanApproval) return "No plan is waiting for your approval.";
         var now = DateTime.UtcNow;
         foreach (var t in tasks.Where(t => t.State == TaskState.Proposed)) (t.State, t.UpdatedAt) = (TaskState.Pending, now);
-        (Project.Phase, Project.Status, Project.PlanFeedback, Project.Message) = (ProjectPhase.Execution, ProjectStatus.Running, null, null);
+        (Project.Phase, Project.Status, Project.PlanFeedback, Project.Message, Project.PlanApprovedBy) = (ProjectPhase.Execution, ProjectStatus.Running, null, null, by);
+        (Project.ArchitectureChange, Project.ArchitectureRequest, Project.PreviousArchitecture) = (false, null, null);   // (the change is decided)
         return null;
     }
 
@@ -412,7 +429,7 @@ public sealed class TaskBoard
     // review that are sent back are not planned again: the project waits for the person, and Continue runs the final review again.
     public string? RejectPlan(string feedback)
     {
-        if (Project.Status != ProjectStatus.AwaitingApproval) return "No plan is waiting for your approval.";
+        if (Project.Status != ProjectStatus.AwaitingApproval || Project.Phase != ProjectPhase.PlanApproval) return "No plan is waiting for your approval.";
         var why = ExecutionStore.Clean(feedback?.Trim());
         if (string.IsNullOrEmpty(why)) return "Say what should change in the plan.";
         why = Cut(why, MaxFeedback);
@@ -440,7 +457,8 @@ public sealed class TaskBoard
         : null;
 
     // While a project's plan waits for the person, nothing else plans or runs tasks on this board (Generate tasks, Run tasks).
-    public string? ApprovalBlocker => Project.Status == ProjectStatus.AwaitingApproval ? "A project's plan waits for your approval in Project: approve it or send it back first." : null;
+    public string? ApprovalBlocker => Project.Status == ProjectStatus.AwaitingApproval
+        ? (Project.Phase == ProjectPhase.PlanApproval ? "A project's plan waits for your approval in Project: approve it or send it back first." : "A project's task waits for your acceptance in Project: accept it or send it back first.") : null;
 
     // A stopped, failed or "needs attention" project goes on from where it was (nothing that is done is done again).
     public string? ResumeProject()
@@ -450,12 +468,156 @@ public sealed class TaskBoard
         return null;
     }
 
+    // ---- Phase 5: approval modes, acceptance of tasks (Manual), interventions and authorizations (see Approval.cs) ----
+
+    public const int MaxInterventions = 200, MaxInterventionText = 2000, MaxPersonFeedback = 5;
+
+    // The mode can be switched at any time (also while the project runs): every gate reads it when it is reached.
+    public string? SetApproval(ApprovalMode mode)
+    {
+        if (!Enum.IsDefined(mode)) return "Unknown approval mode.";
+        Project.Approval = mode;
+        return null;
+    }
+
+    // Manual mode: the Reviewer approved the task; it waits for the person (not Completed, not merged). Its evidence and test results are already kept.
+    public void HoldForAcceptance(string id)
+    {
+        var t = InState(id, TaskState.InReview);
+        (t.AwaitingAcceptance, t.ReviewApproved, t.Note, t.UpdatedAt) = (true, true, null, DateTime.UtcNow);
+    }
+
+    public IReadOnlyList<TaskItem> AwaitingAcceptance => tasks.Where(t => t.AwaitingAcceptance && t.State == TaskState.InReview).ToList();
+
+    // The person accepts: the task is Completed (Parallel: approved for its merge into the integration branch).
+    public string? Accept(string id)
+    {
+        if (Get(id) is not { AwaitingAcceptance: true, State: TaskState.InReview } t) return $"{id} is not waiting for your acceptance.";
+        t.AwaitingAcceptance = false;
+        if (UseWorktrees) ApproveForIntegration(id); else Approve(id);
+        AfterAcceptance();
+        return null;
+    }
+
+    // The person does not accept: the task goes back to its Developer with the feedback, and the round counts like a Reviewer's rejection.
+    public string? SendBack(string id, string feedback)
+    {
+        if (Get(id) is not { AwaitingAcceptance: true, State: TaskState.InReview } t) return $"{id} is not waiting for your acceptance.";
+        var why = ExecutionStore.Clean(feedback?.Trim());
+        if (string.IsNullOrEmpty(why)) return "Say what should change.";
+        t.AwaitingAcceptance = false; t.ReviewApproved = false;
+        Reject(id, "The person did not accept the task: " + why);
+        AfterAcceptance();
+        return null;
+    }
+
+    // When nothing waits for the person any more, Continue goes on from where the project is.
+    private void AfterAcceptance()
+    {
+        if (Project.Status == ProjectStatus.AwaitingApproval && Project.Phase != ProjectPhase.PlanApproval && !tasks.Any(t => t.AwaitingAcceptance))
+            (Project.Status, Project.Message) = (ProjectStatus.Stopped, "Nothing waits for your acceptance now. Continue goes on.");
+    }
+
+    public string? AddPersonFeedback(string id, string text)
+    {
+        if (Get(id) is not { } t) return $"{id} does not exist.";
+        if (t.State == TaskState.Completed) return $"{id} is Completed: a completed task is kept as it is.";
+        var clean = ExecutionStore.Clean(text?.Trim());
+        if (string.IsNullOrEmpty(clean)) return "Say what the task should do differently.";
+        if (t.PersonFeedback.Count >= MaxPersonFeedback) return $"{id} already has {MaxPersonFeedback} instructions from you: edit the task instead.";
+        t.PersonFeedback.Add(Cut(clean, 600)!);
+        t.UpdatedAt = DateTime.UtcNow;
+        return null;
+    }
+
+    public string? SetPriority(string id, TaskPriority priority)
+    {
+        if (Get(id) is not { } t) return $"{id} does not exist.";
+        if (t.State == TaskState.Completed) return $"{id} is Completed.";
+        if (!Enum.IsDefined(priority)) return "Unknown priority.";
+        (t.Priority, t.UpdatedAt) = (priority, DateTime.UtcNow);
+        return null;
+    }
+
+    // A request is accepted at any time; it is applied at the earliest safe boundary (InterventionApplier).
+    public (Intervention? Request, string? Error) QueueIntervention(InterventionKind kind, string? target, string? op, string text, int? basedOn)
+    {
+        var clean = ExecutionStore.Clean(text?.Trim()) ?? "";
+        if (!Enum.IsDefined(kind)) return (null, "Unknown request.");
+        if (clean.Length == 0 && !(kind == InterventionKind.Priority || (kind == InterventionKind.Requirement && op == "withdraw") || (kind == InterventionKind.Memory && op == "outdate"))) return (null, "Write what you want.");
+        if (clean.Length > MaxInterventionText) return (null, $"At most {MaxInterventionText} characters.");
+        lock (Project.ExtrasGate)
+        {
+            var list = Project.InterventionList;
+            if (list.Count(i => i.Status == InterventionStatus.Queued) >= 50) return (null, "There are 50 requests waiting: wait for them to be applied.");
+            var next = list.Select(i => int.Parse(i.Id.AsSpan(1))).DefaultIfEmpty(0).Max() + 1;
+            var request = new Intervention { Id = "I" + next, Kind = kind, Target = target, Op = op, Text = clean, BasedOnRevision = basedOn, Status = InterventionStatus.Queued, RequestedAt = DateTime.UtcNow };
+            list.Add(request);
+            while (list.Count > MaxInterventions && list.FindIndex(i => i.Status != InterventionStatus.Queued) is var old and >= 0) list.RemoveAt(old);
+            return (request, null);
+        }
+    }
+
+    public IReadOnlyList<Intervention> QueuedInterventions { get { lock (Project.ExtrasGate) return [.. Project.InterventionList.Where(i => i.Status == InterventionStatus.Queued)]; } }
+
+    public void FinishIntervention(string id, InterventionStatus status, string result)
+    {
+        lock (Project.ExtrasGate)
+            if (Project.InterventionList.Find(i => i.Id == id && i.Status == InterventionStatus.Queued) is { } i)
+                (i.Status, i.AppliedAt, i.Result) = (status, DateTime.UtcNow, Cut(ExecutionStore.Clean(result), MaxNote));
+    }
+
+    // The person authorizes one kind of external action for one task (not inherited by another task or run; it ends with the task).
+    public string? Authorize(string taskId, ExternalAction action, string evidence)
+    {
+        if (Get(taskId) is not { } t) return $"{taskId} does not exist.";
+        if (t.State == TaskState.Completed) return $"{taskId} is Completed.";
+        if (!Enum.IsDefined(action)) return "Unknown action.";
+        lock (Project.ExtrasGate)
+        {
+            var list = Project.AuthorizationList;
+            if (list.Any(a => a.TaskId == taskId && a.Action == action)) return null;
+            if (list.Count >= 500) return "Too many authorizations are kept.";
+            var next = list.Select(a => int.Parse(a.Id.AsSpan(1))).DefaultIfEmpty(0).Max() + 1;
+            list.Add(new Authorization { Id = "X" + next, TaskId = taskId, Action = action, Evidence = Cut(ExecutionStore.Clean(evidence) ?? "", 120)!, At = DateTime.UtcNow });
+        }
+        // a task blocked only for this is released
+        if (t.State == TaskState.Blocked && t.Note is { } note && note.StartsWith(AuthorizationNote, StringComparison.Ordinal) && NeedsAuthorization(t, false).Count == 0)
+            (t.State, t.Note, t.UpdatedAt) = (TaskState.Pending, null, DateTime.UtcNow);
+        return null;
+    }
+
+    // The person asks for another architecture: the approved plan is replaced by a new one the Architect makes against it (the existing "send the plan back"
+    // path, so the Project Manager only adds tasks that do not exist yet), and the person approves the result in EVERY mode. Completed work is untouched.
+    public string? RequestArchitectureChange(string text)
+    {
+        if (Project.Phase != ProjectPhase.Execution) return Project.Phase == ProjectPhase.PlanApproval ? "A plan waits for your approval: send it back with your feedback instead."
+            : Project.Phase == ProjectPhase.Done ? "The project is completed: a change after completion is not part of this phase." : "There is no approved plan to change yet: Start the project first.";
+        if (Project.ArchitectureChange) return "An architecture change is already being planned.";
+        var why = ExecutionStore.Clean(text?.Trim());
+        if (string.IsNullOrEmpty(why)) return "Say what should change in the architecture.";
+        Project.ArchitectureChange = true;
+        Project.ArchitectureRequest = Cut(why, MaxInterventionText);
+        Project.PreviousArchitecture = Project.Architecture;
+        (Project.RejectedPlan, Project.Plan, Project.Architecture, Project.PlanningDone) = (Project.Plan, null, null, false);
+        Project.PlanFeedback = Cut("The person asked for an architecture change; the work already completed stays as it is. Change what is needed and keep the rest. The change: " + why, MaxFeedback);
+        Project.Phase = ProjectPhase.Architect;
+        if (Project.Status == ProjectStatus.AwaitingApproval) (Project.Status, Project.Message) = (ProjectStatus.Stopped, "An architecture change was requested. Continue plans it.");
+        return null;
+    }
+
+    public const string AuthorizationNote = "Needs your authorization:";
+    public IReadOnlyList<(ExternalAction Action, string Evidence)> NeedsAuthorization(TaskItem t, bool observed)
+    {
+        lock (Project.ExtrasGate) return ExternalActions.Unauthorized(t, Project.AuthorizationList, observed);
+    }
+
     // Back to "no project": the team stays selected, the tasks stay on the board.
     public void ResetProject()
     {
         RemoveProposed();
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Profile = Project.Profile, Mode = Project.Mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes };
+        Project = new ProjectInfo { Profile = Project.Profile, Approval = Project.Approval, Authorizations = Project.Authorizations, Mode = Project.Mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes };
         (Project.ArchitectId, Project.DeveloperIds) = team;
     }
 
@@ -608,8 +770,8 @@ public sealed class TaskBoard
             var spent = tasks.Where(t => t.Cost is not null).ToDictionary(t => t.Id, t => t.Cost!);
             foreach (var t in old.tasks) if (spent.TryGetValue(t.Id, out var cost)) t.Cost = cost;
             var (now, restored) = (Project, old.Project);
-            (restored.ArchitectId, restored.DeveloperIds, restored.Profile, restored.ContextTokens, restored.CheckpointKeep, restored.StallRounds, restored.CheckpointExcludes, restored.PhaseCosts, restored.ExecutionId) =
-                (now.ArchitectId, now.DeveloperIds, now.Profile, now.ContextTokens, now.CheckpointKeep, now.StallRounds, now.CheckpointExcludes, now.PhaseCosts, now.ExecutionId);
+            (restored.ArchitectId, restored.DeveloperIds, restored.Profile, restored.Approval, restored.Interventions, restored.Authorizations, restored.ContextTokens, restored.CheckpointKeep, restored.StallRounds, restored.CheckpointExcludes, restored.PhaseCosts, restored.ExecutionId) =
+                (now.ArchitectId, now.DeveloperIds, now.Profile, now.Approval, now.Interventions, now.Authorizations, now.ContextTokens, now.CheckpointKeep, now.StallRounds, now.CheckpointExcludes, now.PhaseCosts, now.ExecutionId);
             restored.Status = ProjectStatus.Stopped;
             restored.Message = ExecutionStore.Clean(message);
             tasks.Clear();
@@ -826,6 +988,8 @@ public sealed class TaskBoard
             var shape = ValidateShape(new TaskInput(t.Title, t.Description, t.Priority, t.AcceptanceCriteria, t.Dependencies, t.AssignedAgentId, t.State));
             if (shape is not null) throw Bad($"{t.Id}: {shape}");
             if (t.Dependencies.Distinct().Count() != t.Dependencies.Count) throw Bad($"{t.Id} lists a dependency twice.");
+            t.PersonFeedback ??= [];
+            if (t.PersonFeedback.Count > MaxPersonFeedback || t.PersonFeedback.Any(f => f is null || f.Length > 700)) throw Bad($"{t.Id} has invalid instructions.");
             if (t.Rounds is < 0 or > 1000 || (t.ReviewFeedback?.Length ?? 0) > MaxFeedback + 20 || (t.Result?.Length ?? 0) > MaxResult + 20 || (t.Note?.Length ?? 0) > MaxNote + 20)
                 throw Bad($"{t.Id} has invalid work data.");
             if (!Enum.IsDefined(t.Integration) || (t.Worktree is not null && !GoodPath(t.Worktree)) || (t.Branch is not null && !TaskBranchPattern.IsMatch(t.Branch)) || (t.IntegratedCommit is not null && !CommitPattern.IsMatch(t.IntegratedCommit)))
@@ -858,6 +1022,17 @@ public sealed class TaskBoard
         project.PhaseCosts ??= [];
         project.CheckpointExcludes ??= [];
         if (project.ExternalNotice is { } notice && (notice.Length > 2000 || notice.Any(c => char.IsControl(c) && c != '\n'))) throw Bad("the notice about outside changes is invalid.");
+        if (!Enum.IsDefined(project.Approval) || (project.PlanApprovedBy?.Length ?? 0) > 100 || (project.ArchitectureRequest?.Length ?? 0) > MaxInterventionText + 20 || (project.PreviousArchitecture?.Length ?? 0) > MaxPlanText + 20)
+            throw Bad("the project's approval data is invalid.");
+        {
+            var interventions = project.Interventions; var authorizations = project.Authorizations;
+            if (interventions.Count > MaxInterventions + 50 || interventions.Any(i => i is null || i.Id is null || !System.Text.RegularExpressions.Regex.IsMatch(i.Id, @"^I[1-9]\d{0,5}$") || !Enum.IsDefined(i.Kind) || !Enum.IsDefined(i.Status)
+                    || (i.Text?.Length ?? 0) > MaxInterventionText + 20 || (i.Result?.Length ?? 0) > MaxNote + 20 || (i.Target?.Length ?? 0) > 100 || (i.Op?.Length ?? 0) > 20) || interventions.Select(i => i.Id).Distinct().Count() != interventions.Count)
+                throw Bad("the interventions are invalid.");
+            if (authorizations.Count > 500 || authorizations.Any(a => a is null || a.Id is null || !System.Text.RegularExpressions.Regex.IsMatch(a.Id, @"^X[1-9]\d{0,5}$") || !Enum.IsDefined(a.Action) || a.TaskId is null || !System.Text.RegularExpressions.Regex.IsMatch(a.TaskId, @"^task-[1-9]\d{0,5}$") || (a.Evidence?.Length ?? 0) > 200))
+                throw Bad("the authorizations are invalid.");
+            project.Interventions = [.. interventions.Select(i => { i.Text ??= ""; return i; })];
+        }
         if (project.CheckpointKeep is { } keep && (keep < CheckpointStore.MinKeep || keep > CheckpointStore.MaxKeep)) throw Bad("the number of checkpoints kept is invalid.");
         if (project.StallRounds is { } stall && stall != 0 && (stall < 2 || stall > 5)) throw Bad("the no-progress limit is invalid.");
         if (CheckpointPolicy.ValidateUser(project.CheckpointExcludes) is not null) throw Bad("the checkpoint exclude patterns are invalid.");

@@ -249,7 +249,7 @@ public partial class Home
         if (parallel && projGit is { Problem: { } gitProblem }) return gitProblem;
         if (parallel && projGit is { IsRepo: true, Branch: null }) return "The workspace is on a detached HEAD: check out a branch first.";
         if (projMemoryError is not null) return projMemoryError;
-        if (board.Project.Status == ProjectStatus.AwaitingApproval) return "The plan waits for your approval below.";
+        if (board.Project.Status == ProjectStatus.AwaitingApproval) return board.Project.Phase == ProjectPhase.PlanApproval ? "The plan waits for your approval below." : "A task waits for your acceptance below.";
         if (board.Project.Status == ProjectStatus.Completed) return board.Project.IntegratedCommit is null ? "The project is completed: approve its integration below, or reset it." : "The project is completed and integrated: reset it to start another.";
         return NewDirector().Validate();
     }
@@ -307,6 +307,7 @@ public partial class Home
             if (director.MemoryProblem is { } memoryProblem) report.Add(memoryProblem);   // the work went on; the memory catches up at the next save or run
             return new ExecutionOutcome(report, result.Status is ProjectStatus.Failed or ProjectStatus.NeedsAttention ? result.Message : null);
         });
+        if (board is { } ended && ended.QueuedInterventions.Count > 0) ApplyRequestsNow();   // requests that arrived where no boundary came (e.g. during the final review)
         foreach (var page in rs.Viewers())   // on every page that shows the run (also one opened after it started)
         {
             _ = page.InvokeAsync(() => { page.LoadProjectMemory(); page.LoadEvidence(); page.StateHasChanged(); });
@@ -314,9 +315,168 @@ public partial class Home
         }
     }
 
+
+    // ---- Phase 5: approval mode, requests, acceptance of tasks, authorizations and the Project Chat (Approval.cs, Interventions.cs, ProjectChat.cs) ----
+
+    private string projReqKind = "Feedback", projReqTarget = "", projReqOp = "add", projReqText = "", projReqPriority = "High", projSendBackText = "", projChatInput = "", projChatPending = "";
+    private bool projAsking;
+    private string? projSteerNotice;
+    // The chat of a project is kept (last 200 messages, redacted) in ChatStore.cs: it survives a reload of the page and a restart of the app. It is shown, never sent to an agent.
+    private static readonly Dictionary<string, List<ChatMessage>> chats = [];   // per workflow and workspace: the loaded copy
+    private string? projChatProblem;
+
+    private List<ChatMessage> ChatSnapshot()
+    {
+        lock (chats)
+        {
+            if (!chats.TryGetValue(RunKey, out var l))
+            {
+                var (saved, problem) = wfName is null ? ([], null) : ChatStore.Default.Load(wfName, board?.Workspace ?? workspace);
+                chats[RunKey] = l = [.. saved];
+                projChatProblem = problem;
+            }
+            return [.. l];
+        }
+    }
+    private void AddChat(string who, string text, string? source)
+    {
+        _ = ChatSnapshot();   // (loads the saved history first)
+        lock (chats)
+        {
+            var l = chats[RunKey];
+            l.Add(ChatStore.Clean(who, text, source, DateTime.Now));
+            if (l.Count > ChatStore.MaxMessages) l.RemoveRange(0, l.Count - ChatStore.MaxMessages);
+            if (wfName is not null && ChatStore.Default.Append(wfName, board?.Workspace ?? workspace, who, text, source) is { } problem) projChatProblem = problem;
+        }
+    }
+
+    private bool ProjectActive => running || board is { Project.Status: ProjectStatus.Running };
+
+    // The mode can be switched at any time; every gate reads it when it is reached. While a run is under way only memory changes (the run saves the board itself).
+    private void SetApproval(ChangeEventArgs e)
+    {
+        if (board is null || !Enum.TryParse<ApprovalMode>(e.Value?.ToString(), out var mode)) return;
+        if (board.SetApproval(mode) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (!ProjectActive) TrySaveBoard();
+        projSteerNotice = ProjectActive ? $"Approval mode: {mode}. It counts from the next gate (the current step goes on as it is)." : $"Approval mode: {mode}.";
+    }
+
+    private int BlueprintRevision => projMemory?.Revisions.Count ?? 0;
+
+    private void SetReqKind(ChangeEventArgs e) { projReqKind = e.Value?.ToString() ?? "Feedback"; projReqTarget = ""; projReqOp = projReqKind == "Memory" ? "note" : "add"; }
+    private void SetReqTarget(ChangeEventArgs e) => projReqTarget = e.Value?.ToString() ?? "";
+    private void SetReqPriority(ChangeEventArgs e) => projReqPriority = e.Value?.ToString() ?? "High";
+    private void SetReqOp(ChangeEventArgs e) { projReqOp = e.Value?.ToString() ?? "add"; projReqTarget = ""; }
+    private void ChatKey(Microsoft.AspNetCore.Components.Web.KeyboardEventArgs e) { if (e.Key == "Enter") SendChat(); }
+
+    private bool ReqReady => board is not null && Enum.TryParse<InterventionKind>(projReqKind, out var k) && k switch
+    {
+        InterventionKind.Feedback => projReqTarget.Length > 0 && !string.IsNullOrWhiteSpace(projReqText),
+        InterventionKind.Priority => projReqTarget.Length > 0,
+        InterventionKind.Requirement => projReqOp == "add" ? !string.IsNullOrWhiteSpace(projReqText) : projReqTarget.Length > 0 && (projReqOp == "withdraw" || !string.IsNullOrWhiteSpace(projReqText)),
+        InterventionKind.Memory => projReqOp == "outdate" ? projReqTarget.Length > 0 : !string.IsNullOrWhiteSpace(projReqText),
+        _ => !string.IsNullOrWhiteSpace(projReqText),
+    };
+
+    private void SendRequest()
+    {
+        if (board is null || !Enum.TryParse<InterventionKind>(projReqKind, out var kind)) return;
+        string? target = null, op = null; var text = projReqText;
+        switch (kind)
+        {
+            case InterventionKind.Feedback: target = projReqTarget; break;
+            case InterventionKind.Priority: target = projReqTarget; op = projReqPriority; text = ""; break;
+            case InterventionKind.Requirement: op = projReqOp; target = op == "add" ? null : projReqTarget; if (op == "withdraw") text = ""; break;
+            case InterventionKind.Memory: op = projReqOp is "note" or "outdate" ? projReqOp : "note"; target = op == "outdate" ? projReqTarget : null; if (op == "outdate") text = ""; break;
+        }
+        var (request, error) = board.QueueIntervention(kind, target, op, text, kind == InterventionKind.Requirement ? BlueprintRevision : null);
+        if (error is not null) { projSteerNotice = error; return; }
+        projReqText = "";
+        if (ProjectActive) { projSteerNotice = $"{request!.Id} is queued: it is applied between agent runs, at the earliest safe boundary."; return; }
+        ApplyRequestsNow();
+    }
+
+    // No agent runs: the queued requests are applied at once.
+    private void ApplyRequestsNow()
+    {
+        if (board is null || wfName is null || workspace is null || ProjectActive) return;
+        try
+        {
+            var result = NewDirector().ApplyRequests();
+            TrySaveBoard();
+            LoadProjectMemory();
+            if (result.Applied > 0) projSteerNotice = board.Project.Interventions.LastOrDefault() is { } last ? $"{last.Id} {last.Status}: {last.Result}" : null;
+            else if (board.QueuedInterventions.Count > 0) projSteerNotice = "Queued: an architecture change waits until no task is under way.";
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or ArgumentException) { projSteerNotice = "The request could not be applied: " + ex.Message; }
+    }
+
+    private async Task AcceptTaskAsync(string id)
+    {
+        if (ProjectActive || board is null) return;
+        var error = await NewDirector().AcceptTaskAsync(id, CancellationToken.None);
+        LoadProjectMemory(); LoadEvidence();
+        if (error is not null) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (!TrySaveBoard()) return;
+        if (board.ResumeBlocker is null && board.Project.Status == ProjectStatus.Stopped && ProjectBlocker() is null) await ContinueProjectAsync();   // (nothing else waits: the project goes on)
+    }
+
+    private async Task SendBackTaskAsync(string id)
+    {
+        if (ProjectActive || board is null) return;
+        var error = NewDirector().SendBackTask(id, projSendBackText);
+        LoadProjectMemory();
+        if (error is not null) { (projNotice, projNoticeIsError) = (error, true); return; }
+        projSendBackText = "";
+        if (!TrySaveBoard()) return;
+        if (board.ResumeBlocker is null && board.Project.Status == ProjectStatus.Stopped && ProjectBlocker() is null) await ContinueProjectAsync();
+    }
+
+    private void AuthorizeAction(string taskId, ExternalAction action, string evidence)
+    {
+        if (board is null || ProjectActive) return;
+        if (board.Authorize(taskId, action, evidence) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = ($"Authorized for {taskId}: {ExternalActions.Name(action)}. Continue to go on.", false);
+    }
+
+    private IReadOnlyList<string> LiveLines() => [.. nodes.Where(n => n.Status == NodeStatus.Running).Select(n => $"{n.Agent.Name} is running ({taskPhase})")];
+
+    private ProjectSnapshot Snapshot() => ProjectSnapshot.Build(board!, projMemory, projCheckpoints, running ? LiveLines() : []);
+
+    private void SendChat()
+    {
+        var q = projChatInput.Trim();
+        if (q.Length == 0 || board is null) return;
+        projChatInput = "";
+        AddChat("You", q, null);
+        var (answer, source) = ProjectChat.Answer(q, Snapshot());
+        if (answer is null) { projChatPending = q; AddChat("Project", "I can't answer that from the stored data, and nothing was sent to an AI. " + ProjectChat.Help, "no AI call"); }
+        else { projChatPending = ""; AddChat("Project", answer, source); }
+    }
+
+    // "Ask with AI": one read-only run with only the lines of the stored data that concern the question. It changes nothing and does not start a project run.
+    private async Task AskAiAsync()
+    {
+        var q = projChatInput.Trim().Length > 0 ? projChatInput.Trim() : projChatPending;
+        if (q.Length == 0 || board is null || projAsking) return;
+        if (BudgetGate() is { } budget) { AddChat("Project", "The usage budget does not allow a new agent run now: " + budget, null); return; }
+        if (projChatInput.Trim().Length > 0) AddChat("You", q, null);
+        projChatInput = ""; projChatPending = "";
+        projAsking = true;
+        await InvokeAsync(StateHasChanged);
+        try
+        {
+            var snapshot = Snapshot();
+            var (answer, error) = await NewDirector().AskAsync(q, ProjectChat.ContextFor(q, snapshot), CancellationToken.None);
+            AddChat("Project (AI)", answer ?? error ?? "No answer.", answer is null ? null : "one read-only run, only the data that concerns the question");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or ArgumentException) { AddChat("Project", "The question could not be asked: " + ex.Message, null); }
+        finally { projAsking = false; }
+    }
+
     // ---- the plan approval: nothing reaches the backlog before the person approves the plan ----
 
-    private bool PlanDecisionReady => !running && board is { Project.Status: ProjectStatus.AwaitingApproval } && workspace is not null && WorkspaceBlocker() is null;
+    private bool PlanDecisionReady => !running && board is { Project.Status: ProjectStatus.AwaitingApproval, Project.Phase: ProjectPhase.PlanApproval } && workspace is not null && WorkspaceBlocker() is null;
 
     private async Task ApprovePlanAsync()
     {

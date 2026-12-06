@@ -97,6 +97,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
     // The reasons of the revisions that carry the Architect's blueprint, and who may write them
     public const string ArchitectReason = "Architect plan";   // the Architect's contract: Proposed items (author agent-N/architect)
     public const string ApprovedReason = "Plan approved";     // the person's approval: the same items Approved (author user)
+    public const string AutoApprovedReason = "Plan approved automatically";   // Autonomous mode (Phase 5): the same items Approved by the app after validation, never by "user"
     public const string OutdatedReason = "Plan outdated";     // the plan was sent back or the project restarted: the items are removed (author app)
 
     private static readonly Dictionary<BlueprintKind, char> Prefix = new()
@@ -212,7 +213,7 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             if (c.Refs is null || c.Refs.Count > MaxRefs) return (null, Err($"at most {MaxRefs} refs."));
             if (c.Refs.FirstOrDefault(r => r is null || !(TaskId().IsMatch(r) || ids.Contains(r) || r == c.Id)) is { } unknown) return (null, Err($"unknown ref '{unknown}'."));
             var status = c.Status ?? MemoryStatus.Assumed;
-            if (status == MemoryStatus.Approved && !(author == "user" && why == ApprovedReason && c.Op == ChangeOp.Update && c.Kind != BlueprintKind.Requirement))
+            if (status == MemoryStatus.Approved && !((author == "user" && why == ApprovedReason || author == "app" && why == AutoApprovedReason) && c.Op == ChangeOp.Update && c.Kind != BlueprintKind.Requirement))
             {
                 if (corrections is null) return (null, Err("an item is Approved only by the person's plan approval (and a requirement never is)."));
                 corrections.Add($"{c.Id} was Approved in the file without the person's approval: it is read as Proposed.");
@@ -311,8 +312,11 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
             var parts = RequirementText.Split(requirementsText ?? "").Select(p => (Text: Redaction.Redact(p.Text).Trim(), p.Line)).Where(p => p.Text.Length > 0).ToList();
             if (parts.FirstOrDefault(p => p.Text.Length > MaxRequirementText) is { Text: not null } longOne)
                 return $"Requirement starting on line {longOne.Line} is longer than {MaxRequirementText} characters: split it.";
-            var wanted = parts.DistinctBy(p => RequirementText.Normalize(p.Text)).Select(p => p.Text).ToList();
-            var current = active.Values.Where(i => i.Kind == BlueprintKind.Requirement).OrderBy(i => Number(i.Id)).ToList();
+            // what the person added or changed (Phase 5) is pinned: it is not matched, replaced or removed here, and the line it replaced is not a new requirement
+            var (pinned, retired) = PersonState();
+            var pinnedTexts = active.Values.Where(i => pinned.Contains(i.Id)).Select(i => RequirementText.Normalize(i.Text)).ToHashSet();
+            var wanted = parts.DistinctBy(p => RequirementText.Normalize(p.Text)).Where(p => !retired.Contains(RequirementText.Normalize(p.Text)) && !pinnedTexts.Contains(RequirementText.Normalize(p.Text))).Select(p => p.Text).ToList();
+            var current = active.Values.Where(i => i.Kind == BlueprintKind.Requirement && !pinned.Contains(i.Id)).OrderBy(i => Number(i.Id)).ToList();
 
             var leftOld = current.ToList();
             var leftNew = Enumerable.Range(0, wanted.Count).ToList();
@@ -414,10 +418,11 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
                         }
                     }
                 }
-                if (executing && plan.Status == MemoryStatus.Proposed) Mark(plan, MemoryStatus.Approved, "user");
+                var automatic = p.PlanApprovedBy?.StartsWith("automatically", StringComparison.Ordinal) == true;   // Autonomous mode: the app approved it, and says so
+                if (executing && plan.Status == MemoryStatus.Proposed) Mark(plan, MemoryStatus.Approved, automatic ? "app" : "user");
                 if (executing && active.Values.Where(i => i.Kind != BlueprintKind.Requirement && i.Status == MemoryStatus.Proposed).OrderBy(i => i.Kind).ThenBy(i => Number(i.Id)).ToList() is { Count: > 0 } proposed)
                 {
-                    if (Commit("user", ApprovedReason, [.. proposed.Select(i => new BlueprintChange { Op = ChangeOp.Update, Kind = i.Kind, Id = i.Id, Text = i.Text, Essential = i.Essential, Status = MemoryStatus.Approved, Files = i.Files, Refs = i.Refs })]) is { } error)
+                    if (Commit(automatic ? "app" : "user", automatic ? AutoApprovedReason : ApprovedReason, [.. proposed.Select(i => new BlueprintChange { Op = ChangeOp.Update, Kind = i.Kind, Id = i.Id, Text = i.Text, Essential = i.Essential, Status = MemoryStatus.Approved, Files = i.Files, Refs = i.Refs })]) is { } error)
                         throw new InvalidOperationException(error);
                     changed = true;
                 }

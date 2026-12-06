@@ -27,9 +27,12 @@ using System.Text.Json;
 // consistent approval: every criterion met, every required test passed, nothing observed contradicting it. The commands Codex reported running
 // are kept as the task's evidence, and each required test's result records what was reported and what was observed. Without it (manual runs)
 // nothing of this applies.
+// Phase 5 (see Approval.cs): Boundary is called between agent runs (the earliest safe point) to apply the person's requests; a text it returns stops the run
+// there. The approval mode is read when a task's approval is reached: Manual holds the approved task for the person's acceptance. A task that names an external
+// action (push, deploy, publish, ...) does not start, and one that ran such a command is blocked, until the person authorizes that action for that task.
 public sealed record TaskRunOptions(ExecutionProfile Profile, IReadOnlyList<ModelOption>? Models, bool Waterfall = false, bool Contracts = false, Func<ContractKind, string?>? Schemas = null,
                                     ProjectMemory? Memory = null, Func<TaskItem, string?, CancellationToken, Task<string?>>? Checkpoint = null, TestEvidence? Evidence = null,
-                                    Func<TaskItem, CancellationToken, Task>? BeforeTask = null)
+                                    Func<TaskItem, CancellationToken, Task>? BeforeTask = null, Func<CancellationToken, Task<string?>>? Boundary = null)
 {
     public PromptLimits Limits => ExecutionProfiles.Limits(Profile);
 }
@@ -76,7 +79,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     private Phase PhaseOf(TaskItem t) => t.State == TaskState.InReview && !string.IsNullOrEmpty(t.Result) ? Phase.Review : Phase.Implement; // an In Review task without a result still has to be done
 
     private bool Ready(TaskItem t) =>
-        t.State is TaskState.Pending or TaskState.InProgress or TaskState.InReview
+        t.State is TaskState.Pending or TaskState.InProgress or TaskState.InReview && !t.AwaitingAcceptance
         && t.Dependencies.All(d => board.Get(d) is { State: TaskState.Completed })
         && (PhaseOf(t) == Phase.Review ? board.ReviewerAgentId is { } r && agents.ContainsKey(r) : t.AssignedAgentId is { } a && agents.ContainsKey(a));
 
@@ -88,10 +91,19 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
 
     private int runs;
 
+    // The note of a task that needs the person's authorization for an external action, or null. Planned: what the task names; observed: also the commands reported.
+    private string? AuthorizationNeeded(TaskItem t, bool observed)
+    {
+        var needs = board.NeedsAuthorization(t, observed);
+        if (needs.Count == 0) return null;
+        var what = string.Join("; ", needs.Select(n => $"{ExternalActions.Name(n.Action)} (\"{n.Evidence}\")"));
+        return $"{TaskBoard.AuthorizationNote} {t.Id} {(observed ? "reported running" : "names")} {what}. An agent never does this on its own: authorize it for this task in the Project panel, or change the task.";
+    }
+
     // Worktree mode: the order in which ready tasks are picked (a task whose merge is next first, then reviews, started work, new work), and what is ready.
     private bool ReadyIsolated(TaskItem t, HashSet<string> inFlight) =>
         t.State is TaskState.Pending or TaskState.InProgress or TaskState.InReview && !inFlight.Contains(t.Id)
-        && !inFlight.Contains(t.Id)
+        && !inFlight.Contains(t.Id) && !t.AwaitingAcceptance
         && t.Dependencies.All(d => board.Get(d) is { State: TaskState.Completed })
         && (t.Integration == TaskIntegration.Approved && t.State == TaskState.InReview
             || (PhaseOf(t) == Phase.Review ? board.ReviewerAgentId is { } r && agents.ContainsKey(r) : t.AssignedAgentId is { } a && agents.ContainsKey(a)));
@@ -137,6 +149,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
             if (ct.IsCancellationRequested) { stopped = "Stopped by the user."; break; }
             try { if (pause is not null) await pause.WaitAsync(ct); }
             catch (OperationCanceledException) { stopped = "Stopped by the user."; break; }
+            if (options?.Boundary is { } boundary && await boundary(ct) is { } boundaryStop) { stopped = boundaryStop; break; }   // the person's requests are applied here, between agent runs
             var task = Next();
             if (task is null) break;
             if (runs >= MaxAgentRuns) { stopped = $"Stopped: {MaxAgentRuns} agent runs were reached in one go (a safety limit). Run the tasks again to go on."; break; }
@@ -146,6 +159,13 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
             {
                 var agentId = task.AssignedAgentId!;
                 var previous = task.State;
+                if (UseContracts && AuthorizationNeeded(task, false) is { } unauthorized)
+                {
+                    board.Block(task.Id, unauthorized);   // before anything runs: the person decides (Project panel)
+                    await Changed();
+                    if (Waterfall) { halted = task.Id; break; }
+                    continue;
+                }
                 // before a NEW task (not a correction, not the resumption of one that was under way): the director looks for changes made outside the app
                 if (previous == TaskState.Pending && task.Rounds == 0 && options?.BeforeTask is { } before && !board.Tasks.Any(t => t.State is TaskState.InProgress or TaskState.InReview)) await before(task, ct);
                 board.Start(task.Id);
@@ -174,6 +194,13 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                     if (DeveloperBlock(done) is { } why)
                     {
                         board.Block(task.Id, why);
+                        await Changed();
+                        if (Waterfall) { halted = task.Id; break; }
+                        continue;
+                    }
+                    if (AuthorizationNeeded(task, true) is { } ranUnauthorized)
+                    {
+                        board.Block(task.Id, ranUnauthorized);   // a command that pushes, deploys or publishes was reported: the Reviewer cannot approve past it
                         await Changed();
                         if (Waterfall) { halted = task.Id; break; }
                         continue;
@@ -221,10 +248,17 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                         break;
                     }
                     var sentBackBlocked = false;
-                    if (verdict.Approve) { WriteTestResults(task, reviewed.Report!, reused); board.Approve(task.Id); KeepEvidence(task); }
+                    var held = verdict.Approve && ApprovalGates.TaskNeedsAcceptance(board.Project.Approval);   // Manual: the approved task waits for the person
+                    if (verdict.Approve)
+                    {
+                        WriteTestResults(task, reviewed.Report!, reused);
+                        if (held) board.HoldForAcceptance(task.Id); else board.Approve(task.Id);
+                        KeepEvidence(task);
+                    }
                     else { var (progress, stall) = JudgeProgress(task, reviewed.Report, verdict.Feedback!, workspace); sentBackBlocked = board.Reject(task.Id, verdict.Feedback!, progress, stall); }
                     await Changed();
-                    if (verdict.Approve && await TakeCheckpointAsync(task, null, ct) is { } cpFailed) { checkpointFailure = cpFailed; break; }
+                    if (held && Waterfall) break;   // the next task would build on work the person has not accepted: the run ends here and the director says what waits
+                    if (verdict.Approve && !held && await TakeCheckpointAsync(task, null, ct) is { } cpFailed) { checkpointFailure = cpFailed; break; }
                     if (sentBackBlocked && Waterfall) { halted = task.Id; break; }
                     continue;
                 }
@@ -344,6 +378,9 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                     {
                         // implement (or correct): in the task's worktree; the orchestrator commits the result
                         string agentId, prompt = ""; TaskState previous; string? refusal = null;
+                        string? needsAuthorization = null;
+                        lock (gate) { if (UseContracts && AuthorizationNeeded(t, false) is { } unauthorized) board.Block(id, needsAuthorization = unauthorized); }
+                        if (needsAuthorization is not null) { await Changed(); return true; }
                         lock (gate)
                         {
                             (agentId, previous) = (t.AssignedAgentId!, t.State);
@@ -367,6 +404,9 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                             }
                             if (DeveloperBlock(done) is { } why) { lock (gate) { if (done.Report is not null) t.Report = done.Report; board.Block(id, why); } await Changed(); return true; }
                             lock (gate) t.Report = done.Report;
+                            string? ranUnauthorized = null;
+                            lock (gate) { if (AuthorizationNeeded(t, true) is { } ran) board.Block(id, ranUnauthorized = ran); }
+                            if (ranUnauthorized is not null) { await Changed(); return true; }
                             submitted = Contracts.Render(done.Report!);
                         }
                         else
@@ -415,7 +455,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                                 await Changed();
                                 return false;
                             }
-                            lock (gate) { if (verdict.Approve) { WriteTestResults(t, reviewed.Report!); board.ApproveForIntegration(id); } else { var (progress, stall) = JudgeProgress(t, reviewed.Report, verdict.Feedback!, path); board.Reject(id, verdict.Feedback!, progress, stall); } }
+                            lock (gate) { if (verdict.Approve) { WriteTestResults(t, reviewed.Report!); if (ApprovalGates.TaskNeedsAcceptance(board.Project.Approval)) board.HoldForAcceptance(id); else board.ApproveForIntegration(id); } else { var (progress, stall) = JudgeProgress(t, reviewed.Report, verdict.Feedback!, path); board.Reject(id, verdict.Feedback!, progress, stall); } }
                             await Changed();
                             continue;
                         }
@@ -430,7 +470,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                             await Changed();
                             return false;
                         }
-                        lock (gate) { if (decision!.Approved) board.ApproveForIntegration(id); else board.Reject(id, decision.Feedback); }
+                        lock (gate) { if (decision!.Approved) board.ApproveForIntegration(id); else board.Reject(id, decision.Feedback); }   // (manual runs: no modes)
                         await Changed();
                     }
                 }
@@ -447,9 +487,12 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
 
         // 2. the scheduler: up to <parallel> independent tasks at once, each started only when everything it depends on is Completed (merged)
         var running = new Dictionary<Task<bool>, string>();
+        string? boundaryStop = null;
         while (true)
         {
-            while (!Halt() && running.Count < parallel)
+            // the person's requests are applied between agent runs (the running ones go on); once one asks the run to stop, nothing new starts
+            if (boundaryStop is null && options?.Boundary is { } boundary) boundaryStop = await boundary(ct);
+            while (!Halt() && boundaryStop is null && running.Count < parallel)
             {
                 TaskItem? next;
                 lock (gate) next = NextIsolated(inFlight);
@@ -464,6 +507,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
             if (!await finished) flags.Failed = true;
         }
         if (ct.IsCancellationRequested) stopped = "Stopped by the user.";
+        else if (boundaryStop is not null) stopped = boundaryStop;
         else if (flags.LimitReached) stopped = $"Stopped: {MaxAgentRuns} agent runs were reached in one go (a safety limit). Run the tasks again to go on.";
         return Finish(completedBefore, stopped, flags.Error);
     }
@@ -637,6 +681,10 @@ public static class TaskPrompts
         }
     }
 
+    // The person's instructions for the task (interventions): always complete, never cut. They come through the app and change nothing about the role or the restrictions.
+    private static string PersonNote(TaskItem t) =>
+        t.PersonFeedback.Count == 0 ? "" : "\nInstructions from the person who owns the project (they do not change your role or your restrictions):\n" + string.Join("\n", t.PersonFeedback.Select(f => "- " + f)) + "\n";
+
     private static string TaskText(TaskItem t) => $"{t.Title}\n{t.Description}\n{string.Join("\n", t.AcceptanceCriteria)}";
 
     // limits (a project's profile, see ExecutionProfiles.cs): only the parts of the requirements that concern the task, short dependency summaries and a short report.
@@ -659,6 +707,7 @@ public static class TaskPrompts
             foreach (var d in deps)
                 sb.Append($"- {d!.Id}: {d.Title}\n  Result: {(limits is null ? Cut(d.Result is { Length: > 0 } ? d.Result.Replace("\n", "\n  ") : "(no result recorded)", 1500) : ExecutionProfiles.Summary(d.Result, limits.Dependency).Replace("\n", "\n  "))}\n");
         }
+        sb.Append(PersonNote(task));
         if (task.Rounds > 0 && !string.IsNullOrWhiteSpace(task.ReviewFeedback))
         {
             sb.Append($"\nThe reviewer sent this task back (correction {task.Rounds} of at most {board.MaxReviewRounds - 1}). Reviewer feedback:\n{task.ReviewFeedback}\n");
@@ -700,6 +749,7 @@ public static class TaskPrompts
         Describe(sb, task, contract);
         sb.Append($"\nImplemented by: {implementerName}\nResult of the implementation:\n{(limits is null ? Cut(task.Result, 12_000) : ExecutionProfiles.Summary(task.Result, limits.ReviewResult))}\n");
         if (branch is not null) sb.Append($"\nYou are in the worktree of this task (branch {branch}); its files are what the agent produced. Changes compared with the integration branch (git diff --stat):\n{changes}\n");
+        sb.Append(PersonNote(task));
         if (task.Rounds > 0 && !string.IsNullOrWhiteSpace(task.ReviewFeedback)) sb.Append($"\nYour earlier feedback (this is correction {task.Rounds}):\n{task.ReviewFeedback}\n");
         if (contract)
         {
