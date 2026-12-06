@@ -1,0 +1,85 @@
+@* The task dependency graph: one column per dependency layer, an arrow from each task to what it depends on. Each node shows what the task IS (icon, word and colour). Click or Enter selects it; a filter dims the rest. *@
+@using System.Globalization
+<div class="dash-graph-tools" role="group" aria-label="Filter the tasks">
+    @foreach (var (f, label) in Filters)
+    {
+        <button class="secondary dash-filter@(Filter == f ? " is-on" : "")" data-filter="@f" aria-pressed="@(Filter == f)" @onclick="() => SetFilter(f)">@label <span class="dash-muted">@Matching(f)</span></button>
+    }
+</div>
+@if (Model.Tasks.Count == 0)
+{
+    <p class="dash-empty">No tasks yet. They appear here once the plan is made.</p>
+}
+else
+{
+    var (width, height) = Size();
+    <div class="dash-graph-scroll">
+        <svg class="dash-graph" width="@width" height="@height" viewBox="0 0 @width @height" role="group" aria-label="Task dependencies">
+            @foreach (var t in Model.Tasks)
+            {
+                foreach (var d in t.Dependencies)
+                {
+                    if (!pos.TryGetValue(d, out var from) || !pos.TryGetValue(t.Id, out var to)) continue;
+                    var hot = Selected is { Kind: "task" } s && (s.Id == t.Id || s.Id == d);
+                    var (x1, y1, x2, y2) = (from.X + NodeW, from.Y + NodeH / 2, to.X, to.Y + NodeH / 2);
+                    <path class="dash-edge@(hot ? " is-hot" : "")" d="M @x1 @y1 C @(x1 + 28) @y1, @(x2 - 28) @y2, @x2 @y2" />
+                }
+            }
+            @foreach (var t in Model.Tasks)
+            {
+                var p = pos[t.Id];
+                var sel = Selected is { Kind: "task" } ss && ss.Id == t.Id;
+                var dim = !Match(t, Filter);
+                <g class="@NodeClass(t, sel, dim)" data-task="@t.Id" data-standing="@DashFormat.Css(t.Standing)" transform="translate(@p.X @p.Y)"
+                   tabindex="0" role="button" aria-pressed="@sel" aria-label="@t.Id @t.Title: @DashFormat.Label(t.Standing)" @onclick="() => Pick(t.Id)" @onkeydown="e => Key(e, t.Id)">
+                    <title>@t.Id @t.Title — @DashFormat.Label(t.Standing): @t.Why</title>
+                    <rect class="dash-node-box" width="@NodeW" height="@NodeH" rx="9" />
+                    <rect class="dash-node-bar" width="5" height="@NodeH" rx="2" />
+                    <text class="dash-node-id" x="16" y="19">@t.Id@(t.Corrective ? " · fix" : "")</text>
+                    <text class="dash-node-title" x="16" y="35">@DashFormat.Short(t.Title, 24)</text>
+                    <text class="dash-node-state" x="@(NodeW - 10)" y="19" text-anchor="end">@DashFormat.Icon(t.Standing) @DashFormat.Label(t.Standing)</text>
+                </g>
+            }
+        </svg>
+    </div>
+}
+
+@code {
+    [Parameter, EditorRequired] public DashboardModel Model { get; set; } = null!;
+    [Parameter] public DashSel? Selected { get; set; }
+    [Parameter] public string Filter { get; set; } = "all";
+    [Parameter] public EventCallback<string> FilterChanged { get; set; }
+    [Parameter] public EventCallback<DashSel> OnSelect { get; set; }
+
+    private const int NodeW = 176, NodeH = 46, ColGap = 60, RowGap = 14, Pad = 16;
+    private static readonly (string, string)[] Filters = [("all", "All"), ("active", "Active"), ("risk", "At risk"), ("me", "Needs me")];
+    private Dictionary<string, (int X, int Y)> pos = [];
+
+    // At risk = what may not be trusted (At risk, Outdated, Accepted without full re-verification); Needs me = what cannot go on without a decision
+    private static bool Match(TaskNode t, string f) => f switch
+    {
+        "active" => t.Standing is Standing.Active or Standing.InReview,
+        "risk" => t.Standing is Standing.AtRisk or Standing.Outdated or Standing.Accepted,
+        "me" => t.Standing is Standing.Blocked or Standing.AtRisk or Standing.Outdated || t.State == TaskState.Proposed,
+        _ => true,
+    };
+    private int Matching(string f) => Model.Tasks.Count(t => Match(t, f));
+
+    private (int, int) Size()
+    {
+        pos = [];
+        var rows = new Dictionary<int, int>();
+        foreach (var t in Model.Tasks)
+        {
+            var r = rows.GetValueOrDefault(t.Layer);
+            rows[t.Layer] = r + 1;
+            pos[t.Id] = (Pad + t.Layer * (NodeW + ColGap), Pad + r * (NodeH + RowGap));
+        }
+        return (Pad * 2 + (rows.Keys.DefaultIfEmpty(0).Max() + 1) * (NodeW + ColGap) - ColGap, Pad * 2 + rows.Values.DefaultIfEmpty(1).Max() * (NodeH + RowGap) - RowGap);
+    }
+
+    private static string NodeClass(TaskNode t, bool sel, bool dim) => $"dash-node dash-st-{DashFormat.Css(t.Standing)}" + (sel ? " is-selected" : "") + (dim ? " is-dim" : "");
+    private Task SetFilter(string f) => FilterChanged.InvokeAsync(f);
+    private Task Pick(string id) => OnSelect.InvokeAsync(new DashSel("task", id));
+    private Task Key(KeyboardEventArgs e, string id) => e.Key is "Enter" or " " ? Pick(id) : Task.CompletedTask;
+}

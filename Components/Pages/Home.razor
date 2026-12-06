@@ -1,6 +1,7 @@
 @page "/"
 @using System.Globalization
 @implements IDisposable
+@using AIOrchestrator.Components.Dashboard
 @inject IJSRuntime JS
 
 @{ var graphError = NewExecutor().Validate() ?? WorkspaceBlocker() ?? AgentMemoryBlocker(); }
@@ -581,7 +582,7 @@
         </div>
     }
 
-    @if (projOpen)
+    @if (projOpen && !dashOpen)
     {
         @* The autonomous development team: ONE Start Project button over the existing components (Architect, Project Manager, tasks in Git worktrees, final review).
            When it is Completed the work waits on the integration branch for an explicit approval before it goes into the user's branch. Nothing is pushed. *@
@@ -589,6 +590,7 @@
         <div class="form-panel project-panel" @onclick:stopPropagation>
             <div class="task-head">
                 <h2>Autonomous project</h2>
+                <button class="secondary proj-dashboard" @onclick="OpenDashboard" disabled="@(board is null)" title="A live, interactive view of the whole project: the lifecycle around the Blueprint, tasks, agents, memory, evidence, changes, checkpoints, cost and the chat.">Dashboard</button>
                 <button class="secondary proj-close" @onclick="CloseProject">Close</button>
             </div>
             @if (board is null)
@@ -943,222 +945,95 @@
                         }
                     </details>
                 }
-                <details class="proj-steer" open>
-                    <summary>Steer the project — requests are accepted at any time and applied at the earliest safe boundary@(pj.Interventions.Count(i => i.Status == InterventionStatus.Queued) is var queuedCount and > 0 ? $" ({queuedCount} queued)" : "")</summary>
-                    <div class="task-pm-row proj-req-row">
-                        <select class="proj-req-kind" value="@projReqKind" @onchange="SetReqKind">
-                            <option value="Feedback">Instruction for a task</option>
-                            <option value="Priority">Change a task's priority</option>
-                            <option value="Requirement">Requirement (blueprint revision)</option>
-                            <option value="Memory">Project memory</option>
-                            <option value="Architecture">Architecture change (you approve the result)</option>
-                            <option value="Bug">Report a bug (also on a finished project)</option>
-                            <option value="Change">Request a change (also on a finished project)</option>
-                        </select>
-                        @if (projReqKind is "Feedback" or "Priority")
-                        {
-                            <select class="proj-req-target" value="@projReqTarget" @onchange="SetReqTarget">
-                                <option value="">Task…</option>
-                                @foreach (var t in board.Tasks.Where(t => t.State != TaskState.Completed && t.State != TaskState.Proposed)) { <option value="@t.Id">@t.Id @t.Title</option> }
-                            </select>
-                        }
-                        @if (projReqKind == "Priority")
-                        {
-                            <select class="proj-req-priority" value="@projReqPriority" @onchange="SetReqPriority">
-                                @foreach (var pr in Enum.GetValues<TaskPriority>()) { <option value="@pr">@pr</option> }
-                            </select>
-                        }
-                        @if (projReqKind == "Requirement")
-                        {
-                            <select class="proj-req-op" value="@projReqOp" @onchange="SetReqOp">
-                                <option value="add">Add</option><option value="modify">Change</option><option value="withdraw">Withdraw</option>
-                            </select>
-                            @if (projReqOp != "add")
-                            {
-                                <select class="proj-req-target" value="@projReqTarget" @onchange="SetReqTarget">
-                                    <option value="">Requirement…</option>
-                                    @foreach (var r in (projMemory?.Blueprint ?? []).Where(i => i.Kind == BlueprintKind.Requirement)) { <option value="@r.Id">@r.Id @MemoryExcerpt(r.Text)</option> }
-                                </select>
-                            }
-                        }
-                        @if (projReqKind is "Bug" or "Change")
-                        {
-                            <input class="proj-chg-hints" placeholder="What it concerns (optional): R2, C1 or a component name, task-3, src/cart.cs" @bind="projChgHints" @bind:event="oninput" />
-                        }
-                        @if (projReqKind == "Change")
-                        {
-                            <select class="proj-chg-req" value="@projChgReqId" @onchange="SetChgReq" title="Optional: rewrite a requirement. It becomes a new blueprint revision when you approve the plan.">
-                                <option value="">Rewrite a requirement… (optional)</option>
-                                @foreach (var r in (projMemory?.Blueprint ?? []).Where(i => i.Kind == BlueprintKind.Requirement)) { <option value="@r.Id">@r.Id @MemoryExcerpt(r.Text)</option> }
-                            </select>
-                            <label class="proj-chg-final-label"><input type="checkbox" class="proj-chg-final" checked="@projChgFinal" @onchange="SetChgFinal" /> repeat the final review</label>
-                        }
-                        @if (projReqKind == "Memory")
-                        {
-                            <select class="proj-req-op" value="@projReqOp" @onchange="SetReqOp">
-                                <option value="note">Add a note</option><option value="outdate">Mark an entry Outdated</option>
-                            </select>
-                            @if (projReqOp == "outdate")
-                            {
-                                <select class="proj-req-target" value="@projReqTarget" @onchange="SetReqTarget">
-                                    <option value="">Entry…</option>
-                                    @foreach (var en in (projMemory?.Entries ?? []).Where(en => en.Status != MemoryStatus.Outdated).TakeLast(30)) { <option value="@en.Id">@en.Id @MemoryExcerpt(en.Text)</option> }
-                                </select>
-                            }
-                        }
-                    </div>
-                    @if (projReqKind == "Change" && projChgReqId.Length > 0)
-                    {
-                        <textarea class="proj-chg-reqtext" rows="2" placeholder="What the requirement should say now" @bind="projChgReqText" @bind:event="oninput"></textarea>
-                    }
-                    @if (!(projReqKind == "Priority" || projReqKind == "Requirement" && projReqOp == "withdraw" || projReqKind == "Memory" && projReqOp == "outdate"))
-                    {
-                        <textarea class="proj-req-text" rows="2" placeholder="@(projReqKind == "Architecture" ? "What should change in the architecture? The Architect plans it against the approved one and you approve the result; completed work stays." : (projReqKind == "Bug" ? "What goes wrong? Name what you can (a requirement, a file, a task): the app works out what it touches, without an AI call, and shows you before anything runs." : projReqKind == "Change" ? "What should be different? The app shows what it touches before anything runs." : "What do you want?"))" @bind="projReqText" @bind:event="oninput"></textarea>
-                    }
-                    <div class="task-pm-row"><button class="proj-req-send" @onclick="SendRequest" disabled="@(!ReqReady)">Send request</button></div>
-                    @if (projSteerNotice is not null) { <p class="hint proj-steer-notice">@projSteerNotice</p> }
-                    @if (pj.Interventions.Count > 0)
-                    {
-                        <ul class="proj-requests">
-                            @foreach (var i in pj.Interventions.TakeLast(8).Reverse())
-                            {
-                                <li class="proj-request" data-id="@i.Id" data-status="@i.Status"><b>@i.Id</b> @i.Kind @(i.Target is null ? "" : i.Target) — <span class="proj-request-status">@i.Status</span>@(i.Result is null ? "" : ": " + i.Result)</li>
-                            }
-                        </ul>
-                    }
-                </details>
-                @if (pj.Changes.Count > 0)
-                {
-                    <details class="proj-changes" open>
-                        <summary>Bug reports and change requests — impact first, then only what is affected is re-opened and re-tested</summary>
-                        @foreach (var c in pj.Changes.TakeLast(6).Reverse())
-                        {
-                            var cid = c.Id;
-                            <div class="proj-change" data-id="@c.Id" data-status="@c.Status">
-                                <div><b>@c.Id</b> @(c.Kind == ChangeKind.Bug ? "Bug" : "Change") — <span class="proj-change-status">@c.Status</span>: @c.Text</div>
-                                @if (c.Note is not null) { <div class="hint proj-change-note">@c.Note</div> }
-                                @if (c.Direct.Count > 0)
-                                {
-                                    <div class="proj-change-direct">Touches (re-opened): @string.Join(", ", c.Direct)@(c.Requirements.Count > 0 ? " — " + string.Join(", ", c.Requirements) : "")@(c.Entries.Count > 0 ? $" · memory Outdated: {c.Entries.Count}" : "")@(c.Evidence.Count > 0 ? $" · evidence invalidated: {c.Evidence.Count}" : "")</div>
-                                }
-                                @if (c.Open.Count > 0) { <div class="proj-change-open">Unfinished, given as an instruction: @string.Join(", ", c.Open)</div> }
-                                @foreach (var r in c.AtRisk)
-                                {
-                                    var rid = r.TaskId;
-                                    <div class="proj-atrisk" data-task="@r.TaskId" data-state="@r.State">@r.TaskId — <b>@r.State</b>: @r.Why
-                                        @if (c.Status == ChangeStatus.Fixing && r.State == AtRiskTask.AtRisk && !ProjectActive)
-                                        {
-                                            <button class="secondary proj-atrisk-recheck" @onclick="() => SetAtRiskAsync(cid, rid, true)">Re-check</button>
-                                            <button class="secondary proj-atrisk-clear" @onclick="() => SetAtRiskAsync(cid, rid, false)">Not affected</button>
-                                        }
-                                    </div>
-                                }
-                                @if (c.Corrective.Count > 0) { <div class="proj-change-tasks">Corrective: @string.Join(", ", c.Corrective)@(c.Rechecks.Count > 0 ? " · re-checks: " + string.Join(", ", c.Rechecks.Select(x => x.Split('=').Last())) : "")</div> }
-                                @if (c.Status == ChangeStatus.Verified) { <div class="proj-change-result">Verified again: @(c.ReVerified.Count == 0 ? "—" : string.Join(", ", c.ReVerified))@(c.NotReVerified.Count > 0 ? " · not re-verified: " + string.Join(", ", c.NotReVerified) : "")</div> }
-                                @if (c.Status == ChangeStatus.Fixing && !ProjectActive && pj.Status == ProjectStatus.NeedsAttention && c.Note is null or "" && c.Corrective.Count > 0 && (c.AtRisk.Any(r => r.State != AtRiskTask.Cleared) || c.NotReVerified.Count > 0 || pj.Message?.Contains(c.Id + ":") == true))
-                                {
-                                    <div class="hint proj-change-unverified">Not fully verified: the project is not marked Completed until the unverified tasks are re-checked or you accept the change without full re-verification.</div>
-                                    <div class="task-pm-row"><button class="secondary proj-change-accept" @onclick="() => AcceptChangeAsync(cid)">Accept without full re-verification</button></div>
-                                }
-                                @if (c.Status == ChangeStatus.Planned)
-                                {
-                                    <div class="task-pm-row">
-                                        <button class="proj-change-approve" @onclick="() => ApproveChangeAsync(cid)" disabled="@ProjectActive">Approve the corrective plan</button>
-                                        <button class="secondary proj-change-dismiss" @onclick="() => DismissChange(cid)" disabled="@ProjectActive">Dismiss</button>
-                                    </div>
-                                }
-                                @if (c.Status == ChangeStatus.NeedsPerson)
-                                {
-                                    <div class="task-pm-row">
-                                        <input class="proj-change-hints" placeholder="Name a requirement (R3), component (C2), task (task-4) or file" value="@projChangeHints.GetValueOrDefault(c.Id, "")" @oninput="e => SetChangeHints(cid, e)" />
-                                        <button class="proj-change-analyse" @onclick="() => ReanalyseChangeAsync(cid)" disabled="@ProjectActive">Analyse again</button>
-                                        <button class="secondary proj-change-dismiss" @onclick="() => DismissChange(cid)" disabled="@ProjectActive">Dismiss</button>
-                                    </div>
-                                }
-                            </div>
-                        }
-                    </details>
-                }
-                <details class="proj-chat" open>
-                    <summary>Project Chat — answers from the stored data, with no AI call unless you ask for one (the history is kept, redacted, and never sent to an agent)</summary>
-                    @if (projChatProblem is not null) { <p class="hint proj-chat-problem">@projChatProblem</p> }
-                    <div class="proj-chat-log">
-                        @foreach (var line in ChatSnapshot())
-                        {
-                            <div class="proj-chat-line proj-chat-@(line.Who.StartsWith("You") ? "you" : "project")"><b>@line.Who</b> <span class="proj-chat-text">@line.Text</span>@if (line.Source is not null) { <span class="mcp-meta"> (@line.Source)</span> }</div>
-                        }
-                    </div>
-                    <div class="task-pm-row">
-                        <input class="proj-chat-input" placeholder="Progress, what runs now, a task (task-2), a requirement (R3), what is blocked or waits for me…" @bind="projChatInput" @bind:event="oninput" @onkeydown="ChatKey" />
-                        <button class="proj-chat-send" @onclick="SendChat" disabled="@(string.IsNullOrWhiteSpace(projChatInput))">Ask</button>
-                        <button class="secondary proj-chat-ai" @onclick="AskAiAsync" disabled="@(projAsking || (string.IsNullOrWhiteSpace(projChatInput) && projChatPending.Length == 0))" title="One read-only run of the Reviewer's model with only the stored data that concerns the question: no tools, no changes. It uses the usage budget.">@(projAsking ? "Asking…" : "Ask with AI")</button>
-                    </div>
-                </details>
+                @SteerPanel
+                @ChangesPanel
+                @ChatPanel
                 @if (pj.ExternalNotice is { } outside)
                 {
                     <p class="hint proj-external">@outside <button class="secondary proj-external-dismiss" @onclick="DismissExternalNotice">Dismiss</button></p>
                 }
-                @if (projCheckpointError is not null)
-                {
-                    <p class="hint proj-checkpoint-error">@projCheckpointError</p>
-                }
-                else if (projCheckpoints.Count > 0 || projEvidence.Count > 0)
-                {
-                    <details class="proj-checkpoints">
-                        <summary>Checkpoints — @projCheckpoints.Count (the newest @board.CheckpointKeepEffective are kept) · test evidence @projEvidence.Count(e => e.Valid) valid of @projEvidence.Count</summary>
-                        @if (projCheckpoints.Count > 0)
-                        {
-                            <table class="proj-checkpoint-table">
-                                <thead><tr><th>Id</th><th>Task</th><th>When</th><th>Kind</th><th>Files</th><th>What</th><th></th></tr></thead>
-                                <tbody>
-                                    @foreach (var c in projCheckpoints.Reverse())
-                                    {
-                                        <tr class="proj-checkpoint" data-id="@c.Id" data-kind="@c.Kind">
-                                            <td>@c.Id</td><td>@(c.TaskId.Length == 0 ? "—" : c.TaskId)</td><td>@c.At.ToLocalTime().ToString("g")</td><td>@CheckpointKindText(c.Kind)</td><td>@c.Files</td>
-                                            <td>@c.Summary@(c.Note is null ? "" : " — " + c.Note)</td>
-                                            <td>@if (c.Kind != CheckpointKind.Integration && board.EffectiveMode == ProjectMode.Waterfall) { <button class="secondary proj-restore" data-id="@c.Id" @onclick="() => RequestRestore(c.Id)" disabled="@(running || projBusy || pj.Status == ProjectStatus.Running)">Restore</button> }</td>
-                                        </tr>
-                                    }
-                                </tbody>
-                            </table>
-                        }
-                        @if (projRestoreId.Length > 0)
-                        {
-                            <div class="proj-restore-confirm">
-                                <p>Restore <b>@projRestoreId</b>? The files, the board and the memory go back to that checkpoint, and the project stops there so that Continue goes on from it. Your current state is saved first, so the restore can be undone. Type <code>@projRestoreId</code> to confirm.</p>
-                                <input class="proj-restore-typed" @bind="projRestoreTyped" @bind:event="oninput" />
-                                <button class="proj-restore-go" @onclick="() => RestoreAsync(false)" disabled="@(projBusy || running || !string.Equals(projRestoreTyped.Trim(), projRestoreId, StringComparison.OrdinalIgnoreCase))">Restore</button>
-                                <button class="secondary proj-restore-cancel" @onclick="CancelRestore">Cancel</button>
-                                @if (projRestoreOutcome is { NeedsExternalConfirmation: true } outsideFiles)
-                                {
-                                    <div class="proj-restore-external">
-                                        <p class="hint">@outsideFiles.Message</p>
-                                        <ul>@foreach (var f in outsideFiles.ExternalFiles) { <li><code>@f</code></li> }</ul>
-                                        <button class="proj-restore-force" @onclick="() => RestoreAsync(true)" disabled="@(projBusy || running)">Overwrite these changes too, and restore</button>
-                                    </div>
-                                }
-                            </div>
-                        }
-                        @if (projRestoreOutcome is { NeedsExternalConfirmation: false } done && done.Message is not null)
-                        {
-                            <p class="@(done.Ok ? "mcp-meta" : "hint") proj-restore-result">@done.Message@(done.Restored.Count + done.Removed.Count > 0 ? $" ({done.Restored.Count} file(s) written, {done.Removed.Count} removed)" : "")</p>
-                            @if (done.Failed.Count > 0) { <ul class="proj-restore-failed">@foreach (var f in done.Failed.Take(10)) { <li><code>@f</code></li> }</ul> }
-                            @if (done.UndoId is not null && done.Ok) { <button class="secondary proj-undo" @onclick="UndoAsync" disabled="@(projBusy || running)">Undo this restore (@done.UndoId)</button> }
-                        }
-                        @if (projEvidence.Count > 0)
-                        {
-                            <p class="mcp-meta">Test evidence: a passed test is reused only while its files, dependency manifests, configuration and tools are unchanged; otherwise it is run again.</p>
-                            <ul class="proj-evidence">
-                                @foreach (var (record, valid, why) in projEvidence.TakeLast(20))
-                                {
-                                    <li class="proj-evidence-item" data-id="@record.Id" data-valid="@valid"><b>@record.Id</b> @record.TaskId @record.TestId <code>@record.Command</code> — @(valid ? "still valid" : "stale: " + why)</li>
-                                }
-                            </ul>
-                        }
-                    </details>
-                }
+                @CheckpointsPanel
                 <p class="mcp-meta">History, usage and cost: one Execution History record per project. The Task Board shows every task with its branch, worktree and integration status.</p>
             }
+        </div>
+    }
+
+    @if (projOpen && dashOpen && board is not null)
+    {
+        @* The Live Dashboard (Phase 7): everything shown comes from stored data (the board, the memory, the evidence, the checkpoints, what the agents report); no agent is asked anything. The Project Chat,
+           the requests and the run controls are the existing ones. *@
+        var dm = DashModel();
+        var dpj = board.Project;
+        var dblocker = ProjectBlocker();
+        <div class="backdrop" @onclick="CloseDashboard" @onclick:stopPropagation></div>
+        <div class="form-panel dash-panel" role="dialog" aria-label="Live dashboard" @onclick:stopPropagation>
+            <header class="dash-head">
+                <h2>Live dashboard</h2>
+                <div class="dash-controls" role="group" aria-label="Run controls">
+                    <button class="dash-start" @onclick="StartProjectAsync" disabled="@(dblocker is not null || dpj.Status != ProjectStatus.Idle)">Start</button>
+                    <button class="secondary dash-continue" @onclick="ContinueProjectAsync" disabled="@(dblocker is not null || board.ResumeBlocker is not null)">Continue</button>
+                    <button class="secondary dash-pause" @onclick="PauseRun" disabled="@(!running || stopping || pauseState != PauseState.Running)">Pause</button>
+                    <button class="secondary dash-resume" @onclick="ResumeRun" disabled="@(!running || stopping || pauseState == PauseState.Running || BudgetGate() is not null)">Resume</button>
+                    <button class="secondary dash-stop" @onclick="StopRun" disabled="@(!running || stopping)">@(stopping ? "Stopping…" : "Stop")</button>
+                </div>
+                <button class="secondary dash-close" @onclick="CloseDashboard">Back to the project</button>
+            </header>
+            <div class="dash-body">
+                <DashStrip Model="dm" />
+                @if (projNotice is not null) { <p class="@(projNoticeIsError ? "hint" : "mcp-meta") dash-notice">@projNotice</p> }
+                @if (dblocker is not null && !running) { <p class="mcp-meta dash-blocker">@dblocker</p> }
+                @if (dm.Agents.Count > 0)
+                {
+                    <div class="dash-agents" role="group" aria-label="Agents">
+                        @foreach (var a in dm.Agents)
+                        {
+                            var aid = a.Id;
+                            <button class="@DashAgentClass(a, dashSel)" data-agent="@a.Id" data-running="@a.Running" @onclick="() => DashSelect(new DashSel(AgentKind, aid))" aria-pressed="@(dashSel is { Kind: AgentKind } sa && sa.Id == a.Id)">
+                                <span class="dash-dot" aria-hidden="true"></span><b>@a.Name</b>
+                                <span class="dash-muted">@(a.Running ? (a.TaskId is null ? "" : a.TaskId + " · ") + (a.Activity ?? "working…") : "idle")</span>
+                            </button>
+                        }
+                    </div>
+                }
+                <div class="dash-grid">
+                    <section class="dash-col dash-col-ring" aria-label="Lifecycle and inspector">
+                        <DashRing Model="dm" Selected="dashSel" OnSelect="DashSelect" />
+                        <ol class="dash-iterations" aria-label="Iterations">
+                            @foreach (var it in dm.Iterations) { <li class="dash-iteration@(it.Number == dm.Iteration ? " is-current" : "")"><b>@it.Number</b> <span>@it.Label</span> <span class="dash-muted">@it.Status</span></li> }
+                        </ol>
+                        <DashInspect Model="dm" Selected="dashSel" OnSelect="DashSelect" OnTab="DashTab" />
+                    </section>
+                    <section class="dash-col dash-col-main" aria-label="Details">
+                        <div class="dash-tabs" role="tablist">
+                            @foreach (var (key, label) in DashTabs)
+                            {
+                                var k = key;
+                                <button class="@DashTabClass(k)" role="tab" data-tab="@key" aria-selected="@(dashTab == key)" @onclick="() => DashTab(k)">@label@(DashTabCount(dm, key) is { } n ? " " + n : "")</button>
+                            }
+                        </div>
+                        <div class="dash-tabbody" role="tabpanel">
+                            @if (dashTab == "tasks") { <DashGraph Model="dm" Selected="dashSel" Filter="@dashFilter" FilterChanged="SetDashFilter" OnSelect="DashSelect" /> }
+                            else if (dashTab == "blueprint") { <DashBlueprint Model="dm" OnChange="DashRequestChange" /> }
+                            else if (dashTab == "memory") { <DashMemory Model="dm" Selected="dashSel" OnSelect="DashSelect" /> }
+                            else if (dashTab == "changes")
+                            {
+                                @if (dm.Changes.Count == 0) { <p class="dash-empty">No bug or change request yet. Use the request form on the right: it works at any time, also on a finished project.</p> }
+                                @ChangesPanel
+                            }
+                            else if (dashTab == "safety")
+                            {
+                                @if (projCheckpoints.Count == 0 && projEvidence.Count == 0 && projCheckpointError is null) { <p class="dash-empty">No checkpoint or test evidence yet: the first checkpoint is taken before the first task.</p> }
+                                @CheckpointsPanel
+                            }
+                            else { <DashCost Model="dm" Budget="BudgetView" OnSelect="DashSelect" /> }
+                        </div>
+                    </section>
+                    <aside class="dash-col dash-col-dock" aria-label="Chat and requests">
+                        @ChatPanel
+                        @SteerPanel
+                    </aside>
+                </div>
+            </div>
         </div>
     }
 
@@ -2131,6 +2006,232 @@
     </div>;
 
     // The usage budget: its field, the progress bar and the numbers. Everything here is an estimate, and the note says so.
+    private RenderFragment SteerPanel => @<div class="proj-frag">
+        @{ var pj = board!.Project; }
+                <details class="proj-steer" open>
+                    <summary>Steer the project — requests are accepted at any time and applied at the earliest safe boundary@(pj.Interventions.Count(i => i.Status == InterventionStatus.Queued) is var queuedCount and > 0 ? $" ({queuedCount} queued)" : "")</summary>
+                    <div class="task-pm-row proj-req-row">
+                        <select class="proj-req-kind" value="@projReqKind" @onchange="SetReqKind">
+                            <option value="Feedback">Instruction for a task</option>
+                            <option value="Priority">Change a task's priority</option>
+                            <option value="Requirement">Requirement (blueprint revision)</option>
+                            <option value="Memory">Project memory</option>
+                            <option value="Architecture">Architecture change (you approve the result)</option>
+                            <option value="Bug">Report a bug (also on a finished project)</option>
+                            <option value="Change">Request a change (also on a finished project)</option>
+                        </select>
+                        @if (projReqKind is "Feedback" or "Priority")
+                        {
+                            <select class="proj-req-target" value="@projReqTarget" @onchange="SetReqTarget">
+                                <option value="">Task…</option>
+                                @foreach (var t in board.Tasks.Where(t => t.State != TaskState.Completed && t.State != TaskState.Proposed)) { <option value="@t.Id">@t.Id @t.Title</option> }
+                            </select>
+                        }
+                        @if (projReqKind == "Priority")
+                        {
+                            <select class="proj-req-priority" value="@projReqPriority" @onchange="SetReqPriority">
+                                @foreach (var pr in Enum.GetValues<TaskPriority>()) { <option value="@pr">@pr</option> }
+                            </select>
+                        }
+                        @if (projReqKind == "Requirement")
+                        {
+                            <select class="proj-req-op" value="@projReqOp" @onchange="SetReqOp">
+                                <option value="add">Add</option><option value="modify">Change</option><option value="withdraw">Withdraw</option>
+                            </select>
+                            @if (projReqOp != "add")
+                            {
+                                <select class="proj-req-target" value="@projReqTarget" @onchange="SetReqTarget">
+                                    <option value="">Requirement…</option>
+                                    @foreach (var r in (projMemory?.Blueprint ?? []).Where(i => i.Kind == BlueprintKind.Requirement)) { <option value="@r.Id">@r.Id @MemoryExcerpt(r.Text)</option> }
+                                </select>
+                            }
+                        }
+                        @if (projReqKind is "Bug" or "Change")
+                        {
+                            <input class="proj-chg-hints" placeholder="What it concerns (optional): R2, C1 or a component name, task-3, src/cart.cs" @bind="projChgHints" @bind:event="oninput" />
+                        }
+                        @if (projReqKind == "Change")
+                        {
+                            <select class="proj-chg-req" value="@projChgReqId" @onchange="SetChgReq" title="Optional: rewrite a requirement. It becomes a new blueprint revision when you approve the plan.">
+                                <option value="">Rewrite a requirement… (optional)</option>
+                                @foreach (var r in (projMemory?.Blueprint ?? []).Where(i => i.Kind == BlueprintKind.Requirement)) { <option value="@r.Id">@r.Id @MemoryExcerpt(r.Text)</option> }
+                            </select>
+                            <label class="proj-chg-final-label"><input type="checkbox" class="proj-chg-final" checked="@projChgFinal" @onchange="SetChgFinal" /> repeat the final review</label>
+                        }
+                        @if (projReqKind == "Memory")
+                        {
+                            <select class="proj-req-op" value="@projReqOp" @onchange="SetReqOp">
+                                <option value="note">Add a note</option><option value="outdate">Mark an entry Outdated</option>
+                            </select>
+                            @if (projReqOp == "outdate")
+                            {
+                                <select class="proj-req-target" value="@projReqTarget" @onchange="SetReqTarget">
+                                    <option value="">Entry…</option>
+                                    @foreach (var en in (projMemory?.Entries ?? []).Where(en => en.Status != MemoryStatus.Outdated).TakeLast(30)) { <option value="@en.Id">@en.Id @MemoryExcerpt(en.Text)</option> }
+                                </select>
+                            }
+                        }
+                    </div>
+                    @if (projReqKind == "Change" && projChgReqId.Length > 0)
+                    {
+                        <textarea class="proj-chg-reqtext" rows="2" placeholder="What the requirement should say now" @bind="projChgReqText" @bind:event="oninput"></textarea>
+                    }
+                    @if (!(projReqKind == "Priority" || projReqKind == "Requirement" && projReqOp == "withdraw" || projReqKind == "Memory" && projReqOp == "outdate"))
+                    {
+                        <textarea class="proj-req-text" rows="2" placeholder="@(projReqKind == "Architecture" ? "What should change in the architecture? The Architect plans it against the approved one and you approve the result; completed work stays." : (projReqKind == "Bug" ? "What goes wrong? Name what you can (a requirement, a file, a task): the app works out what it touches, without an AI call, and shows you before anything runs." : projReqKind == "Change" ? "What should be different? The app shows what it touches before anything runs." : "What do you want?"))" @bind="projReqText" @bind:event="oninput"></textarea>
+                    }
+                    <div class="task-pm-row"><button class="proj-req-send" @onclick="SendRequest" disabled="@(!ReqReady)">Send request</button></div>
+                    @if (projSteerNotice is not null) { <p class="hint proj-steer-notice">@projSteerNotice</p> }
+                    @if (pj.Interventions.Count > 0)
+                    {
+                        <ul class="proj-requests">
+                            @foreach (var i in pj.Interventions.TakeLast(8).Reverse())
+                            {
+                                <li class="proj-request" data-id="@i.Id" data-status="@i.Status"><b>@i.Id</b> @i.Kind @(i.Target is null ? "" : i.Target) — <span class="proj-request-status">@i.Status</span>@(i.Result is null ? "" : ": " + i.Result)</li>
+                            }
+                        </ul>
+                    }
+                </details>
+    </div>;
+
+    private RenderFragment ChangesPanel => @<div class="proj-frag">
+        @{ var pj = board!.Project; }
+                @if (pj.Changes.Count > 0)
+                {
+                    <details class="proj-changes" open>
+                        <summary>Bug reports and change requests — impact first, then only what is affected is re-opened and re-tested</summary>
+                        @foreach (var c in pj.Changes.TakeLast(6).Reverse())
+                        {
+                            var cid = c.Id;
+                            <div class="proj-change" data-id="@c.Id" data-status="@c.Status">
+                                <div><b>@c.Id</b> @(c.Kind == ChangeKind.Bug ? "Bug" : "Change") — <span class="proj-change-status">@c.Status</span>: @c.Text</div>
+                                @if (c.Note is not null) { <div class="hint proj-change-note">@c.Note</div> }
+                                @if (c.Direct.Count > 0)
+                                {
+                                    <div class="proj-change-direct">Touches (re-opened): @string.Join(", ", c.Direct)@(c.Requirements.Count > 0 ? " — " + string.Join(", ", c.Requirements) : "")@(c.Entries.Count > 0 ? $" · memory Outdated: {c.Entries.Count}" : "")@(c.Evidence.Count > 0 ? $" · evidence invalidated: {c.Evidence.Count}" : "")</div>
+                                }
+                                @if (c.Open.Count > 0) { <div class="proj-change-open">Unfinished, given as an instruction: @string.Join(", ", c.Open)</div> }
+                                @foreach (var r in c.AtRisk)
+                                {
+                                    var rid = r.TaskId;
+                                    <div class="proj-atrisk" data-task="@r.TaskId" data-state="@r.State">@r.TaskId — <b>@r.State</b>: @r.Why
+                                        @if (c.Status == ChangeStatus.Fixing && r.State == AtRiskTask.AtRisk && !ProjectActive)
+                                        {
+                                            <button class="secondary proj-atrisk-recheck" @onclick="() => SetAtRiskAsync(cid, rid, true)">Re-check</button>
+                                            <button class="secondary proj-atrisk-clear" @onclick="() => SetAtRiskAsync(cid, rid, false)">Not affected</button>
+                                        }
+                                    </div>
+                                }
+                                @if (c.Corrective.Count > 0) { <div class="proj-change-tasks">Corrective: @string.Join(", ", c.Corrective)@(c.Rechecks.Count > 0 ? " · re-checks: " + string.Join(", ", c.Rechecks.Select(x => x.Split('=').Last())) : "")</div> }
+                                @if (c.Status == ChangeStatus.Verified) { <div class="proj-change-result">Verified again: @(c.ReVerified.Count == 0 ? "—" : string.Join(", ", c.ReVerified))@(c.NotReVerified.Count > 0 ? " · not re-verified: " + string.Join(", ", c.NotReVerified) : "")</div> }
+                                @if (c.Status == ChangeStatus.Fixing && !ProjectActive && pj.Status == ProjectStatus.NeedsAttention && c.Note is null or "" && c.Corrective.Count > 0 && (c.AtRisk.Any(r => r.State != AtRiskTask.Cleared) || c.NotReVerified.Count > 0 || pj.Message?.Contains(c.Id + ":") == true))
+                                {
+                                    <div class="hint proj-change-unverified">Not fully verified: the project is not marked Completed until the unverified tasks are re-checked or you accept the change without full re-verification.</div>
+                                    <div class="task-pm-row"><button class="secondary proj-change-accept" @onclick="() => AcceptChangeAsync(cid)">Accept without full re-verification</button></div>
+                                }
+                                @if (c.Status == ChangeStatus.Planned)
+                                {
+                                    <div class="task-pm-row">
+                                        <button class="proj-change-approve" @onclick="() => ApproveChangeAsync(cid)" disabled="@ProjectActive">Approve the corrective plan</button>
+                                        <button class="secondary proj-change-dismiss" @onclick="() => DismissChange(cid)" disabled="@ProjectActive">Dismiss</button>
+                                    </div>
+                                }
+                                @if (c.Status == ChangeStatus.NeedsPerson)
+                                {
+                                    <div class="task-pm-row">
+                                        <input class="proj-change-hints" placeholder="Name a requirement (R3), component (C2), task (task-4) or file" value="@projChangeHints.GetValueOrDefault(c.Id, "")" @oninput="e => SetChangeHints(cid, e)" />
+                                        <button class="proj-change-analyse" @onclick="() => ReanalyseChangeAsync(cid)" disabled="@ProjectActive">Analyse again</button>
+                                        <button class="secondary proj-change-dismiss" @onclick="() => DismissChange(cid)" disabled="@ProjectActive">Dismiss</button>
+                                    </div>
+                                }
+                            </div>
+                        }
+                    </details>
+                }
+    </div>;
+
+    private RenderFragment ChatPanel => @<div class="proj-frag">
+        @{ var pj = board!.Project; }
+                <details class="proj-chat" open>
+                    <summary>Project Chat — answers from the stored data, with no AI call unless you ask for one (the history is kept, redacted, and never sent to an agent)</summary>
+                    @if (projChatProblem is not null) { <p class="hint proj-chat-problem">@projChatProblem</p> }
+                    <div class="proj-chat-log">
+                        @foreach (var line in ChatSnapshot())
+                        {
+                            <div class="proj-chat-line proj-chat-@(line.Who.StartsWith("You") ? "you" : "project")"><b>@line.Who</b> <span class="proj-chat-text">@line.Text</span>@if (line.Source is not null) { <span class="mcp-meta"> (@line.Source)</span> }</div>
+                        }
+                    </div>
+                    <div class="task-pm-row">
+                        <input class="proj-chat-input" placeholder="Progress, what runs now, a task (task-2), a requirement (R3), what is blocked or waits for me…" @bind="projChatInput" @bind:event="oninput" @onkeydown="ChatKey" />
+                        <button class="proj-chat-send" @onclick="SendChat" disabled="@(string.IsNullOrWhiteSpace(projChatInput))">Ask</button>
+                        <button class="secondary proj-chat-ai" @onclick="AskAiAsync" disabled="@(projAsking || (string.IsNullOrWhiteSpace(projChatInput) && projChatPending.Length == 0))" title="One read-only run of the Reviewer's model with only the stored data that concerns the question: no tools, no changes. It uses the usage budget.">@(projAsking ? "Asking…" : "Ask with AI")</button>
+                    </div>
+                </details>
+    </div>;
+
+    private RenderFragment CheckpointsPanel => @<div class="proj-frag">
+        @{ var pj = board!.Project; }
+                @if (projCheckpointError is not null)
+                {
+                    <p class="hint proj-checkpoint-error">@projCheckpointError</p>
+                }
+                else if (projCheckpoints.Count > 0 || projEvidence.Count > 0)
+                {
+                    <details class="proj-checkpoints" open="@(dashOpen ? true : (bool?)null)">
+                        <summary>Checkpoints — @projCheckpoints.Count (the newest @board.CheckpointKeepEffective are kept) · test evidence @projEvidence.Count(e => e.Valid) valid of @projEvidence.Count</summary>
+                        @if (projCheckpoints.Count > 0)
+                        {
+                            <table class="proj-checkpoint-table">
+                                <thead><tr><th>Id</th><th>Task</th><th>When</th><th>Kind</th><th>Files</th><th>What</th><th></th></tr></thead>
+                                <tbody>
+                                    @foreach (var c in projCheckpoints.Reverse())
+                                    {
+                                        <tr class="proj-checkpoint" data-id="@c.Id" data-kind="@c.Kind">
+                                            <td>@c.Id</td><td>@(c.TaskId.Length == 0 ? "—" : c.TaskId)</td><td>@c.At.ToLocalTime().ToString("g")</td><td>@CheckpointKindText(c.Kind)</td><td>@c.Files</td>
+                                            <td>@c.Summary@(c.Note is null ? "" : " — " + c.Note)</td>
+                                            <td>@if (c.Kind != CheckpointKind.Integration && board.EffectiveMode == ProjectMode.Waterfall) { <button class="secondary proj-restore" data-id="@c.Id" @onclick="() => RequestRestore(c.Id)" disabled="@(running || projBusy || pj.Status == ProjectStatus.Running)">Restore</button> }</td>
+                                        </tr>
+                                    }
+                                </tbody>
+                            </table>
+                        }
+                        @if (projRestoreId.Length > 0)
+                        {
+                            <div class="proj-restore-confirm">
+                                <p>Restore <b>@projRestoreId</b>? The files, the board and the memory go back to that checkpoint, and the project stops there so that Continue goes on from it. Your current state is saved first, so the restore can be undone. Type <code>@projRestoreId</code> to confirm.</p>
+                                <input class="proj-restore-typed" @bind="projRestoreTyped" @bind:event="oninput" />
+                                <button class="proj-restore-go" @onclick="() => RestoreAsync(false)" disabled="@(projBusy || running || !string.Equals(projRestoreTyped.Trim(), projRestoreId, StringComparison.OrdinalIgnoreCase))">Restore</button>
+                                <button class="secondary proj-restore-cancel" @onclick="CancelRestore">Cancel</button>
+                                @if (projRestoreOutcome is { NeedsExternalConfirmation: true } outsideFiles)
+                                {
+                                    <div class="proj-restore-external">
+                                        <p class="hint">@outsideFiles.Message</p>
+                                        <ul>@foreach (var f in outsideFiles.ExternalFiles) { <li><code>@f</code></li> }</ul>
+                                        <button class="proj-restore-force" @onclick="() => RestoreAsync(true)" disabled="@(projBusy || running)">Overwrite these changes too, and restore</button>
+                                    </div>
+                                }
+                            </div>
+                        }
+                        @if (projRestoreOutcome is { NeedsExternalConfirmation: false } done && done.Message is not null)
+                        {
+                            <p class="@(done.Ok ? "mcp-meta" : "hint") proj-restore-result">@done.Message@(done.Restored.Count + done.Removed.Count > 0 ? $" ({done.Restored.Count} file(s) written, {done.Removed.Count} removed)" : "")</p>
+                            @if (done.Failed.Count > 0) { <ul class="proj-restore-failed">@foreach (var f in done.Failed.Take(10)) { <li><code>@f</code></li> }</ul> }
+                            @if (done.UndoId is not null && done.Ok) { <button class="secondary proj-undo" @onclick="UndoAsync" disabled="@(projBusy || running)">Undo this restore (@done.UndoId)</button> }
+                        }
+                        @if (projEvidence.Count > 0)
+                        {
+                            <p class="mcp-meta">Test evidence: a passed test is reused only while its files, dependency manifests, configuration and tools are unchanged; otherwise it is run again.</p>
+                            <ul class="proj-evidence">
+                                @foreach (var (record, valid, why) in projEvidence.TakeLast(20))
+                                {
+                                    <li class="proj-evidence-item" data-id="@record.Id" data-valid="@valid"><b>@record.Id</b> @record.TaskId @record.TestId <code>@record.Command</code> — @(valid ? "still valid" : "stale: " + why)</li>
+                                }
+                            </ul>
+                        }
+                    </details>
+                }
+    </div>;
+
     private RenderFragment BudgetView => @<div class="budget">
         @{ var b = BudgetNow; }
         <div class="budget-head">

@@ -1,0 +1,27 @@
+@* The status strip: status, phase, iteration, progress (verified of all tasks), the five states of finished work, and the cost so far. Display only. *@
+<div class="dash-strip">
+    <div class="dash-strip-main">
+        <span class="dash-pill dash-pill-@Model.Status.ToString().ToLowerInvariant()">@Model.StatusText</span>
+        <span class="dash-strip-item"><b>Iteration @Model.Iteration</b> <span class="dash-muted">@(Model.Iterations.Count > 0 ? Model.Iterations[^1].Label : "")</span></span>
+        <span class="dash-strip-item dash-muted">Blueprint revision @Model.BlueprintRevision</span>
+    </div>
+    <div class="dash-progress" role="progressbar" aria-valuemin="0" aria-valuemax="@Model.Total" aria-valuenow="@Model.VerifiedCount" aria-label="Tasks verified">
+        <div class="dash-progress-verified" style="width:@(Pct(Model.VerifiedCount))%"></div>
+        <div class="dash-progress-done" style="width:@(Pct(Model.CompletedCount - Model.VerifiedCount))%"></div>
+    </div>
+    <div class="dash-strip-counts">
+        <span class="dash-strip-item"><b>@Model.VerifiedCount</b> of @Model.Total verified</span>
+        @foreach (var s in new[] { Standing.Completed, Standing.Accepted, Standing.Outdated, Standing.AtRisk, Standing.Blocked })
+        {
+            var n = Model.Count(s);
+            if (n > 0) { <span class="dash-chip dash-st-@DashFormat.Css(s)" title="@DashFormat.Meaning(s)"><span aria-hidden="true">@DashFormat.Icon(s)</span> @n @DashFormat.Label(s)</span> }
+        }
+        <span class="dash-strip-item dash-strip-cost" title="Estimated from what Codex reported; nothing here calls an agent.">≈ @DashFormat.Credits(Model.Cost.TotalCredits) credits (≈ $@DashFormat.Usd(Model.Cost.TotalCredits))@(Model.Cost.Unpriced > 0 ? " · " + Model.Cost.Unpriced + " run(s) unpriced" : "")</span>
+    </div>
+    @if (Model.Message is not null && Model.Status is not ProjectStatus.Completed) { <p class="dash-strip-message">@Model.Message</p> }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public DashboardModel Model { get; set; } = null!;
+    private int Pct(int n) => Model.Total == 0 || n <= 0 ? 0 : Math.Min(100, n * 100 / Model.Total);
+}

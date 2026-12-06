@@ -1,0 +1,40 @@
+@* Tokens and cost, from what the runs recorded. Every credit is counted once: a corrective or re-check task's cost belongs to the task it fixed (shown as "includes"). Overhead = architect, plan, final review. *@
+@{ var c = Model.Cost; var max = c.Rows.Select(r => r.Credits).DefaultIfEmpty(0).Max(); }
+<div class="dash-tiles">
+    <div class="dash-tile" data-tile="total"><span class="dash-tile-label">Total (estimated)</span><span class="dash-tile-value">@DashFormat.Credits(c.TotalCredits)</span><span class="dash-muted">credits · ≈ $@DashFormat.Usd(c.TotalCredits)</span></div>
+    <div class="dash-tile" data-tile="per-verified"><span class="dash-tile-label">Per verified task</span><span class="dash-tile-value">@(c.PerVerified is { } pv ? DashFormat.Credits(pv) : "—")</span><span class="dash-muted">@(c.Verified == 0 ? "nothing verified yet" : $"{c.Verified} verified · all task spend, rework included")</span></div>
+    <div class="dash-tile" data-tile="unverified"><span class="dash-tile-label">On tasks not verified</span><span class="dash-tile-value">@DashFormat.Credits(c.UnverifiedCredits)</span><span class="dash-muted">credits, shown not hidden</span></div>
+    <div class="dash-tile" data-tile="overhead"><span class="dash-tile-label">Overhead</span><span class="dash-tile-value">@DashFormat.Credits(c.OverheadCredits)</span><span class="dash-muted">architect, plan, final review · @DashFormat.Tokens(c.OverheadTokens) tokens</span></div>
+</div>
+@if (c.Unpriced > 0) { <p class="hint dash-unpriced">@c.Unpriced run(s) could not be priced: their tokens count, their cost is unknown and is not in these numbers.</p> }
+@if (Budget is not null) { <div class="dash-budget">@Budget</div> }
+@if (c.Rows.Count == 0)
+{
+    <p class="dash-empty">No agent run has been recorded for a task yet.</p>
+}
+else
+{
+    <ul class="dash-costlist">
+        @foreach (var r in c.Rows)
+        {
+            <li class="dash-costrow" data-task="@r.TaskId" @onclick="() => Pick(r.TaskId)" tabindex="0" role="button" @onkeydown="e => Key(e, r.TaskId)">
+                <div class="dash-costrow-head">
+                    <b>@r.TaskId</b> <span class="dash-costrow-title">@r.Title</span>
+                    <span class="dash-chip dash-st-@(r.Verified ? "verified" : "completed")">@(r.Verified ? "✔ Verified" : "Not verified")</span>
+                    @if (r.Includes.Count > 0) { <span class="dash-chip dash-chip-plain" title="The cost of these corrective tasks is counted here, once.">includes @string.Join(", ", r.Includes)</span> }
+                    @if (r.Unpriced > 0) { <span class="dash-chip dash-st-atrisk">▲ @r.Unpriced unpriced</span> }
+                </div>
+                <div class="dash-bar"><div class="dash-bar-fill@(r.Verified ? " is-verified" : "")" style="width:@(max <= 0 ? 0 : (int)Math.Round(r.Credits / max * 100))%"></div></div>
+                <div class="dash-costrow-meta"><b>@DashFormat.Credits(r.Credits)</b> credits · ≈ $@DashFormat.Usd(r.Credits) · @DashFormat.Tokens(r.Input) in · @DashFormat.Tokens(r.Cached) cached · @DashFormat.Tokens(r.Output) out · @r.Runs run(s)</div>
+            </li>
+        }
+    </ul>
+}
+
+@code {
+    [Parameter, EditorRequired] public DashboardModel Model { get; set; } = null!;
+    [Parameter] public RenderFragment? Budget { get; set; }
+    [Parameter] public EventCallback<DashSel> OnSelect { get; set; }
+    private Task Pick(string id) => OnSelect.InvokeAsync(new DashSel("task", id));
+    private Task Key(KeyboardEventArgs e, string id) => e.Key is "Enter" or " " ? Pick(id) : Task.CompletedTask;
+}

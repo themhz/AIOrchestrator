@@ -1,0 +1,76 @@
+@* The development lifecycle as a ring with the Blueprint permanently at its centre. Each segment is a stage (state, detail and its tasks are one click away); the active stage is highlighted and pulses.
+   Pure display of the snapshot: it only raises OnSelect. *@
+@using System.Globalization
+<svg class="dash-ring" viewBox="0 0 400 400" role="group" aria-label="The development lifecycle around the Blueprint">
+    <circle class="dash-ring-track" cx="200" cy="200" r="146" />
+    <g class="@CentreClass" @onclick="() => SelectCentre()" @onkeydown="e => CentreKey(e)" data-center="true" tabindex="0" role="button" aria-label="@CentreLabel">
+        <circle cx="200" cy="200" r="96" />
+        <text class="dash-center-kicker" x="200" y="164" text-anchor="middle">PROJECT BLUEPRINT</text>
+        <text class="dash-center-rev" x="200" y="200" text-anchor="middle">Revision @Model.BlueprintRevision</text>
+        <text class="dash-center-meta" x="200" y="224" text-anchor="middle">@Requirements requirement(s)</text>
+        <text class="dash-center-iter" x="200" y="250" text-anchor="middle">Iteration @Model.Iteration</text>
+    </g>
+    @for (var i = 0; i < Model.Ring.Count; i++)
+    {
+        var seg = Model.Ring[i];
+        var key = seg.Stage.ToString();
+        var mid = StartAngle(i) + 30;
+        var (tx, ty) = Point(mid, 146);
+        <g class="@SegClass(seg, key)" data-stage="@key" data-state="@DashFormat.Css(seg.State)"
+           tabindex="0" role="button" aria-pressed="@(IsSel("stage", key))" aria-label="@seg.Label: @DashFormat.Label(seg.State). @seg.Detail"
+           @onclick="() => SelectStage(key)" @onkeydown="e => StageKey(e, key)">
+            <title>@seg.Label: @DashFormat.Label(seg.State). @seg.Detail</title>
+            <path d="@Arc(i)" />
+            <text class="dash-seg-name" x="@F(tx)" y="@F(ty - 3)" text-anchor="middle">@seg.Label</text>
+            <text class="dash-seg-state" x="@F(tx)" y="@F(ty + 13)" text-anchor="middle">@DashFormat.Label(seg.State)</text>
+        </g>
+        <polygon class="dash-flow" points="@Arrow(StartAngle(i))" />
+    }
+</svg>
+
+@code {
+    [Parameter, EditorRequired] public DashboardModel Model { get; set; } = null!;
+    [Parameter] public DashSel? Selected { get; set; }
+    [Parameter] public EventCallback<DashSel> OnSelect { get; set; }
+
+    private string CentreLabel => $"The Project Blueprint, revision {Model.BlueprintRevision}";
+    private string CentreClass => IsSel("blueprint", "blueprint") ? "dash-center is-selected" : "dash-center";
+    private int Requirements => Model.Blueprint.Count(r => r.Kind == "Requirement");
+    private string SegClass(RingSegment seg, string key) => $"dash-seg dash-seg-{DashFormat.Css(seg.State)}" + (IsSel("stage", key) ? " is-selected" : "") + (Model.Active == seg.Stage ? " is-active" : "");
+    private const double Outer = 184, Inner = 108, Gap = 4;
+
+    private bool IsSel(string kind, string id) => Selected is { } s && s.Kind == kind && s.Id == id;
+    private static string F(double v) => v.ToString("0.##", CultureInfo.InvariantCulture);
+    private static double StartAngle(int i) => -90 + i * 60 + Gap / 2;
+
+    private static (double X, double Y) Point(double deg, double r)
+    {
+        var a = deg * Math.PI / 180;
+        return (200 + r * Math.Cos(a), 200 + r * Math.Sin(a));
+    }
+
+    private static string Arc(int i)
+    {
+        var (a0, a1) = (StartAngle(i), StartAngle(i) + 60 - Gap);
+        var (ox0, oy0) = Point(a0, Outer); var (ox1, oy1) = Point(a1, Outer);
+        var (ix1, iy1) = Point(a1, Inner); var (ix0, iy0) = Point(a0, Inner);
+        return $"M {F(ox0)} {F(oy0)} A {Outer} {Outer} 0 0 1 {F(ox1)} {F(oy1)} L {F(ix1)} {F(iy1)} A {Inner} {Inner} 0 0 0 {F(ix0)} {F(iy0)} Z";
+    }
+
+    // a small triangle on the outside of the ring, at the start of a stage, pointing clockwise: the cycle goes round
+    private static string Arrow(double deg)
+    {
+        var (px, py) = Point(deg - Gap / 2, 192);
+        var a = (deg - Gap / 2 + 90) * Math.PI / 180;
+        var (tx, ty) = (Math.Cos(a), Math.Sin(a));
+        var (nx, ny) = (-ty, tx);
+        return $"{F(px + tx * 7)},{F(py + ty * 7)} {F(px - tx * 3 + nx * 5)},{F(py - ty * 3 + ny * 5)} {F(px - tx * 3 - nx * 5)},{F(py - ty * 3 - ny * 5)}";
+    }
+
+    private Task SelectStage(string id) => Select("stage", id);
+    private Task StageKey(KeyboardEventArgs e, string id) => Key(e, "stage", id);
+    private Task SelectCentre() => Select("blueprint", "blueprint");
+    private Task CentreKey(KeyboardEventArgs e) => Key(e, "blueprint", "blueprint");
+    private Task Select(string kind, string id) => OnSelect.InvokeAsync(new DashSel(kind, id));
+    private Task Key(KeyboardEventArgs e, string kind, string id) => e.Key is "Enter" or " " ? Select(kind, id) : Task.CompletedTask;
+}

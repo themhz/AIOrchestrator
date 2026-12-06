@@ -97,3 +97,12 @@
 6. **Recovery controls:** surface the existing Restore only, with its existing confirmation; nothing new. *Recommended.*
 
 **Estimated effort:** roughly the size of Phase 6's UI part: one pure model with unit tests, five small components, one e2e suite. No new storage, agent or AI call. Main risks: the task graph at large sizes and keeping the cost reconciliation exact after change cycles (both covered by Review Focus tests).
+
+## Approved decisions and what was built differently (implementation notes)
+- **Approved:** all six decisions as recommended, plus: the Blueprint permanently at the ring's centre; the *actual* active stage highlighted; every stage, task, agent and memory entry inspectable; Completed / Verified / Accepted / Outdated / At risk told apart; costs never counted twice across corrective tasks; Chat and intervention controls easy to reach; stored data only; the existing dark theme, responsive.
+- **Where:** a full-screen panel opened from the project panel's **Dashboard** button (it replaces the project panel while open, so each control exists once). The Chat, the request form (*Steer*), the Changes panel and the Checkpoints / evidence panel were moved into `RenderFragment`s of `Home.razor` (same markup and CSS classes, so the existing suites are unchanged) and are shown in the project panel or in the dashboard. Components live in `Components/Dashboard/` (not `Pages/`: nothing is routable).
+- **Snapshot:** `DashboardModel.Build(...)` is rebuilt on each render of the open dashboard (it is O(tasks), pure; a per-revision cache was not worth its staleness risk). Restore uses the existing panel and its typed-id confirmation (the Safety tab).
+- **Task standing precedence:** At risk (unsettled impact) > Accepted (you accepted it unverified) > Outdated (memory) > Verified (Reviewer approved and memory Verified) > Completed. Accepted and At risk tasks are never counted as verified.
+- **Cost:** a corrective / re-check task's cost is moved to the task(s) it fixed or re-checked (split equally, followed to the end if that task was itself fixed later): the rows add up to the sum of every task's cost. *Per verified task* = task spend / verified tasks (also given with the overhead); unverified spend and unpriced runs are shown.
+- **Iteration:** 1 + the number of approved (Fixing / Verified / Accepted) changes.
+- **Not built (kept simple):** the line charts; per-iteration cost history; a separate route; any polling.

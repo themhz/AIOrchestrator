@@ -1,0 +1,100 @@
+@* The inspector: the facts behind whatever is selected (a stage, a task, an agent, a memory entry, the Blueprint). Everything comes from the snapshot, nothing is asked of an agent. *@
+<div class="dash-inspect" data-kind="@(Selected?.Kind ?? "none")">
+@if (Selected is null)
+{
+    <p class="dash-empty">Select a stage of the ring, a task, an agent or a memory entry to see what the project stored about it.</p>
+    <ul class="dash-legend" aria-label="What the states mean">
+        @foreach (var s in new[] { Standing.Completed, Standing.Verified, Standing.Accepted, Standing.Outdated, Standing.AtRisk })
+        {
+            <li><span class="dash-chip dash-st-@DashFormat.Css(s)"><span aria-hidden="true">@DashFormat.Icon(s)</span> @DashFormat.Label(s)</span> <span class="dash-muted">@DashFormat.Meaning(s)</span></li>
+        }
+    </ul>
+}
+else if (Selected.Kind == "stage" && Model.Ring.FirstOrDefault(s => s.Stage.ToString() == Selected.Id) is { } seg)
+{
+    <h3>@seg.Label <span class="dash-chip dash-stage-@DashFormat.Css(seg.State)">@DashFormat.Label(seg.State)</span></h3>
+    <p>@seg.Detail</p>
+    <ul class="dash-facts">@foreach (var f in seg.Facts) { <li>@f</li> }</ul>
+    @if (seg.Tasks.Count > 0)
+    {
+        <div class="dash-sub">Tasks in this stage</div>
+        <div class="dash-chips">@foreach (var id in seg.Tasks) { @TaskChip(id) }</div>
+    }
+    @if (seg.Stage == Stage.Verify) { <p class="dash-muted">Test evidence: @Model.Evidence.Count(e => e.Valid) valid of @Model.Evidence.Count. See the Safety tab.</p> }
+    @if (seg.Stage == Stage.Change)
+    {
+        <div class="dash-chips">@foreach (var c in Model.Changes.Where(c => c.Status is ChangeStatus.NeedsPerson or ChangeStatus.Planned or ChangeStatus.Fixing || c.Status == ChangeStatus.Accepted)) { <button class="secondary dash-chipbtn" @onclick="() => GoChange(c.Id)">@c.Id @c.Status</button> }</div>
+    }
+}
+else if (Selected.Kind == "task" && Model.Task(Selected.Id) is { } t)
+{
+    var cost = Model.Cost.Rows.FirstOrDefault(r => r.TaskId == t.Id);
+    <h3>@t.Id <span class="dash-chip dash-st-@DashFormat.Css(t.Standing)"><span aria-hidden="true">@DashFormat.Icon(t.Standing)</span> @DashFormat.Label(t.Standing)</span></h3>
+    <p class="dash-title">@t.Title</p>
+    <p class="dash-why">@t.Why</p>
+    @if (t.Dependencies.Count > 0) { <div class="dash-sub">Depends on</div><div class="dash-chips">@foreach (var id in t.Dependencies) { @TaskChip(id) }</div> }
+    @if (t.Dependents.Count > 0) { <div class="dash-sub">Needed by</div><div class="dash-chips">@foreach (var id in t.Dependents) { @TaskChip(id) }</div> }
+    @if (t.Criteria.Count > 0) { <div class="dash-sub">Acceptance criteria</div><ul class="dash-facts">@foreach (var a in t.Criteria) { <li>@a</li> }</ul> }
+    @if (t.Tests.Count > 0) { <div class="dash-sub">Required tests</div><ul class="dash-facts">@foreach (var x in t.Tests) { <li><b>@x.Id</b> @x.Text — <span class="dash-muted">@x.Result</span></li> }</ul> }
+    @if (t.Requirements.Count > 0 || t.Files.Count > 0) { <div class="dash-sub">Covers</div><p class="dash-muted">@string.Join(", ", t.Requirements)@(t.Files.Count > 0 ? " · " + string.Join(", ", t.Files) : "")</p> }
+    @if (t.Summary is { Length: > 0 }) { <div class="dash-sub">What the Developer reported</div><p>@t.Summary</p> }
+    @if (t.Note is not null) { <p class="hint">@t.Note</p> }
+    var ev = Model.Evidence.Where(e => e.TaskId == t.Id).ToList(); var cps = Model.Checkpoints.Where(c => c.TaskId == t.Id).ToList(); var mem = Model.Memory.Where(m => m.TaskId == t.Id).ToList();
+    @if (ev.Count > 0) { <div class="dash-sub">Test evidence</div><ul class="dash-facts">@foreach (var e in ev) { <li data-valid="@e.Valid"><b>@e.Id</b> @e.TestId <code>@e.Command</code> — @(e.Valid ? "still valid" : "stale: " + e.Why)</li> }</ul> }
+    @if (cps.Count > 0) { <div class="dash-sub">Checkpoints</div><p class="dash-muted">@string.Join(", ", cps.Select(c => c.Id))</p> }
+    @if (mem.Count > 0) { <div class="dash-sub">Memory</div><div class="dash-chips">@foreach (var m in mem) { <button class="secondary dash-chipbtn dash-mem-@m.Status.ToString().ToLowerInvariant()" @onclick="() => GoMemory(m.Id)">@m.Id @m.Status</button> }</div> }
+    @if (cost is not null) { <div class="dash-sub">Cost</div><p class="dash-muted">@DashFormat.Credits(cost.Credits) credits · @DashFormat.Tokens(cost.Input + cost.Cached + cost.Output) tokens · @cost.Runs run(s)@(cost.Includes.Count > 0 ? " · includes " + string.Join(", ", cost.Includes) : "")</p> }
+    @if (t.Corrective) { <p class="dash-muted">A corrective or re-check task made by a change: its cost is counted on the task it fixed.</p> }
+}
+else if (Selected.Kind == "agent" && Model.Agents.FirstOrDefault(a => a.Id == Selected.Id) is { } a)
+{
+    <h3>@a.Name <span class="dash-chip @(a.Running ? "dash-st-active" : "dash-st-pending")">@(a.Running ? "▶ Working" : "○ Idle")</span></h3>
+    @if (a.Running)
+    {
+        <p>@(a.Activity ?? "Waiting for the first event from Codex…")</p>
+        <p class="dash-muted">Running for @DashFormat.Elapsed(a.Since)</p>
+        @if (a.TaskId is not null) { <div class="dash-sub">On the task</div><div class="dash-chips">@TaskChip(a.TaskId)</div> }
+    }
+    else { <p class="dash-muted">Not running. It works when a task or a phase needs it.</p> }
+}
+else if (Selected.Kind == "memory" && Model.Memory.FirstOrDefault(m => m.Id == Selected.Id) is { } e)
+{
+    <h3>@e.Id <span class="dash-chip dash-mem-@e.Status.ToString().ToLowerInvariant()">@DashFormat.Label(e.Status)</span></h3>
+    <p class="dash-muted">@e.Layer · source: @e.Source · updated @e.UpdatedAt.ToLocalTime().ToString("g")</p>
+    @if (e.Why is not null) { <p class="hint">Outdated because: @e.Why</p> }
+    <p class="dash-memtext">@e.Text</p>
+    @if (e.TextLength > e.Text.Length) { <p class="dash-muted">Shown cut; @e.TextLength.ToString("N0") characters in the memory.</p> }
+    @if (e.TaskId is not null) { <div class="dash-sub">Task</div><div class="dash-chips">@TaskChip(e.TaskId)</div> }
+}
+else if (Selected.Kind == "change" && Model.Changes.FirstOrDefault(c => c.Id == Selected.Id) is { } ch)
+{
+    <h3>@ch.Id <span class="dash-chip dash-change-@ch.Status.ToString().ToLowerInvariant()">@ch.Status</span></h3>
+    <p>@ch.Text</p>
+    @if (ch.Note is not null) { <p class="dash-muted">@ch.Note</p> }
+    <div class="dash-sub">Touches</div><div class="dash-chips">@foreach (var id in ch.Direct) { @TaskChip(id) }</div>
+    @if (ch.AtRisk.Count > 0) { <div class="dash-sub">Dependents</div><ul class="dash-facts">@foreach (var r in ch.AtRisk) { <li><b>@r.TaskId</b> — @r.State: @r.Why</li> }</ul> }
+    @if (ch.Corrective.Count > 0) { <div class="dash-sub">Corrective</div><div class="dash-chips">@foreach (var id in ch.Corrective) { @TaskChip(id) }</div> }
+}
+else if (Selected.Kind == "blueprint")
+{
+    <h3>Project Blueprint</h3>
+    <p>The approved requirements, architecture and constraints every task is built and checked against. It is the single source of truth: it changes only through a revision you approve.</p>
+    <ul class="dash-facts"><li>Revision <b>@Model.BlueprintRevision</b></li><li>@Model.Blueprint.Count items · @Model.Memory.Count memory entries</li><li>Iteration @Model.Iteration</li></ul>
+    <button class="secondary" @onclick="OpenBlueprint">Open the Blueprint and its revisions</button>
+}
+else { <p class="dash-empty">That item is no longer there.</p> }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public DashboardModel Model { get; set; } = null!;
+    [Parameter] public DashSel? Selected { get; set; }
+    [Parameter] public EventCallback<DashSel> OnSelect { get; set; }
+    [Parameter] public EventCallback<string> OnTab { get; set; }
+
+    private Task Go(DashSel s) => OnSelect.InvokeAsync(s);
+    private Task GoChange(string id) => Go(new DashSel("change", id));
+    private Task GoMemory(string id) => Go(new DashSel("memory", id));
+    private Task GoTask(string id) => Go(new DashSel("task", id));
+    private Task OpenBlueprint() => OnTab.InvokeAsync("blueprint");
+    private RenderFragment TaskChip(string id) => @<button class="secondary dash-chipbtn dash-st-@(Model.Task(id) is { } n ? DashFormat.Css(n.Standing) : "pending")" data-task="@id" @onclick="() => GoTask(id)">@(Model.Task(id) is { } n2 ? DashFormat.Icon(n2.Standing) + " " : "")@id</button>;
+}
