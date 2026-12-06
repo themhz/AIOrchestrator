@@ -301,6 +301,18 @@ Console.WriteLine("7. no-progress detection");
     Check(ProgressTracker.Valid(s2) && !ProgressTracker.Valid(new ProgressState { Signature = "zz", Repeats = 1 }) && !ProgressTracker.Valid(new ProgressState { Signature = new string('a', 64), Repeats = 5000 }), "stored progress is validated");
 }
 
+Console.WriteLine("8. Parallel: no initial checkpoint before the integration exists");
+{
+    var store = new CheckpointStore(Fresh("par"));
+    var wsPar = Fresh("parws");
+    var pb = new TaskBoard("wf", wsPar);
+    pb.SetIsolation(true, 2);
+    var svc = new CheckpointService(store, pb, wsPar, () => null);
+    Check(await svc.EnsureAsync(CancellationToken.None) is null && store.List("wf", wsPar).Count == 0, "before the first run set up the integration there is nothing to record, and no error (the project does not pause)");
+    pb.SetIntegration("aio/wf/integration", Path.Combine(temp, "int"), "0123456789abcdef0123456789abcdef01234567", "main");
+    Check(await svc.EnsureAsync(CancellationToken.None) is null && store.List("wf", wsPar) is [{ Kind: CheckpointKind.Integration, TaskId: "initial" }], "once the base commit is known the baseline is recorded as an integration checkpoint");
+}
+
 var removedAll = false;
 try { CheckpointStore.DeleteFolder(temp); removedAll = !Directory.Exists(temp); } catch (Exception ex) { Console.WriteLine("  (delete: " + ex.Message + ")"); }
 Check(removedAll, "a folder holding shadow repositories (read-only Git objects) is deleted completely");

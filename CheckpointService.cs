@@ -31,7 +31,11 @@ public sealed partial class CheckpointService(CheckpointStore store, TaskBoard b
             var existing = store.List(Workflow, Key);
             var done = board.Tasks.Where(t => t.State == TaskState.Completed).OrderBy(t => t.CompletedAt ?? DateTime.MinValue).ThenBy(t => t.Id, StringComparer.Ordinal).ToList();
             if (existing.Count == 0)
+            {
+                // Parallel: the baseline is the integration branch's base commit, which exists only once the first run has set the integration up (the integration commits record the rest)
+                if (board.UseWorktrees && string.IsNullOrWhiteSpace(board.BaseCommit) && done.Count == 0) return null;
                 return await CaptureAsync("initial", done.Count == 0 ? "Before the first task" : "Before checkpoints were kept", board.UseWorktrees ? board.BaseCommit : null, null, ct);
+            }
             var covered = existing.Select(c => c.TaskId).ToHashSet();
             var missing = done.Where(t => !covered.Contains(t.Id)).ToList();
             if (missing.Count == 0) return null;
