@@ -562,7 +562,7 @@ button.dash-tab.is-on { color: #fff; border-bottom-color: #ff6d5a; }
 .dash-seg { cursor: pointer; outline: none; }
 .dash-seg path { fill: #232830; stroke: #343a43; stroke-width: 1.5; transition: fill .18s, stroke .18s, filter .18s; }
 .dash-seg:hover path { fill: #2b313a; }
-.dash-seg text { pointer-events: none; fill: #d5dae1; font-size: 14px; font-weight: 600; }
+.dash-seg text { pointer-events: none; fill: #d5dae1; font-size: 12.5px; font-weight: 600; }
 .dash-seg .dash-seg-state { font-size: 10px; font-weight: 600; fill: #8b95a3; letter-spacing: .06em; text-transform: uppercase; }
 .dash-seg-done path { fill: rgba(63, 185, 80, .13); stroke: #2c7a3d; } .dash-seg-done .dash-seg-state { fill: #3fb950; }
 .dash-seg-current path { fill: rgba(255, 109, 90, .24); stroke: #ff6d5a; stroke-width: 2.5; filter: drop-shadow(0 0 9px rgba(255, 109, 90, .55)); animation: dash-pulse 2s ease-in-out infinite; }
@@ -577,7 +577,7 @@ button.dash-tab.is-on { color: #fff; border-bottom-color: #ff6d5a; }
 .dash-center:hover circle, .dash-center:focus-visible circle, .dash-center.is-selected circle { stroke-opacity: 1; filter: drop-shadow(0 0 10px rgba(255, 109, 90, .35)); }
 .dash-center text { pointer-events: none; fill: #e4e6ea; }
 .dash-center-kicker { font-size: 11px; letter-spacing: .14em; fill: #ff8a7a !important; font-weight: 700; }
-.dash-center-rev { font-size: 22px; font-weight: 700; }
+.dash-center-rev { font-size: 20px; font-weight: 700; }
 .dash-center-meta { font-size: 12px; fill: #9aa4b2 !important; }
 .dash-center-iter { font-size: 12px; font-weight: 600; fill: #c9d1d9 !important; }
 @keyframes dash-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .62; } }

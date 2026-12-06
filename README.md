@@ -197,6 +197,15 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   copy of that task's required tests passed. The project returns to Completed **only when nothing is unverified** (no dependent still At risk, every touched task verified again); otherwise it stops with Needs attention and names them, and you re-check them or accept the change without full re-verification (recorded as Accepted, never Verified); the **final review is repeated only** for a significant cross-component change
   (interface, database or dependency files, or several components) or when you ask. Unaffected tasks keep their state, memory, evidence and checkpoints. A Parallel
   project already merged into your branch is not reopened.
+- **Live Dashboard** (*Autonomous project* -> **Dashboard**): one full-screen, interactive view of the whole project, built only from data the app already stores - **no AI
+  call**, ever, for opening, refreshing or clicking anything. The **lifecycle ring** (Requirements, Architecture, Plan, Execute, Verify, Change) has the **Project Blueprint
+  permanently at its centre** (its revision and requirement count) and highlights the *actual* active stage (it pulses; a stage that needs you turns amber; a change cycle
+  leaves the Change stage as an open cycle). Click any stage, task, agent, memory entry or the Blueprint to inspect what was stored about it. Finished work is told apart in
+  words, icons and colour: **Completed** (done, not verified), **Verified** (Reviewer approved *and* memory Verified), **Accepted** (you accepted a change without full
+  re-verification), **Outdated** and **At risk**. Tabs: the task dependency graph (with filters), the Blueprint and its revisions, the memory, the changes, checkpoints and
+  evidence (with the existing Restore and its confirmation) and the cost. **Cost** counts every credit once: a corrective or re-check task's cost belongs to the task it
+  fixed; the architect / plan / final-review phases are the overhead; **cost per verified task** is all task spend, rework included, divided by the verified tasks; runs that
+  could not be priced are shown as unpriced, never as zero. The Project Chat, the request form (Bug / Change / ...) and the run controls are docked in the dashboard.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
   merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->
@@ -386,6 +395,7 @@ ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, 
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
 Changes.cs   bug reports and change requests (Phase 6): impact analysis, corrective tasks, invalidation, re-check and verification
+Dashboard.cs, Components/Dashboard/   the Live Dashboard (Phase 7): the pure snapshot (DashboardModel) and the components that draw it (ring, graph, inspector, cost)
 Approval.cs, Interventions.cs, ProjectChat.cs, ChatStore.cs, ProjectMemoryPerson.cs   approval modes, the person's requests, external-action authorizations, the Project Chat and the person's blueprint revisions (Phase 5)
 CheckpointService.cs, CheckpointRestore.cs, CheckpointStore.cs, ShadowRepo.cs, FileSnapshots.cs, RestoreWriter.cs, CheckpointPolicy.cs, TestEvidence.cs, ProgressTracker.cs   checkpoints, restore, test evidence and no-progress detection (Phase 4)
 ProjectDirector.cs, AgentSteps.cs   the autonomous team (phases, correction limits, the approval merge) and the shared "run an agent as a step"

@@ -2,10 +2,10 @@
    Pure display of the snapshot: it only raises OnSelect. *@
 @using System.Globalization
 <svg class="dash-ring" viewBox="0 0 400 400" role="group" aria-label="The development lifecycle around the Blueprint">
-    <circle class="dash-ring-track" cx="200" cy="200" r="147" />
+    <circle class="dash-ring-track" cx="200" cy="200" r="146" />
     <g class="@CentreClass" @onclick="() => SelectCentre()" @onkeydown="e => CentreKey(e)" data-center="true" tabindex="0" role="button" aria-label="@CentreLabel">
-        <circle cx="200" cy="200" r="104" />
-        <text class="dash-center-kicker" x="200" y="160" text-anchor="middle">PROJECT BLUEPRINT</text>
+        <circle cx="200" cy="200" r="96" />
+        <text class="dash-center-kicker" x="200" y="164" text-anchor="middle">PROJECT BLUEPRINT</text>
         <text class="dash-center-rev" x="200" y="200" text-anchor="middle">Revision @Model.BlueprintRevision</text>
         <text class="dash-center-meta" x="200" y="224" text-anchor="middle">@Requirements requirement(s)</text>
         <text class="dash-center-iter" x="200" y="250" text-anchor="middle">Iteration @Model.Iteration</text>
@@ -15,7 +15,7 @@
         var seg = Model.Ring[i];
         var key = seg.Stage.ToString();
         var mid = StartAngle(i) + 30;
-        var (tx, ty) = Point(mid, 147);
+        var (tx, ty) = Point(mid, 146);
         <g class="@SegClass(seg, key)" data-stage="@key" data-state="@DashFormat.Css(seg.State)"
            tabindex="0" role="button" aria-pressed="@(IsSel("stage", key))" aria-label="@seg.Label: @DashFormat.Label(seg.State). @seg.Detail"
            @onclick="() => SelectStage(key)" @onkeydown="e => StageKey(e, key)">
@@ -37,7 +37,7 @@
     private string CentreClass => IsSel("blueprint", "blueprint") ? "dash-center is-selected" : "dash-center";
     private int Requirements => Model.Blueprint.Count(r => r.Kind == "Requirement");
     private string SegClass(RingSegment seg, string key) => $"dash-seg dash-seg-{DashFormat.Css(seg.State)}" + (IsSel("stage", key) ? " is-selected" : "") + (Model.Active == seg.Stage ? " is-active" : "");
-    private const double Outer = 178, Inner = 120, Gap = 4;
+    private const double Outer = 184, Inner = 108, Gap = 4;
 
     private bool IsSel(string kind, string id) => Selected is { } s && s.Kind == kind && s.Id == id;
     private static string F(double v) => v.ToString("0.##", CultureInfo.InvariantCulture);
@@ -60,7 +60,7 @@
     // a small triangle on the outside of the ring, at the start of a stage, pointing clockwise: the cycle goes round
     private static string Arrow(double deg)
     {
-        var (px, py) = Point(deg - Gap / 2, 191);
+        var (px, py) = Point(deg - Gap / 2, 192);
         var a = (deg - Gap / 2 + 90) * Math.PI / 180;
         var (tx, ty) = (Math.Cos(a), Math.Sin(a));
         var (nx, ny) = (-ty, tx);
