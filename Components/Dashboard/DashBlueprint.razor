@@ -1,0 +1,36 @@
+@* The Blueprint (requirements, with their status) and its revisions: who changed what, why, when. Read-only; a change goes through the request form. *@
+<div class="dash-two">
+    <section>
+        <h3>Requirements and decisions <span class="dash-muted">revision @Model.BlueprintRevision</span></h3>
+        @if (Model.Blueprint.Count == 0) { <p class="dash-empty">No Blueprint yet: it is made when the project starts.</p> }
+        <ul class="dash-reqlist">
+            @foreach (var r in Model.Blueprint)
+            {
+                <li class="dash-req" data-id="@r.Id">
+                    <div><b>@r.Id</b> <span class="dash-muted">@r.Kind@(r.Essential ? " · essential" : "")</span> <span class="dash-chip dash-mem-@r.Status.ToString().ToLowerInvariant()">@r.Status</span></div>
+                    <div>@r.Text</div>
+                    @if (r.Kind == "Requirement") { <button class="secondary dash-req-change" @onclick="() => OnChange.InvokeAsync(r.Id)">Request a change</button> }
+                </li>
+            }
+        </ul>
+    </section>
+    <section>
+        <h3>Revisions</h3>
+        @if (Model.Revisions.Count == 0) { <p class="dash-empty">No revisions yet.</p> }
+        <ol class="dash-revisions">
+            @foreach (var v in Model.Revisions)
+            {
+                <li class="dash-revision" data-number="@v.Number">
+                    <div><b>Revision @v.Number</b> <span class="dash-muted">@v.At.ToLocalTime().ToString("g") · @v.Author</span></div>
+                    <div>@v.Reason</div>
+                    @if (v.Changes.Count > 0) { <ul class="dash-facts">@foreach (var c in v.Changes) { <li>@c</li> }</ul> }
+                </li>
+            }
+        </ol>
+    </section>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public DashboardModel Model { get; set; } = null!;
+    [Parameter] public EventCallback<string> OnChange { get; set; }
+}

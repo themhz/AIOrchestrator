@@ -1,0 +1,32 @@
+@* The project memory: every entry with its status and why it is Outdated; filter by status, click an entry to inspect it. *@
+<div class="dash-graph-tools" role="group" aria-label="Filter the memory by status">
+    <button class="secondary dash-filter@(Status == "" ? " is-on" : "")" data-filter="all" @onclick="() => Set(string.Empty)">All <span class="dash-muted">@Model.Memory.Count</span></button>
+    @foreach (var s in Enum.GetValues<MemoryStatus>())
+    {
+        var key = s.ToString();
+        <button class="secondary dash-filter@(Status == key ? " is-on" : "")" data-filter="@key" @onclick="() => Set(key)">@key <span class="dash-muted">@Model.Memory.Count(m => m.Status == s)</span></button>
+    }
+</div>
+@if (Model.Memory.Count == 0) { <p class="dash-empty">The memory is empty.</p> }
+<ul class="dash-memlist">
+    @foreach (var m in Model.Memory.Where(m => Status == "" || m.Status.ToString() == Status))
+    {
+        var id = m.Id;
+        <li class="dash-mem@(Selected is { Kind: "memory" } s && s.Id == m.Id ? " is-selected" : "")" data-id="@m.Id" data-status="@m.Status.ToString().ToLowerInvariant()" tabindex="0" role="button" @onclick="() => Pick(id)" @onkeydown="e => Key(e, id)">
+            <span class="dash-chip dash-mem-@m.Status.ToString().ToLowerInvariant()">@m.Status</span>
+            <b>@m.Id</b> <span class="dash-muted">@m.Layer@(m.TaskId is null ? "" : " · " + m.TaskId)</span>
+            <span class="dash-mem-text">@DashFormat.Short(m.Text, 140)</span>
+            @if (m.Why is not null) { <span class="dash-mem-why">↻ @DashFormat.Short(m.Why, 120)</span> }
+        </li>
+    }
+</ul>
+
+@code {
+    [Parameter, EditorRequired] public DashboardModel Model { get; set; } = null!;
+    [Parameter] public DashSel? Selected { get; set; }
+    [Parameter] public EventCallback<DashSel> OnSelect { get; set; }
+    private string Status = "";
+    private void Set(string s) => Status = s;
+    private Task Pick(string id) => OnSelect.InvokeAsync(new DashSel("memory", id));
+    private Task Key(KeyboardEventArgs e, string id) => e.Key is "Enter" or " " ? Pick(id) : Task.CompletedTask;
+}
