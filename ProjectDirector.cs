@@ -512,6 +512,8 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                             var open = board.Tasks.Where(t => t.State != TaskState.Completed).Take(8).Select(t => $"{t.Id} ({TaskBoard.StateLabel(t.State)})");
                             return await End(ProjectStatus.NeedsAttention, $"Not every task is Completed: {string.Join(", ", open)}. {string.Join("; ", summary.Waits)}".Trim());
                         }
+                        await Save();
+                        break;   // every task is Completed: the phase is entered again (below) for the last checkpoint, the corrective work of a change, and the way on
                     }
                     else
                     {

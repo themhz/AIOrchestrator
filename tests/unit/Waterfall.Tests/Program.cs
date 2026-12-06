@@ -926,6 +926,76 @@ try
         var asked = calls.Where(c => c.Agent == "Project Chat").ToList();
         Check(asked.Count == 1 && asked[0].Sandbox == SandboxMode.ReadOnly && asked[0].Prompt.Contains("Project data") && a2 is not null, "Ask with AI is ONE read-only run with only the given data: " + e2);
     }
+
+    Console.WriteLine("Phase 6. bug reports and change requests on a finished project");
+    {
+        string DevFiles(string summary, params string[] files) => JsonSerializer.Serialize(new { status = "done", summary, filesChanged = files, commands = Array.Empty<object>(), decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+        var chain = PlanJson(("a", "First step", []), ("b", "Second step", ["a"]));
+        async Task<(ProjectDirector Dir, TaskBoard Board, string Folder, CheckpointStore Store, ProjectMemoryStore Mem)> Finished(string name, ApprovalMode mode)
+        {
+            Reset();
+            var st = new CheckpointStore(Path.Combine(temp, name)); var mem = new ProjectMemoryStore(Path.Combine(temp, name + "m"));
+            var (d, b, f) = Team(checkpoints: st, memory: mem, pm: _ => chain, dev: p => p.Contains("task-3") || p.Contains("task-5") ? DevFiles("fixed", p.Contains("task-3") ? "task-3.txt" : "task-5.txt") : DevJson("built"), review: p => ReviewJson(p), final: _ => FinalJson(true), strict: true);
+            b.SetApproval(mode);
+            b.BeginProject(); await Run(d);
+            if (b.Project.Phase == ProjectPhase.PlanApproval) { b.ApprovePlan(); await Run(d); }
+            return (d, b, f, st, mem);
+        }
+        {
+            var (dir, board, folder, store, mem) = await Finished("p6a", ApprovalMode.Supervised);
+            Check(board.Project.Status == ProjectStatus.Completed && board.Tasks.Count == 2 && board.Tasks.All(t => t.State == TaskState.Completed), "(a finished project: two tasks, task-2 depends on task-1)");
+            var cpBefore = store.List("flow", folder).Select(c => c.Id).ToList();
+            Reset();
+            var (_, queueError) = board.QueueChange(InterventionKind.Bug, "The first step crashes", "task-1", null, null, false, null);
+            dir.ApplyRequests();
+            var ch = board.Project.Changes.FirstOrDefault();
+            Check(queueError is null && ch is { Status: ChangeStatus.Planned } && ch.Direct.SequenceEqual(["task-1"]) && ch.AtRisk.Select(r => r.TaskId).SequenceEqual(["task-2"]) && Names().Count == 0 && board.Project.Status == ProjectStatus.Completed,
+                  "Supervised: the impact is shown first (task-1 touched, task-2 at risk) with NO agent call and nothing running: " + ch?.Note + " / " + string.Join(",", Names()));
+            Check(board.ResumeProject() is not null && board.Get("task-3")!.State == TaskState.Proposed && board.Get("task-1")!.State == TaskState.Completed, "the corrective task waits as Proposed; Continue waits for the person; completed work is untouched");
+            Check(mem.Load("flow", folder).CompletionOf(board.Get("task-1")!)!.Status == MemoryStatus.Verified, "(memory untouched before the approval)");
+            Check(dir.ApproveChange("CH1") is null && board.Project.Status == ProjectStatus.Stopped && mem.Load("flow", folder).CompletionOf(board.Get("task-1")!)!.Status == MemoryStatus.Outdated
+                  && mem.Load("flow", folder).CompletionOf(board.Get("task-2")!)!.Status == MemoryStatus.Verified, "approved: only the touched task's memory is Outdated (the dependent's stays Verified), the project is reopened");
+            Check(board.ResumeProject() is null, "Continue is accepted");
+            var r = await Run(dir);
+            var names = Names();
+            Check(r.Status == ProjectStatus.Completed && names.Contains("DevOne:task-3") && !names.Any(n => n.EndsWith(":task-1") || n.EndsWith(":task-2")), "only the corrective task ran (implementation + review); task-1 and task-2 were not run again: " + string.Join(", ", names));
+            Check(!calls.Any(c => c.Prompt.Contains("Final review")), "the final review was not repeated (not a significant cross-component change)");
+            var done = board.Project.Changes[0];
+            var m = mem.Load("flow", folder);
+            Check(done.Status == ChangeStatus.Verified && done.AtRisk[0].State == AtRiskTask.Cleared && done.ReVerified.SequenceEqual(["task-1"]) && m.CompletionOf(board.Get("task-1")!)!.Status == MemoryStatus.Verified && m.CompletionOf(board.Get("task-1")!)!.StatusBy == "app",
+                  "the change is Verified: the dependent was Cleared (the fix changed no file it owns) and task-1 is Verified again by the app: " + done.Note + " " + done.AtRisk[0].Why);
+            Check(cpBefore.All(id => store.List("flow", folder).Any(c => c.Id == id)) && store.List("flow", folder).Any(c => c.TaskId == "task-3"), "the earlier checkpoints are all kept and the fix has its own");
+            Check(board.Project.Status == ProjectStatus.Completed && board.Tasks.Count(t => t.State == TaskState.Completed) == 3, "the project is Completed again without having been restarted");
+
+            // a second cycle on the same project, this time asking for the final review again
+            Reset();
+            board.QueueChange(InterventionKind.Change, "Second step must also log", "task-2", null, null, true, null);
+            dir.ApplyRequests();
+            Check(board.Project.Changes[1] is { Status: ChangeStatus.Planned } c2 && c2.Id == "CH2" && c2.Direct.SequenceEqual(["task-2"]), "a second report on the finished project: CH2 (ids never reused)");
+            Check(dir.ApproveChange("CH2") is null && board.ResumeProject() is null, "approved");
+            var r2 = await Run(dir);
+            Check(r2.Status == ProjectStatus.Completed && calls.Any(c => c.Prompt.Contains("Final review")) && board.Project.Changes[1].Status == ChangeStatus.Verified && !Names().Any(n => n.EndsWith(":task-1") || n.EndsWith(":task-2")),
+                  "the person asked for it: the final review runs again, and still nothing unaffected is run: " + r2.Status + " " + r2.Message + " / " + string.Join(", ", Names()));
+        }
+        {
+            var (dir, board, folder, _, mem) = await Finished("p6b", ApprovalMode.Autonomous);
+            Check(board.Project.Status == ProjectStatus.Completed, "(Autonomous: the project finished by itself)");
+            Reset();
+            board.QueueChange(InterventionKind.Bug, "The first step crashes", "task-1", null, null, false, null);
+            dir.ApplyRequests();
+            Check(board.Project.Changes[0] is { Status: ChangeStatus.Fixing, ApprovedBy: ChangeFlow.AutoBy } && board.Project.Status == ProjectStatus.Stopped && Names().Count == 0, "Autonomous: a reliable impact is approved by the app, with no AI call");
+            board.ResumeProject();
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && board.Project.Changes[0].Status == ChangeStatus.Verified && Names().Contains("DevOne:task-3"), "and the project goes on by itself to Completed: " + r.Status + " " + r.Message);
+        }
+        {
+            var (dir, board, folder, _, mem) = await Finished("p6c", ApprovalMode.Autonomous);
+            Reset();
+            board.QueueChange(InterventionKind.Bug, "The page feels slow", null, null, null, false, null);
+            dir.ApplyRequests();
+            Check(board.Project.Changes[0] is { Status: ChangeStatus.NeedsPerson } && board.Tasks.Count == 2 && board.Project.Status == ProjectStatus.Completed && Names().Count == 0, "an impact that cannot be determined reliably asks the person, also in Autonomous: nothing changes, no AI call");
+        }
+    }
 }
 finally
 {
