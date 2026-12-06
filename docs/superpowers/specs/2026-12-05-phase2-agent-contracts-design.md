@@ -1,6 +1,6 @@
 # Phase 2 — Validated agent contracts (design)
 
-Status: **approved with amendments (2026-12-06)**, being implemented. Implements Phase 2 of `2026-12-05-part2-roadmap.md` (amendments
+Status: **approved with amendments (2026-12-06); implemented** on `feature/agent-contracts` (plan `docs/superpowers/plans/2026-12-05-phase2-agent-contracts.md`; tests: unit suites and e2e46). Not merged. Implements Phase 2 of `2026-12-05-part2-roadmap.md` (amendments
 A1–A9 bind it) on top of Phase 1 / 1.1 (`2026-12-05-phase1-project-store-design.md`). The review amendments of 2026-12-06 are folded in
 below and listed at the end.
 

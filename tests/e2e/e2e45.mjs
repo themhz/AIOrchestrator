@@ -1,5 +1,5 @@
 // The project memory in the Project panel (fake Codex, NO Git): after a waterfall project the "Blueprint and memory" section shows the requirements
-// captured from the Requirements text (R1, R2: extracted, Assumed) and the approved plan and completed tasks (Verified); it is read back after a
+// captured from the Requirements text (R1, R2: extracted, Assumed) and the approved plan (Approved) and completed tasks (Verified); it is read back after a
 // reload, and its file lives in the app data, never in the project folder. A page that shows a running project shows its memory as it grows, also
 // after a reload. No AI requests.
 const target = await (await fetch("http://localhost:9333/json")).json();
@@ -85,7 +85,7 @@ console.log("-- 1: a waterfall project fills the project memory, shown read-only
   check("the requirements carry stable IDs, in order", shown?.reqs.length === 2 && /^R1\b/.test(shown.reqs[0]) && /catalog/.test(shown.reqs[0]) && /^R2\b/.test(shown.reqs[1]), JSON.stringify(shown?.reqs));
   check("extracted requirements are shown as Assumed, not verified", shown?.reqs.every(r => /Assumed/i.test(r)), JSON.stringify(shown?.reqs));
   check("both completed tasks are Verified task entries", shown?.task.length === 2 && shown.task.every(t => /status-verified/.test(t)), JSON.stringify(shown?.task));
-  check("the approved plan is a Verified architecture entry", shown?.arch.length === 1 && /status-verified/.test(shown.arch[0]) && /the catalog first/.test(shown.arch[0]), JSON.stringify(shown?.arch));
+  check("the approved plan is an Approved architecture entry (approval is never verification)", shown?.arch.length === 1 && /status-approved/.test(shown.arch[0]) && /the catalog first/.test(shown.arch[0]), JSON.stringify(shown?.arch));
 
   await fresh(); await loadFile("shop");
   await click(".proj-open"); await sleep(1200);
@@ -134,7 +134,7 @@ console.log("-- 2: a page that shows a running project shows its memory as it gr
   await send("Page.reload"); await sleep(4000);
   check("(after a reload the page takes the running project over)", await waitFor(() => exists(".proj-running"), 20));
   const adopted = await memory();
-  check("... and shows its current memory at once: R1, R2, the approved plan and task-1", adopted?.reqs.length === 2 && adopted.arch.some(a => /status-verified/.test(a)) && adopted.task.some(t => /status-verified/.test(t) && /task-1/.test(t)), JSON.stringify(adopted));
+  check("... and shows its current memory at once: R1, R2, the approved plan and task-1", adopted?.reqs.length === 2 && adopted.arch.some(a => /status-approved/.test(a)) && adopted.task.some(t => /status-verified/.test(t) && /task-1/.test(t)), JSON.stringify(adopted));
   check("(the project completes)", await waitFor(async () => (await status()) === "Completed", 120), await status());
 }
 

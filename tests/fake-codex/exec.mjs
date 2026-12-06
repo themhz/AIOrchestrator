@@ -57,6 +57,27 @@ else if (stdin.includes("REVIEW_SECOND")) {
   else { fs.writeFileSync(counter, "x"); final = '{"approved": false, "notes": "needs work"}'; }
 } else final = `[stub] args: ${argv.join(" ")}\n[stub] stdin:\n${stdin}`;
 
+// Contract tests (counted per agent in STUBFAILFILE, which the tests reset):
+//   STUBRAWONCE <text>   the FIRST run of these instructions answers <text> exactly - never filled, even without STUBSTRICT; later runs answer as usual
+//   STUBANSWERS <file>   the n-th run of these instructions answers the n-th line of <file> (JSON lines; the last line once they run out)
+let raw = false;
+{
+  const head = stdin.split("\n\nRequirements:")[0], agentName = stdin.split("\n")[0].trim();
+  const count = suffix => {
+    const file = process.env.STUBFAILFILE;
+    if (!file) return 1;
+    const counts = (() => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return {}; } })();
+    const run = counts[agentName + suffix] = (counts[agentName + suffix] ?? 0) + 1; fs.writeFileSync(file, JSON.stringify(counts));
+    return run;
+  };
+  const rawOnce = /^STUBRAWONCE (.*)$/m.exec(head), answers = /^STUBANSWERS (.*)$/m.exec(head);
+  if (rawOnce && count("#rawonce") === 1) { final = rawOnce[1]; raw = true; }
+  else if (answers) {
+    const lines = fs.readFileSync(answers[1].trim(), "utf8").split(/\r?\n/).filter(l => l.trim());
+    final = lines[Math.min(count("#answers"), lines.length) - 1];
+  }
+}
+
 if (!json) { process.stdout.write(final + "\n"); process.exit(0); }
 
 // ---- sessions, like `codex exec` / `codex exec resume <id>`: a new run gets a UUID; resume needs a known id and takes no --sandbox / --cd / --color
@@ -213,7 +234,7 @@ for (const m of instr.matchAll(/^STUBWRITE (\S+) (.*)$/gm)) {
 // approved; plan: a task without requirements gets every ID of the prompt's "Mandatory requirements:" line.
 // STUBSTRICT (contract tests): the final message is returned exactly as written - nothing is filled.
 const schemaPath = arg("--output-schema");
-if (schemaPath && !instr.includes("STUBSTRICT") && fs.existsSync(schemaPath)) {
+if (schemaPath && !raw && !instr.includes("STUBSTRICT") && fs.existsSync(schemaPath)) {
   const schema = JSON.parse(fs.readFileSync(schemaPath, "utf8"));
   const kind = path.basename(schemaPath).split("-")[0];
   let given = null;
