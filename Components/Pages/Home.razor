@@ -2177,7 +2177,7 @@
                 }
                 else if (projCheckpoints.Count > 0 || projEvidence.Count > 0)
                 {
-                    <details class="proj-checkpoints" open="@(projRestoreId.Length > 0 || dashOpen)">
+                    <details class="proj-checkpoints" open="@(dashOpen ? true : (bool?)null)">
                         <summary>Checkpoints — @projCheckpoints.Count (the newest @board.CheckpointKeepEffective are kept) · test evidence @projEvidence.Count(e => e.Valid) valid of @projEvidence.Count</summary>
                         @if (projCheckpoints.Count > 0)
                         {
