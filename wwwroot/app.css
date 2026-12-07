@@ -9,31 +9,31 @@ h1 { position: absolute; top: 16px; left: 24px; margin: 0; font-size: 1rem; colo
 
 /* Connections */
 .edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-.edge { fill: none; stroke: #ff6d5a; stroke-width: 2; }
+.edge { fill: none; stroke: #8b95a3; stroke-width: 2; }
 .edge.followed { stroke: #3fb950; stroke-width: 3; }
 .edge.selected { stroke: #ffd166; stroke-width: 3; }
 .edge-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; }
 .running .edge-hit { pointer-events: none; cursor: default; }
 .wp-layer .wp { fill: #ffd166; stroke: #1f2329; stroke-width: 2; pointer-events: all; cursor: move; }
 .running .wp-layer .wp { pointer-events: none; cursor: default; }
-.preview { fill: none; stroke: #ff6d5a; stroke-width: 2; stroke-dasharray: 6 4; }
+.preview { fill: none; stroke: #3b6fd4; stroke-width: 2; stroke-dasharray: 6 4; }
 
 /* Nodes */
 .node { position: absolute; top: 100px; width: 340px; background: #1f2329; border: 1px solid #343a43;
         border-radius: 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, .4); }
-.node.dragging { border-color: #ff6d5a; }
+.node.dragging { border-color: #3b6fd4; }
 #node-requirements { left: 40px; }
 .node-header { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; font-weight: 600; border-bottom: 1px solid #343a43; border-radius: 10px 10px 0 0;
                background: #272c33; cursor: grab; user-select: none; touch-action: none; }
 .node.dragging .node-header { cursor: grabbing; }
 .node-body { padding: 12px; }
 .port { position: absolute; top: 20px; width: 12px; height: 12px; margin-top: -6px; border-radius: 50%;
-        background: #ff6d5a; border: 2px solid #1f2329; }
+        background: #8b95a3; border: 2px solid #1f2329; }
 .port { touch-action: none; }
 .port::before { content: ""; position: absolute; inset: -6px; } /* larger hit area */
 .port.out { cursor: crosshair; }
 .running .port.out { cursor: default; }
-.connecting .port.in { box-shadow: 0 0 0 4px rgba(255, 109, 90, .35); }
+.connecting .port.in { box-shadow: 0 0 0 4px rgba(59, 111, 212, .45); }
 .connecting .port.in:hover { transform: scale(1.3); }
 .port.in { left: -7px; }
 .port.out { right: -7px; }
@@ -48,7 +48,7 @@ h1 { position: absolute; top: 16px; left: 24px; margin: 0; font-size: 1rem; colo
 /* Node content */
 textarea { width: 100%; box-sizing: border-box; padding: 8px; background: #15181c; color: inherit;
            border: 1px solid #343a43; border-radius: 6px; font: inherit; resize: vertical; }
-button { margin-top: 10px; padding: 7px 18px; background: #ff6d5a; color: #fff; border: 0;
+button { margin-top: 10px; padding: 7px 18px; background: #3b6fd4; color: #fff; border: 0;
          border-radius: 6px; font: inherit; cursor: pointer; }
 button:disabled { background: #343a43; color: #768390; cursor: not-allowed; }
 pre { margin: 0; min-height: 120px; max-height: 60vh; overflow: auto; white-space: pre-wrap; word-break: break-word;
@@ -69,7 +69,13 @@ button.secondary { background: #343a43; }
 button.secondary:disabled { color: #768390; }
 .form-panel button.secondary { margin-left: 8px; }
 button.icon { margin: 0; padding: 0 6px; background: transparent; color: #9aa4b2; font-size: 1.1rem; line-height: 1.4; }
-button.icon:hover:not(:disabled) { color: #ff6d5a; }
+button.icon:hover:not(:disabled) { color: #e4e6ea; }
+button.icon.delete:hover:not(:disabled), button.icon.mem-del:hover:not(:disabled), button.icon.amem-del:hover:not(:disabled) { color: #f85149; }
+/* red means stop, delete, blocked or failed: nothing else */
+button.stop-btn, button.proj-stop, button.dash-stop, button.task-stop { background: #b4332e; color: #fff; }
+button.stop-btn:hover:not(:disabled), button.proj-stop:hover:not(:disabled), button.dash-stop:hover:not(:disabled), button.task-stop:hover:not(:disabled) { background: #d23c36; }
+button.stop-btn:disabled, button.proj-stop:disabled, button.dash-stop:disabled, button.task-stop:disabled { background: #343a43; color: #768390; }
+button.wf-delete, button.task-delete { color: #ff8d86; }
 .actions { display: flex; gap: 2px; }
 .form-panel h2 { margin: 0 0 10px; font-size: .95rem; }
 /* Agent Settings / Add Agent: never taller than the window. The fields scroll; Save / Cancel stay visible below them. */
@@ -104,7 +110,7 @@ button.icon:hover:not(:disabled) { color: #ff6d5a; }
 .cond input, .cond select { min-width: 0; margin: 0; padding: 6px; background: #15181c; color: inherit;
                             border: 1px solid #343a43; border-radius: 6px; font: inherit; font-size: .85rem; }
 .cond .cond-field, .cond .cond-value { flex: 1; width: 0; }
-.iteration { margin: 8px 0 0; font-size: .85rem; color: #ff6d5a; min-height: 1.2em; }
+.iteration { margin: 8px 0 0; font-size: .85rem; color: #7ab8ff; min-height: 1.2em; }
 .status-running { background: rgba(63, 185, 80, .18); color: #3fb950; animation: pulse 1.2s ease-in-out infinite; }
 .status-completed { background: rgba(88, 166, 255, .18); color: #58a6ff; }
 .status-failed { background: rgba(248, 81, 73, .22); color: #f85149; }
