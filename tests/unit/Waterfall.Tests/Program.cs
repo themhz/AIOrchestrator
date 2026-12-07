@@ -1525,6 +1525,23 @@ try
             var (dir, board, _, _) = await Setup(final: _ => cosmetic);
             var r = await Run(dir);
             Check(r.Status == ProjectStatus.Completed && board.Project.Issues is [{ Status: IssueStatus.Known }], "only low findings that violate nothing: recorded as known issues, and the project completes: " + r.Message);
+            Check(board.Get("task-1")!.ActualFiles is { } actual && actual.Contains("task-1.txt"), "the app records what the task really changed");
+        }
+        // a change to a completed project: never Completed again without the app's verification of the new code
+        {
+            var (dir, board, _, sandbox) = await Setup();
+            await Run(dir);
+            var (change, _) = ChangeFlow.Analyse(board, null, null, new Intervention { Id = "I1", Kind = InterventionKind.Bug, Text = "task-1 shows the wrong title" });
+            if (ChangeFlow.Approve(board, null, null, change!.Id, "you") is { } no) throw new Exception(no);
+            sandbox.Answer = c => c.Contains("test") ? new SandboxRun(1, "Tests: 1 failed", null, 5) : new SandboxRun(0, "ok", null, 5);
+            File.AppendAllText(Path.Combine(board.Workspace!, "task-1.txt"), "x");
+            var r = await Continue(dir, board);
+            Check(r.Status == ProjectStatus.NeedsAttention && r.Message!.Contains("php artisan test") && change.Status == ChangeStatus.Fixing, "the fix breaks a test: the project is not Completed and the change stays open: " + r.Status + " " + r.Message);
+            var finals = Finals();
+            sandbox.Answer = _ => new SandboxRun(0, "ok", null, 5);
+            File.AppendAllText(Path.Combine(board.Workspace!, "task-1.txt"), "y");
+            var again = await Continue(dir, board);
+            Check(again.Status == ProjectStatus.Completed && change.Status == ChangeStatus.Verified && Finals() == finals, "verification passes: the change is Verified and the project Completed, with no further final review: " + again.Status + " " + again.Message);
         }
         site.Stop();
     }

@@ -64,6 +64,7 @@ public sealed class ProjectInfo
     public List<VerifyCommand> VerifyCommands { get; set; } = [];
     public string? FinalKey { get; set; }
     public string? FinalVerdict { get; set; }                      // "approved" or "rejected": the answer to FinalKey
+    public bool FinalOwed { get; set; }                            // a significant change was closed by verification: the final review still has to run
     public DateTime? FinalAt { get; set; }
     // Phase 5 (see Approval.cs): the approval mode, how the current plan was approved, an architecture change the person asked for, interventions and authorizations
     public ApprovalMode Approval { get; set; }                     // Supervised (today's behaviour) when the file has none
@@ -163,6 +164,7 @@ public sealed class TaskItem
     public DeveloperReport? Report { get; set; }                   // the Developer's latest report (its contract)
     public List<CommandEvidence> Evidence { get; set; } = [];      // commands the app observed in the task's runs, with their exit codes
     public List<TaskTestResult> TestResults { get; set; } = [];    // the required tests after the latest review: reported and observed
+    public List<string>? ActualFiles { get; set; }                 // the files the app saw change when the task was approved (null: not known)
 }
 
 // What the user types in the task form.
@@ -1269,6 +1271,7 @@ public sealed class TaskBoard
             var registry = project.Issues;
             if (registry.Count > IssueRegistry.MaxIssues || registry.Any(i => !IssueRegistry.Valid(i)) || registry.Select(i => i.Id).Distinct().Count() != registry.Count) throw Bad("the issue registry is invalid.");
         }
+        if (list.Any(t => t.ActualFiles is { } actual && (actual.Count > 200 || actual.Any(f => f is null || f.Length > 260)))) throw Bad("a task's changed files are invalid.");
         project.VerifyCommands ??= [];
         if (project.VerifyCommands.Count > global::VerifyCommands.MaxCommands || project.VerifyCommands.Any(c => global::VerifyCommands.Problem(c) is not null)
             || (project.FinalKey?.Length ?? 0) > 200 || (project.FinalVerdict?.Length ?? 0) > 20) throw Bad("the verification settings are invalid.");
