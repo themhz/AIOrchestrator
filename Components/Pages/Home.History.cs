@@ -6,25 +6,60 @@ public partial class Home
     private bool histOpen;
     private IReadOnlyList<ExecutionInfo> histList = [];
     private ExecutionRecord? histDetail;   // the execution shown in detail (null = the list)
+    private HistoryView? histView;         // the same execution as it is shown (see HistoryView.cs)
+    private (string Id, string Workflow, HistoryView View)? histListFinal;   // the latest Final Review of all executions, pinned over the list
+    private HistoryFilter histFilter = new();
+    private bool histOldestFirst;
     private string? histError;
+
+    private string HistSearch { get => histFilter.Search; set => histFilter = histFilter with { Search = value ?? "" }; }
+    private string HistKind { get => histFilter.Kind; set => histFilter = histFilter with { Kind = value ?? "" }; }
+    private string HistOutcome { get => histFilter.Outcome; set => histFilter = histFilter with { Outcome = value ?? "" }; }
+    private string HistTask { get => histFilter.Task; set => histFilter = histFilter with { Task = value ?? "" }; }
+    private string HistAgent { get => histFilter.Agent; set => histFilter = histFilter with { Agent = value ?? "" }; }
+    private string HistIteration { get => histFilter.Iteration; set => histFilter = histFilter with { Iteration = value ?? "" }; }
+    private void ClearHistFilters() => histFilter = new();
+
+    // The execution of the project on the board: its record holds the project's Final Reviews.
+    private string? ProjectExecutionId => board?.Project.ExecutionId ?? board?.ExecutionId;
+
+    // Dashboard: straight to the latest Final Review (the history opens on the project's execution, where it is pinned at the top).
+    private void ViewLatestFinalReview()
+    {
+        if (ProjectExecutionId is not { } id) return;
+        OpenHistory();
+        ShowExecution(id);
+    }
 
     private void OpenHistory()
     {
-        (histOpen, histDetail, formOpen, mcpOpen, wfDialog) = (true, null, false, false, WfDialog.None);
+        (histOpen, histDetail, histView, formOpen, mcpOpen, wfDialog) = (true, null, null, false, false, WfDialog.None);
         LoadHistoryList();
     }
 
-    private void CloseHistory() => (histOpen, histDetail, histError) = (false, null, null);
+    private void CloseHistory() => (histOpen, histDetail, histView, histError) = (false, null, null, null);
+
+    private void BackToHistoryList()
+    {
+        (histDetail, histView) = (null, null);
+        LoadHistoryList();
+    }
 
     private void LoadHistoryList()
     {
         try
         {
             (histList, histError) = (ExecutionStore.List(), null);
+            histListFinal = null;
+            if (histList.Where(i => i.FinalReviewAt is not null).MaxBy(i => i.FinalReviewAt) is { } newest)
+            {
+                var view = ViewOf(ExecutionStore.Load(newest.Id));
+                if (view.LatestFinalReview is not null) histListFinal = (newest.Id, newest.Workflow, view);
+            }
         }
         catch (Exception ex)
         {
-            (histList, histError) = ([], ex.Message);
+            (histList, histListFinal, histError) = ([], null, ex.Message);
         }
     }
 
@@ -32,13 +67,24 @@ public partial class Home
     {
         try
         {
-            (histDetail, histError) = (ExecutionStore.Load(id), null);
+            var record = ExecutionStore.Load(id);
+            (histDetail, histView, histError) = (record, ViewOf(record), null);
+            (histFilter, histOldestFirst) = (new(), false);
         }
         catch (Exception ex)
         {
             histError = $"Could not open '{id}': {ex.Message}";
         }
     }
+
+    // The record with its task titles and iterations (from the board that ran it, when it is still there).
+    private static HistoryView ViewOf(ExecutionRecord record) => HistoryView.Build(record,
+        TaskStore.FindByExecution(record.Workflow, record.Id) ?? (record.CountsFor is { } other ? TaskStore.FindByExecution(record.Workflow, other) : null));
+
+    private static string DayLabel(DateTime day) => HistoryView.DayLabel(day, DateTime.Today);
+
+    // an end time on the same day as the start needs no date
+    private static string EndText(DateTime start, DateTime end) => start.Year >= 2000 && start.ToLocalTime().Date == end.ToLocalTime().Date ? end.ToLocalTime().ToString("HH:mm:ss") : HistoryView.Time(end);
 
     // Saves the finished run. A history problem never affects the run itself: it is only reported.
     private void SaveHistory(ExecutionRecorder recorder, string? error, bool cancelled = false)

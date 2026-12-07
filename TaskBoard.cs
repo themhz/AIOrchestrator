@@ -1312,6 +1312,39 @@ public static class TaskStore
         }
     }
 
+    // The board whose tasks an execution ran (the Execution History's task titles and iterations). Only reads; null when there is none.
+    public static TaskBoard? FindByExecution(string workflow, string executionId)
+    {
+        lock (gate)
+        {
+            FileInfo[] files;
+            try
+            {
+                var folder = new DirectoryInfo(FolderOf(workflow));
+                if (!folder.Exists) return null;
+                files = folder.GetFiles("*.json");
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException) { return null; }
+            foreach (var file in files)
+            {
+                try
+                {
+                    if (file.Length > MaxFileBytes) continue;
+                    var json = File.ReadAllText(file.FullName, Encoding.UTF8);
+                    if (!json.Contains(executionId, StringComparison.Ordinal)) continue;
+                    string? workspace = null;
+                    using (var doc = JsonDocument.Parse(json))
+                        foreach (var p in doc.RootElement.EnumerateObject())
+                            if (p.Name.Equals("workspace", StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.String) workspace = p.Value.GetString();
+                    var board = TaskBoard.Parse(json, workflow, workspace);
+                    if (board.ExecutionId == executionId || board.Project.ExecutionId == executionId) return board;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or InvalidOperationException) { }
+            }
+            return null;
+        }
+    }
+
     // Saves the whole board atomically (a failed save never leaves half a file). A board larger than Load accepts is never written: the save is
     // refused (IOException) and the board saved before stays as it was - a project run stops there with this message.
     public static void Save(TaskBoard board)

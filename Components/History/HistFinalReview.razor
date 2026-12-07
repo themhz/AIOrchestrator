@@ -1,0 +1,47 @@
+@* The latest Final Review, pinned at the top of the Execution History: the verdict, when it ran and EVERY finding (each can be folded away). Display only. *@
+<section class="hist-final hist-tone-@Entry.Tone" aria-label="Latest Final Review">
+    <header class="hist-final-head">
+        <span class="hist-icon" aria-hidden="true">@Entry.Icon</span>
+        <h3>Latest Final Review</h3>
+        <span class="hist-outcome hist-tone-@Entry.Tone">@Entry.OutcomeIcon @Entry.OutcomeLabel</span>
+    </header>
+    <p class="hist-final-when">@(Context is null ? "" : Context + " · ")@Entry.EndedAt.ToLocalTime().ToString("dddd d MMMM yyyy, HH:mm", System.Globalization.CultureInfo.InvariantCulture) · @Entry.Step.Name</p>
+    <p class="hist-summary">@Entry.Summary</p>
+    @if (LaterAttempt) { <p class="hist-final-note">⚠ A newer Final Review ran and gave no usable decision. This is the last one that did.</p> }
+    @if (StepsAfter > 0) { <p class="hist-final-note">⚠ @StepsAfter step(s) ran after this review: it may be out of date.</p> }
+    @if (Entry.Findings.Count > 0)
+    {
+        <ol class="hist-findings">
+            @foreach (var f in Entry.Findings)
+            {
+                <li>
+                    <details class="hist-finding" open>
+                        <summary>@if (f.Ref.Length > 0) { <span class="hist-ref">@f.Ref</span> } <span>@f.Title</span></summary>
+                        <p>@f.Problem</p>
+                        @if (f.File is not null) { <p class="mcp-meta">File: @f.File</p> }
+                    </details>
+                </li>
+            }
+        </ol>
+    }
+    @if (Entry.Feedback.Length > 0)
+    {
+        <details class="hist-feedback" open="@(Entry.Findings.Count == 0)">
+            <summary>The reviewer's comments</summary>
+            <p>@Entry.Feedback</p>
+        </details>
+    }
+    <div class="hist-final-actions">
+        <button class="secondary hist-copy hist-final-copy" data-copy="hist-final-text">Copy report</button>
+        @ChildContent
+    </div>
+    <pre id="hist-final-text" hidden>@Entry.ReportText</pre>
+</section>
+
+@code {
+    [Parameter, EditorRequired] public HistoryEntry Entry { get; set; } = null!;
+    [Parameter] public bool LaterAttempt { get; set; }
+    [Parameter] public int StepsAfter { get; set; }
+    [Parameter] public string? Context { get; set; }          // the project it belongs to (in the list of all executions)
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+}

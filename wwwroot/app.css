@@ -678,3 +678,52 @@ button:focus-visible, .dash-panel [tabindex]:focus-visible { outline: 2px solid 
 .proj-browser { margin: 10px 0; } .proj-browser label { display: block; margin: 8px 0 3px; font-size: .8rem; color: #9aa4b2; }
 .proj-browser label.alerts-row { display: flex; align-items: center; gap: 8px; font-size: .9rem; color: #e4e6ea; } .proj-browser input[type="checkbox"] { width: auto; }
 .proj-browser .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
+/* Execution History: the latest result first, plain words before technical detail, one colour per meaning */
+.hist-backdrop { z-index: 25; }
+.form-panel.hist-panel { z-index: 26; width: 920px; }
+.hist-id { margin: -6px 0 8px; font-size: .7rem; }
+.hist-icon { flex: none; }
+.hist-outcome { padding: 1px 10px; border-radius: 999px; font-size: .78rem; font-weight: 700; white-space: nowrap; }
+.hist-outcome.hist-tone-good { background: rgba(63, 185, 80, .2); color: #56d364; }
+.hist-outcome.hist-tone-bad { background: rgba(248, 81, 73, .22); color: #ff7b72; }
+.hist-outcome.hist-tone-warn { background: rgba(240, 198, 116, .2); color: #f0c674; }
+.hist-outcome.hist-tone-info { background: rgba(88, 166, 255, .18); color: #79c0ff; }
+.hist-step.hist-tone-good { border-left: 4px solid #3fb950; }
+.hist-step.hist-tone-bad { border-left: 4px solid #f85149; }
+.hist-step.hist-tone-warn { border-left: 4px solid #f0c674; }
+.hist-step.hist-tone-info { border-left: 4px solid #58a6ff; }
+.hist-final { margin: 0 0 14px; padding: 12px 14px; background: #161a1f; border: 2px solid #343a43; border-radius: 10px; }
+.hist-final.hist-tone-good { border-color: #3fb950; }
+.hist-final.hist-tone-bad { border-color: #f85149; }
+.hist-final.hist-tone-warn { border-color: #f0c674; }
+.hist-final-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.hist-final-head h3 { margin: 0; font-size: 1rem; }
+.hist-final-when { margin: 4px 0; font-size: .78rem; color: #9aa4b2; }
+.hist-final-note { margin: 4px 0; font-size: .8rem; color: #f0c674; }
+.hist-final-actions { display: flex; gap: 8px; margin-top: 8px; }
+.form-panel .hist-final-actions button.secondary { margin: 0; }
+.hist-findings { margin: 8px 0; padding-left: 22px; }
+.hist-findings li { margin: 0 0 6px; font-size: .85rem; overflow-wrap: anywhere; }
+.hist-finding > summary, .hist-feedback > summary { cursor: pointer; font-weight: 600; }
+.hist-finding p, .hist-feedback p, .hist-comments { margin: 4px 0; white-space: pre-wrap; }
+.hist-ref { margin-right: 4px; padding: 0 6px; border: 1px solid #4a515c; border-radius: 4px; font-size: .72rem; color: #9aa4b2; }
+.hist-run-details { margin: 0 0 10px; }
+.hist-run-details > summary, .hist-tech > summary { cursor: pointer; color: #9aa4b2; font-size: .8rem; padding: 2px 0; }
+.hist-filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px; }
+.form-panel .hist-filters input, .form-panel .hist-filters select { width: auto; margin: 0; max-width: 200px; font-size: .8rem; }
+.form-panel .hist-filters input.hist-search { flex: 1 1 100%; max-width: none; }
+.form-panel .hist-filters button.secondary { margin: 0; padding: 4px 10px; font-size: .8rem; }
+.hist-day { margin: 14px 0 6px; padding-bottom: 4px; border-bottom: 1px solid #343a43; font-size: .9rem; }
+.hist-iteration { margin: 8px 0 6px; font-size: .78rem; font-weight: 600; color: #9aa4b2; text-transform: uppercase; letter-spacing: .03em; }
+.hist-step > summary { flex-wrap: wrap; row-gap: 4px; }
+.hist-kind { flex: none; min-width: 104px; font-size: .72rem; font-weight: 700; color: #9aa4b2; text-transform: uppercase; letter-spacing: .03em; }
+.hist-step-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-basis: 200px; }
+.hist-meta-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; flex-basis: 100%; font-size: .74rem; color: #9aa4b2; font-variant-numeric: tabular-nums; }
+.hist-meta-line .act-duration { min-width: 0; }
+.hist-run { margin-left: auto; }
+.hist-summary { margin: 6px 0; font-size: .86rem; overflow-wrap: anywhere; }
+.form-panel button.hist-copy { margin: 0 0 4px; padding: 1px 10px; font-size: .74rem; }
+.hist-copy.is-copied::after { content: " ✓ Copied"; color: #56d364; }
+.hist-copy.is-copy-failed::after { content: " ✗ Not copied"; color: #ff7b72; }
+.hist-row { flex-wrap: nowrap; }

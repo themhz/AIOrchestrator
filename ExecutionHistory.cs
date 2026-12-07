@@ -337,7 +337,7 @@ public sealed class ExecutionRecorder
         (this.workflow, this.requirements, this.startedAt, this.id) = (workflow, requirements, startedAt, id);
 }
 
-public record ExecutionInfo(string Id, string Workflow, string Requirements, DateTime StartedAt, DateTime EndedAt, string Status, long? DurationMs = null);
+public record ExecutionInfo(string Id, string Workflow, string Requirements, DateTime StartedAt, DateTime EndedAt, string Status, long? DurationMs = null, DateTime? FinalReviewAt = null);
 
 // The execution history: *.json files in one local folder (no database).
 public static partial class ExecutionStore
@@ -421,7 +421,7 @@ public static partial class ExecutionStore
             try
             {
                 var r = Load(Path.GetFileNameWithoutExtension(file.Name));
-                list.Add(new ExecutionInfo(r.Id, r.Workflow, r.Requirements, r.StartedAt, r.EndedAt, r.Status, r.DurationMs));
+                list.Add(new ExecutionInfo(r.Id, r.Workflow, r.Requirements, r.StartedAt, r.EndedAt, r.Status, r.DurationMs, r.Steps.LastOrDefault(s => s.TaskPhase == "final-review")?.StartedAt));
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException)
             {

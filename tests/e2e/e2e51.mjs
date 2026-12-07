@@ -125,6 +125,23 @@ console.log("-- 1: a finished project: the ring, the Blueprint at its centre, no
   check("the dashboard is dark like the rest of the app", (await ev(`getComputedStyle(document.querySelector('.dash-panel')).backgroundImage.includes('rgb(29, 33, 39)') || getComputedStyle(document.querySelector('.dash-panel')).backgroundColor !== 'rgb(255, 255, 255)'`)));
 }
 
+console.log("-- 1b: Dashboard -> View latest Final Review");
+{
+  const agentsBefore = names().length;
+  await click(".dash-final-review"); await sleep(900);
+  const card = (await txt(".hist-panel .hist-final")) ?? "";
+  check("View latest Final Review opens straight on the pinned verdict", /Latest Final Review/.test(card) && /Approved/.test(card), card.slice(0, 200));
+  check("it is over the dashboard and can be used", await ev(`(()=>{const r=document.querySelector('.hist-final-copy').getBoundingClientRect(); return !!document.elementFromPoint(r.left+r.width/2, r.top+r.height/2)?.closest('.hist-panel')})()`));
+  const kinds = await ev(`[...new Set([...document.querySelectorAll('.hist-kind')].map(e => e.textContent.trim()))].join()`);
+  check("the steps are told apart: Architecture, Planning, Implementation, Task Review, Final Review", ["Architecture", "Planning", "Implementation", "Task Review", "Final Review"].every(k => kinds.includes(k)), kinds);
+  const titles = await ev(`[...document.querySelectorAll('.hist-step-name')].map(e => e.textContent).join(' | ')`);
+  check("tasks are named by their titles", titles.includes("Build the catalog") && titles.includes("Build the checkout"), titles);
+  check("the newest step is first (the Final Review)", (await ev(`document.querySelector('.hist-step .hist-kind').textContent.trim()`)) === "Final Review");
+  await shot("final-review");
+  await click(".hist-close"); await sleep(400);
+  check("closing the history returns to the dashboard; no agent was asked", (await exists(".dash-panel")) && !(await exists(".hist-panel")) && names().length === agentsBefore, `${names().length}/${agentsBefore}`);
+}
+
 console.log("-- 2: inspect a stage, a task, an agent, a memory entry, the Blueprint: no agent is ever asked");
 {
   const calls0 = names().length;
@@ -192,6 +209,15 @@ console.log("-- 4: the Project Chat and the requests are in the dashboard; a bug
   check("the project completes again; the change is Verified and the five states are back to Verified", await waitFor(async () => (await txt(".dash-strip") ?? "").includes("Completed") && (await ev(`[...document.querySelectorAll('.dash-node')].every(n => n.dataset.standing === 'verified')`)), 180), (await txt(".dash-strip") ?? "").slice(0, 160));
   check("the corrective task is folded into task-1's cost, not a row of its own", (await (async () => { await tab("cost"); return await ev(`document.querySelectorAll('.dash-costrow').length === 2 && /includes task-3/.test(document.querySelector('.dash-costrow[data-task="task-1"]')?.innerText ?? '')`); })()));
   await tab("tasks");
+}
+
+console.log("-- 4b: the history of the bug cycle is grouped by iteration");
+{
+  await click(".dash-final-review"); await sleep(900);
+  const groups = await ev(`[...document.querySelectorAll('.hist-iteration')].map(e => e.textContent.trim()).join(' | ')`);
+  check("iteration 2 (the bug fix) above iteration 1", /Iteration 2 · Bug CH1[^|]*\|.*Iteration 1 · Initial build/.test(groups), groups);
+  check("the corrective work is shown as a Correction", await ev(`[...document.querySelectorAll('.hist-kind')].some(e => e.textContent.trim() === 'Correction')`));
+  await click(".hist-close"); await sleep(400);
 }
 
 console.log("-- 5: an unverified change: the project is not Completed; accepting it from the dashboard");

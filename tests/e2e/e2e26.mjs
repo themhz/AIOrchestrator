@@ -98,7 +98,7 @@ check("history: the execution total (93.5 credits, $3.74, 2 priced, 0 unpriced) 
 await click(".hist-open"); await sleep(500); await click(".hist-row .hist-view"); await sleep(600);
 const ht = await txt(".hist-cost-total");
 const hsteps = await ev(`JSON.stringify([...document.querySelectorAll('.hist-step-cost')].map(e=>e.textContent.replace(/\\s+/g,' ').trim()))`).then(JSON.parse);
-check("the History view shows the total and each step's model and estimated cost, with the 'not an actual charge' note", /93\.50 credits/.test(ht) && /\$3\.74/.test(ht) && /NOT your actual subscription charge/.test(ht) && hsteps.length === 2 && /gpt-6\.2-sol/.test(hsteps[0]) && /43\.50 credits/.test(hsteps[0]) && /gpt-6\.2-astra/.test(hsteps[1]), JSON.stringify([ht.slice(0, 160), hsteps]));
+check("the History view shows the total and each step's model and estimated cost, with the 'not an actual charge' note", /93\.50 credits/.test(ht) && /\$3\.74/.test(ht) && /NOT your actual subscription charge/.test(ht) && hsteps.length === 2 && /gpt-6\.2-sol/.test(hsteps[1]) && /43\.50 credits/.test(hsteps[1]) && /gpt-6\.2-astra/.test(hsteps[0]), JSON.stringify([ht.slice(0, 160), hsteps]));
 await click(".hist-close"); await sleep(300);
 
 console.log("-- 2: cached input has its own price (all input cached) and Fast speed");

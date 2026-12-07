@@ -130,7 +130,7 @@ let t = await histText();
 check("detail: id, workflow, status, requirements", t.includes(r1.id) && t.includes("Untitled") && t.includes("Completed") && t.includes("build a todo app") && t.includes("Requirements"), t.slice(0, 200));
 check("detail: both agents with status and duration; Input and Output shown", t.includes("Architect") && t.includes("Developer") && (await count(".hist-input")) === 2 && (await count(".hist-output")) === 2 && /\d(\.\d)? s/.test(t));
 check("detail: MCP tool calls listed as server / tool / status / duration", (await count(".hist-tool")) === 2 && /files\s+get_message\s+Completed/.test(t.replace(/\n/g, " ")) && /restricted_message\s+Failed/.test(t.replace(/\n/g, " ")), t.slice(0, 600));
-check("detail: Developer's input text includes the Architect's output", (await ev(`document.querySelectorAll('.hist-input')[1].innerText`)).includes("Output of the previous agent (Architect)"));
+check("detail: Developer's input text includes the Architect's output", (await ev(`document.querySelectorAll('.hist-input')[0].innerText`)).includes("Output of the previous agent (Architect)")   /* newest first: the Developer's step is on top */);
 await shot("hist-detail.png");
 await click(".hist-panel .hist-back");
 check("Back to list returns to the rows", (await count(".hist-row")) === 3);

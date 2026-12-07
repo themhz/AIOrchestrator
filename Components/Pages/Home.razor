@@ -2,6 +2,7 @@
 @using System.Globalization
 @implements IDisposable
 @using AIOrchestrator.Components.Dashboard
+@using AIOrchestrator.Components.History
 @inject IJSRuntime JS
 
 @{ var graphError = NewExecutor().Validate() ?? WorkspaceBlocker() ?? AgentMemoryBlocker(); }
@@ -420,11 +421,10 @@
 
     @if (histOpen)
     {
-        @* Execution History: previous runs (requirements, each agent's input/output/duration, loop iterations, IF decisions,
-           MCP tool call metadata). Read-only: nothing here changes a workflow. *@
-        <div class="backdrop" @onclick="CloseHistory" @onclick:stopPropagation></div>
-        <div class="form-panel hist-panel" @onclick:stopPropagation>
-            @if (histDetail is null)
+        @* Execution History: previous runs. Read-only: nothing here changes a workflow or the stored record. What a step is and what it decided comes from HistoryView.cs. *@
+        <div class="backdrop hist-backdrop" @onclick="CloseHistory" @onclick:stopPropagation></div>
+        <div class="form-panel hist-panel" role="dialog" aria-label="Execution History" @onclick:stopPropagation>
+            @if (histDetail is null || histView is null)
             {
                 <div class="hist-actions"><button class="secondary hist-close" @onclick="CloseHistory">Close</button></div>
                 <h2>Execution History</h2>
@@ -436,118 +436,225 @@
                 {
                     <p class="mcp-empty hist-empty">No executions yet.</p>
                 }
-                @foreach (var info in histList)
+                @if (histListFinal is { } pinned)
                 {
-                    <div class="wf-row hist-row" @key="info.Id">
-                        <span class="hist-time">@FormatTime(info.StartedAt)</span>
-                        <span class="hist-wf">@info.Workflow</span>
-                        <span class="status status-@HistStatus(info.Id, info.Status).ToLowerInvariant() hist-status">@HistStatus(info.Id, info.Status)</span>
-                        <span class="mcp-meta hist-dur">@FormatDuration(info.DurationMs is { } listMs ? TimeSpan.FromMilliseconds(listMs) : info.EndedAt - info.StartedAt)</span>
-                        <span class="hist-req">@Snippet(info.Requirements)</span>
-                        <button class="secondary hist-view" @onclick="() => ShowExecution(info.Id)">View</button>
-                    </div>
+                    <HistFinalReview Entry="pinned.View.LatestFinalReview!" LaterAttempt="pinned.View.LaterFinalAttempt" StepsAfter="pinned.View.StepsAfterFinalReview" Context="@pinned.Workflow">
+                        <button class="secondary hist-final-open" @onclick="() => ShowExecution(pinned.Id)">Open this project's history</button>
+                    </HistFinalReview>
+                }
+                @foreach (var day in histList.GroupBy(i => i.StartedAt.ToLocalTime().Date))
+                {
+                    <h3 class="hist-day" @key="day.Key">@DayLabel(day.Key)</h3>
+                    @foreach (var info in day)
+                    {
+                        <div class="wf-row hist-row" @key="info.Id">
+                            <span class="hist-time">@HistoryView.Time(info.StartedAt)</span>
+                            <span class="mcp-meta hist-end">→ @EndText(info.StartedAt, info.EndedAt)</span>
+                            <span class="hist-wf">@info.Workflow</span>
+                            <span class="status status-@HistStatus(info.Id, info.Status).ToLowerInvariant() hist-status">@HistStatus(info.Id, info.Status)</span>
+                            <span class="mcp-meta hist-dur">@HistoryView.Duration(info.DurationMs is { } listMs ? TimeSpan.FromMilliseconds(listMs) : info.EndedAt - info.StartedAt)</span>
+                            <span class="hist-req">@Snippet(info.Requirements)</span>
+                            <button class="secondary hist-view" @onclick="() => ShowExecution(info.Id)">View</button>
+                        </div>
+                    }
                 }
                 <p class="mcp-meta wf-folder">Newest @ExecutionStore.ListLimit shown. Folder: @ExecutionStore.Directory</p>
             }
             else
             {
                 var d = histDetail;
-                <div class="hist-actions"><button class="secondary hist-back" @onclick="() => histDetail = null">Back to list</button><button class="secondary hist-close" @onclick="CloseHistory">Close</button></div>
-                <h2>Execution @d.Id</h2>
+                var view = histView;
+                var longRun = d.Steps.Count > 3;
+                var shown = view.Filter(histFilter).ToList();
+                <div class="hist-actions"><button class="secondary hist-back" @onclick="BackToHistoryList">Back to list</button><button class="secondary hist-close" @onclick="CloseHistory">Close</button></div>
+                <h2>@d.Workflow</h2>
                 <div class="hist-head">
                     <span class="status status-@HistStatus(d.Id, d.Status).ToLowerInvariant() hist-status">@HistStatus(d.Id, d.Status)</span>
-                    <span class="hist-wf">@d.Workflow</span>
-                    <span class="mcp-meta">@FormatTime(d.StartedAt) → @FormatTime(d.EndedAt) (@FormatDuration(RecordDuration(d)))</span>
+                    <span class="mcp-meta">@HistoryView.Time(d.StartedAt) → @HistoryView.Time(d.EndedAt) (@HistoryView.Duration(RecordDuration(d)))</span>
                 </div>
-                <label>Requirements</label>
-                <pre class="hist-text hist-requirements">@d.Requirements</pre>
-                @if (d.Usage is { } total)
-                {
-                    <div class="hist-usage-total"><span class="usage-label">Workflow tokens</span>@UsageView((new UsageSummary(total, 0, true), FormatDuration(RecordDuration(d))))</div>
-                }
-                else
-                {
-                    <p class="mcp-meta hist-usage-none">Token usage: not reported by Codex for this execution.</p>
-                }
-                @if (d.ContinueCount > 0)
-                {
-                    <p class="mcp-meta hist-continues">Loop continued after reaching its maximum: @d.ContinueCount time(s)</p>
-                }
-                @if (d.RetryCount > 0)
-                {
-                    <p class="mcp-meta hist-retries">Retries: @d.RetryCount@(d.RetryUsage is { } ru ? " · tokens of the retry attempts: Input " + Tokens(ru.InputTokens) + ", Cached " + Tokens(ru.CachedInputTokens) + ", Output " + Tokens(ru.OutputTokens) : "")</p>
-                }
-                <div class="hist-cost-total">@CostView(UsageSummary.Of(d.Steps))<p class="cost-note">@CodexPricing.Note</p></div>
-                @if (d.Budget is { } hb)
-                {
-                    <p class="mcp-meta hist-budget">Budget: @(hb.Credits is { } hc ? Credits(hc) + " credits" : "turned off")@(hb.InitialCredits is { } hi && hi != hb.Credits ? " (started with " + Credits(hi) + ")" : "") · used @Credits(hb.ConsumedCredits) credits ≈ $@CodexPricing.FormatUsd(hb.Usd) (estimated) · @hb.State@(hb.Changes > 0 ? " · changed " + hb.Changes + " time(s)" : "")@(hb.Paused > 0 ? " · paused " + hb.Paused + " time(s) by the budget" : "")</p>
-                }
+                <p class="mcp-meta hist-id">Execution @d.Id</p>
                 @if (d.Error is not null)
                 {
                     <p class="hint hist-error">@d.Error</p>
                 }
-                <label>Steps (in the order they finished)</label>
-                @foreach (var step in d.Steps)
+                @if (view.LatestFinalReview is { } final)
                 {
-                    <details class="hist-step hist-step-@step.Type" open="@(step.Type == "agent" && d.Steps.Count <= 3)">
-                        <summary>
-                            <span class="hist-step-name">@step.Name</span>
-                            @if (step.Iteration is { } iteration) { <span class="mcp-meta">iteration @iteration</span> }
-                            @if (step.Attempt is { } attempt) { <span class="mcp-meta hist-attempt">attempt @attempt</span> }
-                            @if (step.TaskId is not null) { <span class="mcp-meta hist-task">@step.TaskId · @step.TaskPhase@(step.TaskRound is > 0 ? " · correction " + step.TaskRound : "")</span> }
-                            <span class="act-status act-@step.Status.ToLowerInvariant()">@step.Status</span>
-                            <span class="act-duration">@FormatDuration(TimeSpan.FromMilliseconds(step.DurationMs))</span>
-                        </summary>
-                        @if (step.Decision is not null) { <p class="hist-decision">@(step.TaskPhase is null ? "Decision" : "Result"): @step.Decision</p> }
-                        @if (step.Type == "loop" && step.Output is not null) { <p class="hist-decision">@step.Output</p> }
-                        @if (step.Error is not null) { <p class="hint">@step.Error</p> }
-                        @foreach (var call in step.Tools)
+                    <HistFinalReview @key="d.Id" Entry="final" LaterAttempt="view.LaterFinalAttempt" StepsAfter="view.StepsAfterFinalReview" />
+                }
+                else if (view.IsProject)
+                {
+                    <p class="mcp-empty hist-final-none">No Final Review has run yet.</p>
+                }
+                <details class="hist-run-details" @key="@(d.Id + "-run")" open="@(!(view.IsProject && longRun))">
+                    <summary>Requirements, usage and cost</summary>
+                    <label>Requirements</label>
+                    <button class="secondary hist-copy" data-copy="hist-requirements-text">Copy</button>
+                    <pre class="hist-text hist-requirements" id="hist-requirements-text">@d.Requirements</pre>
+                    @if (d.Usage is { } total)
+                    {
+                        <div class="hist-usage-total"><span class="usage-label">Workflow tokens</span>@UsageView((new UsageSummary(total, 0, true), FormatDuration(RecordDuration(d))))</div>
+                    }
+                    else
+                    {
+                        <p class="mcp-meta hist-usage-none">Token usage: not reported by Codex for this execution.</p>
+                    }
+                    @if (d.ContinueCount > 0)
+                    {
+                        <p class="mcp-meta hist-continues">Loop continued after reaching its maximum: @d.ContinueCount time(s)</p>
+                    }
+                    @if (d.RetryCount > 0)
+                    {
+                        <p class="mcp-meta hist-retries">Retries: @d.RetryCount@(d.RetryUsage is { } ru ? " · tokens of the retry attempts: Input " + Tokens(ru.InputTokens) + ", Cached " + Tokens(ru.CachedInputTokens) + ", Output " + Tokens(ru.OutputTokens) : "")</p>
+                    }
+                    <div class="hist-cost-total">@CostView(UsageSummary.Of(d.Steps))<p class="cost-note">@CodexPricing.Note</p></div>
+                    @if (d.Budget is { } hb)
+                    {
+                        <p class="mcp-meta hist-budget">Budget: @(hb.Credits is { } hc ? Credits(hc) + " credits" : "turned off")@(hb.InitialCredits is { } hi && hi != hb.Credits ? " (started with " + Credits(hi) + ")" : "") · used @Credits(hb.ConsumedCredits) credits ≈ $@CodexPricing.FormatUsd(hb.Usd) (estimated) · @hb.State@(hb.Changes > 0 ? " · changed " + hb.Changes + " time(s)" : "")@(hb.Paused > 0 ? " · paused " + hb.Paused + " time(s) by the budget" : "")</p>
+                    }
+                </details>
+
+                @if (d.Steps.Count > 1)
+                {
+                    <div class="hist-filters" role="search">
+                        <input type="search" class="hist-search" aria-label="Search" placeholder="Search reports, inputs and outputs…" @bind="HistSearch" @bind:event="oninput" />
+                        <select class="hist-f-kind" aria-label="Type of step" @bind="HistKind">
+                            <option value="">All types</option>
+                            @foreach (var k in view.Entries.Select(e => e.Kind).Distinct().Order()) { <option value="@k">@HistoryEntry.LabelOf(k)</option> }
+                        </select>
+                        <select class="hist-f-outcome" aria-label="Result" @bind="HistOutcome">
+                            <option value="">All results</option>
+                            @foreach (var o in view.Entries.Select(e => e.Outcome).Distinct().Order()) { <option value="@o">@HistoryEntry.FilterLabelOf(o)</option> }
+                        </select>
+                        @if (view.Entries.Any(e => e.Step.TaskId is not null))
                         {
-                            <div class="activity-row hist-tool">
-                                <span class="act-server">@call.Server</span>
-                                <span class="act-tool">@call.Tool</span>
-                                <span class="act-status act-@call.Status.ToLowerInvariant()">@call.Status</span>
-                                <span class="act-duration">@(call.DurationMs is { } ms ? FormatDuration(TimeSpan.FromMilliseconds(ms)) : "")</span>
-                            </div>
+                            <select class="hist-f-task" aria-label="Task" @bind="HistTask">
+                                <option value="">All tasks</option>
+                                @foreach (var t in view.Entries.Where(e => e.Step.TaskId is not null).GroupBy(e => e.Step.TaskId!).OrderBy(g => g.Key.Length).ThenBy(g => g.Key, StringComparer.Ordinal))
+                                {
+                                    <option value="@t.Key">@Snippet(t.First().TaskTitle ?? t.Key) (@t.Key)</option>
+                                }
+                            </select>
                         }
-                        @if (step.Activity is { Count: > 0 } acts)
+                        <select class="hist-f-agent" aria-label="Agent" @bind="HistAgent">
+                            <option value="">All agents</option>
+                            @foreach (var a in view.Entries.Select(e => e.Step.Name).Distinct().Order()) { <option value="@a">@a</option> }
+                        </select>
+                        @if (view.Iterations.Count > 1)
                         {
-                            <details class="hist-activity">
-                                <summary>Activity <span class="mcp-meta">(@acts.Count events@(step.ActivityDropped > 0 ? " + " + step.ActivityDropped + " earlier not kept" : ""))</span></summary>
-                                <ul class="live-log hist-live-log">
-                                    @foreach (var a in acts)
+                            <select class="hist-f-iteration" aria-label="Iteration" @bind="HistIteration">
+                                <option value="">All iterations</option>
+                                @foreach (var it in view.Iterations) { <option value="@it.Number">Iteration @it.Number: @Snippet(it.Label)</option> }
+                            </select>
+                        }
+                        <button class="secondary hist-order" @onclick="() => histOldestFirst = !histOldestFirst" title="Change the order">@(histOldestFirst ? "Oldest first ↑" : "Newest first ↓")</button>
+                        @if (!histFilter.IsEmpty) { <button class="secondary hist-clear" @onclick="ClearHistFilters">Clear filters</button> }
+                    </div>
+                }
+                <p class="mcp-meta hist-count">@(shown.Count == view.Entries.Count ? $"{shown.Count} step(s)" : $"Showing {shown.Count} of {view.Entries.Count} steps")</p>
+                @if (shown.Count == 0 && view.Entries.Count > 0) { <p class="mcp-empty hist-no-match">No step matches the filters.</p> }
+
+                @foreach (var day in HistoryView.Group(shown, histOldestFirst))
+                {
+                    <h3 class="hist-day" @key="@(d.Id + "-day-" + day.Groups[0].Entries[0].Number)">@DayLabel(day.Date)</h3>
+                    @foreach (var group in day.Groups)
+                    {
+                        if (group.Iteration is { } number)
+                        {
+                            <h4 class="hist-iteration" @key="@(d.Id + "-it-" + group.Entries[0].Number)">Iteration @number@(view.Iterations.FirstOrDefault(i => i.Number == number) is { } row ? " · " + Snippet(row.Label) : "")</h4>
+                        }
+                        @foreach (var e in group.Entries)
+                        {
+                            var step = e.Step;
+                            var key = $"hist-{e.Number}";
+                            <details class="hist-step hist-step-@step.Type hist-tone-@e.Tone" @key="@(d.Id + "-" + e.Number)" open="@(step.Type == "agent" && !longRun)">
+                                <summary>
+                                    <span class="hist-icon" aria-hidden="true">@e.Icon</span>
+                                    <span class="hist-kind">@e.KindLabel</span>
+                                    <span class="hist-step-name" title="@e.Title">@e.Title</span>
+                                    @if (e.Outcome is not (StepOutcome.Failed or StepOutcome.Cancelled or StepOutcome.Interrupted)) { <span class="hist-outcome hist-tone-@e.Tone">@e.OutcomeIcon @e.OutcomeLabel</span> }
+                                    <span class="hist-meta-line">
+                                        <span class="hist-when">@HistoryView.Time(step.StartedAt) → @EndText(step.StartedAt, e.EndedAt)</span>
+                                        <span class="act-duration">@HistoryView.Duration(TimeSpan.FromMilliseconds(step.DurationMs))</span>
+                                        @if (e.Title != step.Name) { <span class="hist-agent">@step.Name</span> }
+                                        @if (step.Iteration is { } iteration) { <span>iteration @iteration</span> }
+                                        @if (step.Attempt is { } attempt) { <span class="hist-attempt">attempt @attempt</span> }
+                                        @if (step.TaskId is not null) { <span class="hist-task">@step.TaskId · @step.TaskPhase@(step.TaskRound is > 0 ? " · correction " + step.TaskRound : "")</span> }
+                                        <span class="hist-run" title="Whether the agent's run itself finished. A review can run fine and still ask for changes.">Run <span class="act-status act-@step.Status.ToLowerInvariant()">@step.Status</span></span>
+                                    </span>
+                                </summary>
+                                <p class="hist-summary">@e.Summary</p>
+                                @if (e.Findings.Count > 0)
+                                {
+                                    <ul class="hist-findings">
+                                        @foreach (var f in e.Findings)
+                                        {
+                                            <li>@if (f.Ref.Length > 0) { <span class="hist-ref">@f.Ref</span> } <b>@f.Title</b><br />@f.Problem@if (f.File is not null) { <span class="mcp-meta"> (@f.File)</span> }</li>
+                                        }
+                                    </ul>
+                                }
+                                @if (e.Feedback.Length > 0) { <p class="hist-comments">@e.Feedback</p> }
+                                @if (step.Type == "agent")
+                                {
+                                    <button class="secondary hist-copy hist-copy-report" data-copy="@(key + "-report")">Copy report</button>
+                                    <pre id="@(key + "-report")" hidden>@e.ReportText</pre>
+                                }
+                                <details class="hist-tech" open="@(!longRun)">
+                                    <summary>Technical details</summary>
+                                    @if (step.Decision is not null) { <p class="hist-decision">@(step.TaskPhase is null ? "Decision" : "Result"): @step.Decision</p> }
+                                    @if (step.Type == "loop" && step.Output is not null) { <p class="hist-decision">@step.Output</p> }
+                                    @if (step.Error is not null) { <p class="hint">@step.Error</p> }
+                                    @foreach (var call in step.Tools)
                                     {
-                                        <li class="live-ev live-ev-@a.Kind.ToLowerInvariant() live-st-@a.Status.ToLowerInvariant()">
-                                            <span class="live-t">+@Offset(a.At - step.StartedAt)</span>
-                                            <span class="live-k">@KindLabel(a.Kind)</span>
-                                            <span class="live-x">@a.Text</span>
-                                            @if (a.Detail is not null) { <span class="live-d">@a.Detail</span> }
-                                            <span class="live-s">@EventStatus(a.Status, a.DurationMs)</span>
-                                        </li>
+                                        <div class="activity-row hist-tool">
+                                            <span class="act-server">@call.Server</span>
+                                            <span class="act-tool">@call.Tool</span>
+                                            <span class="act-status act-@call.Status.ToLowerInvariant()">@call.Status</span>
+                                            <span class="act-duration">@(call.DurationMs is { } ms ? FormatDuration(TimeSpan.FromMilliseconds(ms)) : "")</span>
+                                        </div>
                                     }
-                                </ul>
+                                    @if (step.Activity is { Count: > 0 } acts)
+                                    {
+                                        <details class="hist-activity">
+                                            <summary>Activity <span class="mcp-meta">(@acts.Count events@(step.ActivityDropped > 0 ? " + " + step.ActivityDropped + " earlier not kept" : ""))</span></summary>
+                                            <ul class="live-log hist-live-log">
+                                                @foreach (var a in acts)
+                                                {
+                                                    <li class="live-ev live-ev-@a.Kind.ToLowerInvariant() live-st-@a.Status.ToLowerInvariant()">
+                                                        <span class="live-t">+@Offset(a.At - step.StartedAt)</span>
+                                                        <span class="live-k">@KindLabel(a.Kind)</span>
+                                                        <span class="live-x">@a.Text</span>
+                                                        @if (a.Detail is not null) { <span class="live-d">@a.Detail</span> }
+                                                        <span class="live-s">@EventStatus(a.Status, a.DurationMs)</span>
+                                                    </li>
+                                                }
+                                            </ul>
+                                        </details>
+                                    }
+                                    @if (step.Type == "agent")
+                                    {
+                                        <div class="hist-step-cost">@CostView(UsageSummary.Of(new[] { step }))</div>
+                                    }
+                                    @if (step.Type == "agent" && step.SessionId is not null)
+                                    {
+                                        <p class="hist-session">Session: <span class="hist-session-id">@step.SessionId</span>@(step.Resumed ? " (resumed)" : " (new)")</p>
+                                    }
+                                    @if (step.Type == "agent" && step.Usage is { } stepUsage)
+                                    {
+                                        <div class="hist-step-usage">@UsageView((new UsageSummary(stepUsage, step.DurationMs, true), FormatDuration(TimeSpan.FromMilliseconds(step.DurationMs))))</div>
+                                    }
+                                    @if (step.Type == "agent")
+                                    {
+                                        <label>Input</label>
+                                        <button class="secondary hist-copy hist-copy-input" data-copy="@(key + "-input")">Copy</button>
+                                        <pre class="hist-text hist-input" id="@(key + "-input")">@step.Input</pre>
+                                        <label>Output</label>
+                                        <button class="secondary hist-copy hist-copy-output" data-copy="@(key + "-output")">Copy</button>
+                                        <pre class="hist-text hist-output" id="@(key + "-output")">@step.Output</pre>
+                                    }
+                                </details>
                             </details>
                         }
-                        @if (step.Type == "agent")
-                        {
-                            <div class="hist-step-cost">@CostView(UsageSummary.Of(new[] { step }))</div>
-                        }
-                        @if (step.Type == "agent" && step.SessionId is not null)
-                        {
-                            <p class="hist-session">Session: <span class="hist-session-id">@step.SessionId</span>@(step.Resumed ? " (resumed)" : " (new)")</p>
-                        }
-                        @if (step.Type == "agent" && step.Usage is { } stepUsage)
-                        {
-                            <div class="hist-step-usage">@UsageView((new UsageSummary(stepUsage, step.DurationMs, true), FormatDuration(TimeSpan.FromMilliseconds(step.DurationMs))))</div>
-                        }
-                        @if (step.Type == "agent")
-                        {
-                            <label>Input</label>
-                            <pre class="hist-text hist-input">@step.Input</pre>
-                            <label>Output</label>
-                            <pre class="hist-text hist-output">@step.Output</pre>
-                        }
-                    </details>
+                    }
                 }
             }
         </div>
@@ -980,6 +1087,7 @@
                     <button class="secondary dash-resume" @onclick="ResumeRun" disabled="@(!running || stopping || pauseState == PauseState.Running || BudgetGate() is not null)">Resume</button>
                     <button class="secondary dash-stop" @onclick="StopRun" disabled="@(!running || stopping)">@(stopping ? "Stopping…" : "Stop")</button>
                 </div>
+                <button class="secondary dash-final-review" @onclick="ViewLatestFinalReview" disabled="@(ProjectExecutionId is null)" title="The latest verdict on the whole project, with every finding.">🏁 View latest Final Review</button>
                 <button class="secondary dash-close" @onclick="CloseDashboard">Back to the project</button>
             </header>
             <div class="dash-body">

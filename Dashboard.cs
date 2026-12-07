@@ -165,7 +165,7 @@ public sealed class DashboardModel
 
     // ---- the lifecycle --------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-    private static List<IterationRow> IterationRows(ProjectInfo pj, IReadOnlyList<Change> changes)
+    internal static List<IterationRow> IterationRows(ProjectInfo pj, IReadOnlyList<Change> changes)   // the Execution History numbers its iterations the same way
     {
         var rows = new List<IterationRow> { new(1, "Initial build", pj.Status == ProjectStatus.Completed || pj.CompletedAt is not null || changes.Any(c => c.Status is ChangeStatus.Fixing or ChangeStatus.Verified or ChangeStatus.Accepted) ? "Completed" : pj.Status == ProjectStatus.Idle ? "Not started" : "In progress") };
         foreach (var c in changes.Where(c => c.Status is ChangeStatus.Fixing or ChangeStatus.Verified or ChangeStatus.Accepted))
