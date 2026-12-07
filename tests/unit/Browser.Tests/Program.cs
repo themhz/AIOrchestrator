@@ -158,6 +158,38 @@ else
     Check(!System.Diagnostics.Process.GetProcessesByName("chrome-headless-shell").Any(p => { try { return p.StartTime > DateTime.Now.AddMinutes(-2); } catch (Exception) { return false; } }), "no headless browser process is left behind");
 }
 listener.Stop();
+
+Console.WriteLine("Evidence store");
+var evWs = Fresh("evws"); Directory.CreateDirectory(Path.Combine(evWs, "src")); File.WriteAllText(Path.Combine(evWs, "src", "a.txt"), "one");
+var store = new BrowserEvidence(Path.Combine(Fresh("evidx"), "x.browser.json"), Path.Combine(Fresh("shots"), "s"), evWs);
+var storeIdx = Path.Combine(Fresh("idx"), "y.browser.json");
+store = new BrowserEvidence(storeIdx, Path.Combine(Path.GetDirectoryName(storeIdx)!, "y.browser"), evWs);
+var task = new TaskItem { Id = "task-3", Title = "t", Files = ["src/a.txt"] };
+var specEv = BrowserSpec.Parse(Spec("""{"op":"goto","url":"/"}""", ""","covers":["AC6","AC7"]"""), alive).Spec!;
+var png = new byte[] { 0x89, (byte)'P', (byte)'N', (byte)'G', 1, 2, 3 };
+BrowserRunResult Pass() => new(BrowserOutcome.Passed, [new ViewportResult(1440, [], 1, 1), new ViewportResult(390, [], 1, 1)], [new BrowserShot(1440, "home", png), new BrowserShot(390, "home", png)], null, null, 12);
+var rec = store.Record(task, "task-3.json", specEv, Pass())!;
+Check(rec.Id == "BE1" && rec.Passed && rec.Viewports.Count == 2 && rec.Shots.Count == 2 && rec.Files.ContainsKey("src/a.txt"), "a run is stored with its viewports, screenshots and a fingerprint");
+Check(store.Load().Count == 1 && store.Passing("task-3", "AC6")?.Id == "BE1" && store.Passing("task-3", "AC7") is not null, "a Passed record that holds verifies the criteria it covers");
+Check(store.Passing("task-3", "AC1") is null && store.Passing("task-4", "AC6") is null, "but not a criterion it does not cover, nor another task");
+Check(store.Screenshot("BE1", rec.Shots[0].File)?.Length == png.Length, "a screenshot is read back");
+Check(store.Screenshot("BE1", "..\\..\\x.png") is null && store.Screenshot("BE1", "BE2-1440-home.png") is null && store.Screenshot("BE1", "BE1-1440-nothere.png") is null && store.Screenshot("../BE1", rec.Shots[0].File) is null, "a screenshot name that is not one of the record's is refused (traversal, other record, unknown file)");
+File.WriteAllText(Path.Combine(evWs, "src", "a.txt"), "two");
+Check(store.Passing("task-3", "AC6") is null && store.Check(rec) is { Holds: false } && store.Check(rec).Why!.Contains("src/a.txt"), "a changed task file: the record no longer holds, and says which file");
+File.WriteAllText(Path.Combine(evWs, "src", "a.txt"), "one");
+Check(store.Passing("task-3", "AC6") is not null, "restored: holds again");
+var failed = store.Record(task, "task-3.json", specEv, new BrowserRunResult(BrowserOutcome.Failed, [new ViewportResult(390, [new BrowserFinding("overflow", "wide")], 1, 1)], [], null, null, 5))!;
+Check(failed.Id == "BE2" && store.Load().Count == 1 && store.Passing("task-3", "AC6") is null, "the newest run of a spec replaces the older: a Failed run leaves no Passing record");
+var infra = store.Record(task, "task-3.json", specEv, BrowserRunResult.Infrastructure(InfraKind.NotInstalled, "Chromium is not installed."))!;
+Check(infra.Outcome == "Infrastructure" && infra.Infra == "NotInstalled" && store.Passing("task-3", "AC6") is null && !infra.Passed, "an infrastructure record is stored but never verifies anything");
+store.Record(task, "task-3.json", specEv, Pass());
+Check(store.Invalidate(["task-3"], "CH2") == 1 && store.Passing("task-3", "AC6") is null && store.Load()[0].InvalidatedBy == "CH2", "a change (CH2) invalidates a record without a file change");
+var noFiles = store.Record(new TaskItem { Id = "task-9", Files = [] }, "task-9.json", specEv, Pass())!;
+Check(noFiles.Files.Count == 0 && store.Passing("task-9", "AC6") is null, "no files known: kept, but it never holds");
+for (var i = 0; i < 12; i++) store.Record(new TaskItem { Id = "task-" + (20 + i), Files = ["src/a.txt"] }, "s.json", specEv, Pass());
+Check(store.Load().Count <= BrowserEvidence.MaxRecords && Directory.EnumerateFiles(Path.Combine(Path.GetDirectoryName(storeIdx)!, "y.browser"), "*.png").Count() <= BrowserEvidence.MaxShots, "screenshots are capped and old files are deleted");
+File.WriteAllText(storeIdx, "{ broken");
+Check(store.Load().Count == 0 && store.Damaged && store.Record(task, "task-3.json", specEv, Pass()) is null && File.ReadAllText(storeIdx) == "{ broken", "a damaged file is ignored and never overwritten");
 //@@APPEND@@
 try { Directory.Delete(temp, true); } catch (IOException) { }
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");

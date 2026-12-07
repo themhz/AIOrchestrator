@@ -97,7 +97,7 @@ public sealed partial class TestEvidence(string path, string workspace, IReadOnl
         return (print, null);
     }
 
-    private (string? Hash, string? Why) HashFile(string rel)
+    public (string? Hash, string? Why) HashFile(string rel)   // (also used by BrowserEvidence: one way to fingerprint a file)
     {
         try
         {
