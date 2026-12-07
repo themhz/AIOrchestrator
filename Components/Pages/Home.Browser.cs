@@ -106,6 +106,20 @@ public partial class Home
         if (TrySaveBoard()) await ContinueAfterBrowserAsync();
     }
 
+    private async Task ExpectStatusesAsync(string id)
+    {
+        if (ProjectActive || board is null) return;
+        if (board.ExpectStatuses(id) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (TrySaveBoard()) await ContinueAfterBrowserAsync();
+    }
+
+    private async Task SendBackStatusesAsync(string id)
+    {
+        if (ProjectActive || board is null) return;
+        if (board.SendBackStatuses(id) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (TrySaveBoard()) await ContinueAfterBrowserAsync();
+    }
+
     private async Task ContinueAfterBrowserAsync()
     {
         if (board is { } b && b.Project.Status is ProjectStatus.NeedsAttention && b.ResumeBlocker is null && ProjectBlocker() is null) await ContinueProjectAsync();   // (it asked for this decision)

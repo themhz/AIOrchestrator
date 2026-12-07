@@ -524,6 +524,14 @@ public partial class Home
         if (TrySaveBoard()) (projNotice, projNoticeIsError) = ($"{taskId} goes back to the Reviewer; the Developer is not run again. Continue to go on.", false);
     }
 
+    // The Developer reported blocked with nothing known to be wrong: the person sends the work to verification; Continue then runs the browser check and the review.
+    private void VerifyAsItIs(string taskId)
+    {
+        if (board is null || ProjectActive) return;
+        if (board.VerifyWithoutDeveloper(taskId) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = ($"{taskId} goes to verification and review; the Developer is not run again. Continue to go on.", false);
+    }
+
     private IReadOnlyList<string> LiveLines() => [.. nodes.Where(n => n.Status == NodeStatus.Running).Select(n => $"{n.Agent.Name} is running ({taskPhase})")];
 
     private ProjectSnapshot Snapshot() => ProjectSnapshot.Build(board!, projMemory, projCheckpoints, running ? LiveLines() : []);

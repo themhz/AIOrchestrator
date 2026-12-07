@@ -1275,6 +1275,125 @@ try
         }
     }
 
+    Console.WriteLine("Part 6. Browser verification handoff (TechStore-Laravel task-10): pending verification is not a blocker, real blockers stay, expected 403/404 pages are not defects");
+    {
+        var sitePort = 22000 + Random.Shared.Next(900);
+        var site = new System.Net.HttpListener(); site.Prefixes.Add($"http://127.0.0.1:{sitePort}/"); site.Start();
+        _ = Task.Run(async () => { while (site.IsListening) { try { var c = await site.GetContextAsync(); c.Response.StatusCode = 200; c.Response.Close(); } catch (Exception) { } } });
+        var plan = PlanT(("a", "Fix CH2: search and error pages", ["Greek search works and the 404 and 403 pages are Greek", "Run the Orchestrator browser checks, then the Final Review again"], ["php artisan test"], "normal"));
+        const string SpecJson = """{"version":1,"covers":["AC1"],"steps":[{"op":"goto","url":"/products"},{"op":"goto","url":"/products/missing"},{"op":"goto","url":"/admin"},{"op":"expect","kind":"visible","selector":"h1"}]}""";
+        var missing = $"404 GET http://127.0.0.1:{sitePort}/products/missing";
+        var forbidden = $"403 GET http://127.0.0.1:{sitePort}/admin";
+        BrowserRunResult Pass() => new(BrowserOutcome.Passed, [new ViewportResult(1440, [], 4, 4), new ViewportResult(390, [], 4, 4)], [], null, null, 7);
+        BrowserRunResult Statuses(params string[] found) => new(BrowserOutcome.Failed, [new ViewportResult(1440, [.. found.Select(f => new BrowserFinding("status", f))], 4, 4)], [], null, null, 7);
+        string Report(string status, params (string Kind, string Detail)[] blockers) => JsonSerializer.Serialize(new
+        {
+            status, summary = "Implemented every fix. The PHPUnit suite passed. Orchestrator browser verification and the repeat Final Review remain pending.",
+            filesChanged = new[] { "task-1.txt" }, commands = new[] { new { command = "php artisan test", outcome = "passed", note = "46 tests" } }, decisions = Array.Empty<string>(), limitations = Array.Empty<string>(),
+            openIssues = new[] { "Browser verification is pending Orchestrator results." }, notesForNext = "", blockers = blockers.Select(b => new { kind = b.Kind, detail = b.Detail }),
+        });
+        // the exact answer that is stored today: blocked, with no blockers field at all
+        string OldReport() => System.Text.RegularExpressions.Regex.Replace(Report("blocked"), ",\"blockers\":\\[\\]", "");
+        (string, int)[] Passing(string _) => [("php artisan test", 0)];
+        (string, int)[] Failing(string _) => [("php artisan test", 1)];
+        int Ran(string agent) { lock (calls) return calls.Count(c => c.Agent == agent && c.Task == "task-1"); }
+        string Prompt(string agent) { lock (calls) return calls.First(c => c.Agent == agent && c.Task == "task-1").Prompt; }
+        async Task<(ProjectDirector Dir, TaskBoard Board, string Folder, BrowserEvidence Ev)> Setup(FakeBrowser driver, string answer, Func<string, IEnumerable<(string, int)>>? ran = null, Func<string, string>? review = null)
+        {
+            Reset();
+            var store = new CheckpointStore(Path.Combine(temp, "cph" + ++folderNo)); var folder = NewFolder();
+            Directory.CreateDirectory(Path.Combine(folder, ".aio", "browser")); File.WriteAllText(Path.Combine(folder, ".aio", "browser", "task-1.json"), SpecJson);
+            var (dir, board, f) = await Approved(Team(pm: _ => plan, dev: _ => answer, review: review ?? (p => ReviewJson(p)), final: _ => FinalJson(true), strict: true, devRan: ran ?? Passing, checkpoints: store, folder: folder));
+            board.Project.Browser = new BrowserSettings { Enabled = true, BaseUrl = $"http://127.0.0.1:{sitePort}" };
+            dir.BrowserDriver = driver;
+            return (dir, board, f, new BrowserEvidence(store.BrowserPath("flow", f), store.BrowserFolder("flow", f), f));
+        }
+
+        // 1: a report that says in its structure that only the Orchestrator's verification is pending goes on to that verification by itself
+        {
+            var driver = new FakeBrowser(_ => Pass());
+            var (dir, board, _, ev) = await Setup(driver, Report("blocked", ("orchestrator-verification", "browser checks and final review")));
+            var r = await Run(dir);
+            var t = board.Get("task-1")!;
+            Check(r.Status == ProjectStatus.Completed && t.State == TaskState.Completed && t.ReviewApproved && Ran("DevOne") == 1 && Ran("Reviewer") == 1 && driver.Calls == 1,
+                  "blocked only on pending verification: the browser runs, the Reviewer judges, the Developer ran once: " + r.Status + " " + r.Message);
+            Check(Prompt("Reviewer").Contains("BE1 task-1.json: Passed") && Prompt("Reviewer").Contains("reported blocked only because verification") && ev.Passing("task-1", "AC1") is not null, "the Reviewer gets the real browser evidence and is told why the report said blocked");
+            Check(Prompt("DevOne").Contains("is never a reason to report blocked") && Prompt("DevOne").Contains("orchestrator-verification") && Prompt("DevOne").Contains("\"status\":404"), "the Developer is told what blocked means and how to declare an expected error page");
+            Check(Prompt("Reviewer").Contains("is never a reason to reject"), "the Reviewer is told the later steps are not part of this task");
+        }
+        // 2: a real blocker stays a blocker, whatever else is pending; nothing is verified and it cannot be sent to verification
+        {
+            var driver = new FakeBrowser(_ => Pass());
+            var (dir, board, _, _) = await Setup(driver, Report("blocked", ("orchestrator-verification", "browser"), ("implementation", "the payment key is missing")));
+            var r = await Run(dir);
+            var t = board.Get("task-1")!;
+            Check(r.Status == ProjectStatus.NeedsAttention && t.State == TaskState.Blocked && t.Note!.Contains("the payment key is missing") && driver.Calls == 0 && Ran("Reviewer") == 0, "an implementation blocker blocks the task and is named: " + t.Note);
+            Check(board.AwaitingVerification.Count == 0 && board.VerifyWithoutDeveloper("task-1") is not null && t.State == TaskState.Blocked, "and it is not offered for verification");
+            var driver2 = new FakeBrowser(_ => Pass());
+            var (dir2, board2, _, _) = await Setup(driver2, Report("done", ("implementation", "the export is not written")));
+            await Run(dir2);
+            Check(board2.Get("task-1")!.State == TaskState.Blocked && driver2.Calls == 0, "'done' that names an implementation blocker is blocked too");
+        }
+        // 3: a required test the app saw failing is never waved through
+        {
+            var driver = new FakeBrowser(_ => Pass());
+            var (dir, board, _, _) = await Setup(driver, Report("blocked", ("orchestrator-verification", "browser")), ran: Failing);
+            await Run(dir);
+            Check(board.Get("task-1")!.State == TaskState.Blocked && driver.Calls == 0 && board.AwaitingVerification.Count == 0, "a required test observed failing: the task stays Blocked and is not offered for verification");
+        }
+        // 4: the stored task-10: blocked, no blockers field. The person sends it to verification; the Developer is not run again; nothing is lost
+        {
+            var driver = new FakeBrowser(_ => Pass());
+            var (dir, board, folder, ev) = await Setup(driver, OldReport());
+            var r = await Run(dir);
+            var t = board.Get("task-1")!;
+            Check(r.Status == ProjectStatus.NeedsAttention && t.State == TaskState.Blocked && driver.Calls == 0, "(a blocked report without a reason by kind still stops: the text is not interpreted)");
+            Check(board.AwaitingVerification.Count == 1 && board.AwaitingVerification[0].Id == "task-1", "the board offers it for verification");
+            var reloaded = TaskBoard.Parse(board.ToJson(), "flow", folder);
+            Check(reloaded.AwaitingVerification.Count == 1, "and still after a reload");
+            var evidenceBefore = t.Evidence.Count; var rounds = t.Rounds; var report = t.Report;
+            Reset();
+            Check(board.VerifyWithoutDeveloper("task-1") is null && t.State == TaskState.InReview && driver.Calls == 0 && !t.ReviewApproved, "sent to verification: In Review, nothing verified by that");
+            Check(t.Evidence.Count == evidenceBefore && t.Rounds == rounds && ReferenceEquals(t.Report, report), "the observed commands, rounds and the Developer's report are as they were");
+            Check(board.ResumeBlocker is null && board.ResumeProject() is null, "(Continue)");
+            var r2 = await Run(dir);
+            Check(r2.Status == ProjectStatus.Completed && Ran("DevOne") == 0 && Ran("Reviewer") == 1 && driver.Calls == 1 && board.Get("task-1")!.ReviewApproved && board.Count == 1,
+                  "Continue: browser, then Reviewer; the Developer never ran again, no task was added: " + r2.Status + " " + r2.Message + " [" + string.Join(", ", Names()) + "]");
+            Check(Prompt("Reviewer").Contains("BE1 task-1.json: Passed") && Prompt("Reviewer").Contains("php artisan test"), "the Reviewer got the browser evidence and the observed test run");
+        }
+        // 5: pages that answer 403 / 404 on purpose but were not declared: neither a defect nor evidence - the person says, the Developer is not asked
+        {
+            var driver = new FakeBrowser(_ => Statuses(missing, forbidden));
+            var (dir, board, folder, ev) = await Setup(driver, Report("done"));
+            var r = await Run(dir);
+            var t = board.Get("task-1")!;
+            Check(r.Status == ProjectStatus.NeedsAttention && t.State == TaskState.InReview && t.BrowserStatuses.SequenceEqual([missing, forbidden]) && t.Rounds == 0 && Ran("DevOne") == 1 && Ran("Reviewer") == 0,
+                  "only error statuses of the opened pages: the task waits, no round, no review: " + r.Status + " " + r.Message);
+            Check(!t.BrowserHold!.Contains("could not run") && r.Message!.Contains("error status") && !r.Message.Contains("test environment"), "it is not called an environment failure: " + r.Message);
+            Check(ev.Passing("task-1", "AC1") is null, "nothing is verified meanwhile");
+            Check(TaskBoard.Parse(board.ToJson(), "flow", folder).Get("task-1")!.BrowserStatuses.Count == 2, "(the question survives a reload)");
+            driver.Next = _ => Pass();
+            Check(board.ExpectStatuses("task-1") is null && t.ExpectedStatuses.SequenceEqual([missing, forbidden]) && t.BrowserHold is null && t.BrowserStatuses.Count == 0, "the person says these statuses are intended");
+            board.ResumeProject(); Reset();
+            var r2 = await Run(dir);
+            Check(r2.Status == ProjectStatus.Completed && Ran("DevOne") == 0 && Ran("Reviewer") == 1 && board.Get("task-1")!.ReviewApproved, "the check runs again and the review follows: " + r2.Status + " " + r2.Message);
+            Check(driver.Last!.Steps.Where(s => s.Op == "goto").Select(s => s.Status).SequenceEqual([null, 404, 403]), "the run expected exactly those statuses on those pages");
+            Check(Prompt("Reviewer").Contains(missing) && Prompt("Reviewer").Contains("expected"), "the Reviewer sees which error pages were expected");
+        }
+        // 6: the person says a status is a defect; and a 5xx or any other finding is never a question
+        {
+            var driver = new FakeBrowser(_ => Statuses(missing));
+            var (dir, board, _, _) = await Setup(driver, Report("done"));
+            await Run(dir);
+            Check(board.SendBackStatuses("task-1") is null && board.Get("task-1")!.State == TaskState.InProgress && board.Get("task-1")!.Rounds == 1 && board.Get("task-1")!.ReviewFeedback!.Contains(missing) && board.Get("task-1")!.ExpectedStatuses.Count == 0,
+                  "sent back: one round, with the page named");
+            var five = new FakeBrowser(n => n == 1 ? Statuses($"500 GET http://127.0.0.1:{sitePort}/admin") : Pass());
+            var (dir2, board2, _, _) = await Setup(five, Report("done"));
+            var r2 = await Run(dir2);
+            Check(r2.Status == ProjectStatus.Completed && Ran("DevOne") == 2 && five.Calls == 2, "a 500 is a defect and goes back to the Developer: " + r2.Message);
+        }
+        site.Stop();
+    }
 }
 finally
 {
@@ -1368,5 +1487,6 @@ sealed class FakeBrowser(Func<int, BrowserRunResult> run) : IBrowserDriver
 {
     public int Calls { get; private set; }
     public Func<int, BrowserRunResult> Next { get; set; } = run;
-    public Task<BrowserRunResult> RunAsync(BrowserSpec spec, BrowserSettings settings, Action<BrowserProgress>? progress, CancellationToken ct) => Task.FromResult(Next(++Calls));
+    public BrowserSpec? Last { get; private set; }
+    public Task<BrowserRunResult> RunAsync(BrowserSpec spec, BrowserSettings settings, Action<BrowserProgress>? progress, CancellationToken ct) { Last = spec; return Task.FromResult(Next(++Calls)); }
 }

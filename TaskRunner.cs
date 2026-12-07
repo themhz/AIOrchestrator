@@ -192,7 +192,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                         break;
                     }
                     if (done.Report is not null) task.Report = done.Report;
-                    if (DeveloperBlock(done) is { } why)
+                    if (DeveloperBlock(task, done) is { } why)
                     {
                         board.Block(task.Id, why);
                         await Changed();
@@ -206,7 +206,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                         if (Waterfall) { halted = task.Id; break; }
                         continue;
                     }
-                    board.Submit(task.Id, Contracts.Render(done.Report!));   // every task is reviewed (no deferred review with contracts)
+                    board.Submit(task.Id, Submitted(done.Report!));   // every task is reviewed (no deferred review with contracts)
                     await Changed();
                     continue;
                 }
@@ -234,7 +234,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                         BrowserGateResult browsed;
                         try { browsed = await options!.Browser!.CheckAsync(task, ct); }
                         catch (OperationCanceledException) { stopped = "Stopped by the user."; break; }
-                        if (browsed.Kind == BrowserGateKind.Infrastructure) { board.HoldForBrowser(task.Id, browsed.Text!); await Changed(); continue; }
+                        if (browsed.Kind is BrowserGateKind.Infrastructure or BrowserGateKind.Question) { board.HoldForBrowser(task.Id, browsed.Text!, browsed.Statuses); await Changed(); continue; }
                         if (browsed.Kind == BrowserGateKind.Defect)
                         {
                             var (bProgress, bStall) = JudgeProgress(task, null, browsed.Text!, workspace);
@@ -423,12 +423,12 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                                 await Changed();
                                 return false;
                             }
-                            if (DeveloperBlock(done) is { } why) { lock (gate) { if (done.Report is not null) t.Report = done.Report; board.Block(id, why); } await Changed(); return true; }
+                            if (DeveloperBlock(t, done) is { } why) { lock (gate) { if (done.Report is not null) t.Report = done.Report; board.Block(id, why); } await Changed(); return true; }
                             lock (gate) t.Report = done.Report;
                             string? ranUnauthorized = null;
                             lock (gate) { if (AuthorizationNeeded(t, true) is { } ran) board.Block(id, ranUnauthorized = ran); }
                             if (ranUnauthorized is not null) { await Changed(); return true; }
-                            submitted = Contracts.Render(done.Report!);
+                            submitted = Submitted(done.Report!);
                         }
                         else
                         {
@@ -558,10 +558,15 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
         return new(run.Cancelled, run.Error, run.Value, run.Mismatch);
     }
 
-    private static string? DeveloperBlock(Implemented done) =>
-        done.Report is null ? $"The developer's answer did not match its contract twice: {done.Mismatch}"
-        : done.Report.Status == "blocked" ? $"The developer reported it blocked: {done.Report.Summary}"
+    // "blocked" stops the task unless its blockers say, by kind, that only the Orchestrator's own verification is pending - and nothing is known to be wrong.
+    private static string? DeveloperBlock(TaskItem task, Implemented done) =>
+        done.Report is not { } report ? $"The developer's answer did not match its contract twice: {done.Mismatch}"
+        : TaskBoard.StoppingBlocker(task, report) is { } real ? $"{TaskBoard.DeveloperBlockedNote} {report.Summary} Blocker: {real}"
+        : report.Status == "blocked" && !report.OnlyAwaitsVerification ? $"{TaskBoard.DeveloperBlockedNote} {report.Summary}"
         : null;
+
+    private static string Submitted(DeveloperReport report) => Contracts.Render(report) + (report.Status != "blocked" ? ""
+        : "\n\nNote from the Orchestrator: the Developer reported blocked only because verification it cannot run itself was still pending. Judge the work itself.");
 
     // The Reviewer's run with its contract, checked against the task's criteria and tests and against what was observed in this round.
     private async Task<Reviewed> ReviewAsync(string reviewerId, TaskItem task, string prompt, string? where, string? sessionKey, object gate, CancellationToken ct)
@@ -741,9 +746,15 @@ public static class TaskPrompts
         else sb.Append("\nWork only on this task and meet every acceptance criterion.").Append(contract ? Tests(task) : " Finish with a short summary of what you did.");
         if (limits is not null)
             sb.Append(contract ? $" Keep the summary short: at most {limits.SummaryWords} words." : $" Keep that final message short: at most {limits.SummaryWords} words (what changed, where, and anything the reviewer must know).");
+        if (contract) sb.Append(StatusRule);
         if (branch is not null) sb.Append(WorktreeNote(branch));
         return items is null ? sb.ToString() : WithContext(items, context!.Budget, sb.ToString());
     }
+
+    // What the Developer's status means (contracts): its own work, never what the Orchestrator does with that work afterwards.
+    public const string StatusRule =
+        "\nYour report's status is about the implementation only: what the Orchestrator runs after you (browser checks, the review, re-checks, the final review) is never a reason to report blocked, "
+        + "even when the task's text asks for it. Report blocked only when you could not finish the work itself, and say why in blockers (kind implementation; orchestrator-verification only for something you need from the Orchestrator).";
 
     public const string ContextHeader = "Context (from the approved project blueprint and the project memory; every item by its ID; a label says when something is only reported or assumed):\n";
 
@@ -798,6 +809,7 @@ public static class TaskPrompts
             sb.Append(". Report EVERY criterion and EVERY required test by its ID. Approve only when every criterion is met and every required test passed; otherwise list what must be fixed.");
             sb.Append($" Two kinds of ID, never mixed: criterion IDs ({string.Join(", ", task.CriteriaIds)}) go in criteria[].id and in problems[].criterion" + (task.Tests.Count > 0 ? $"; test IDs ({string.Join(", ", task.Tests.Select(x => x.Id))}) go only in tests[].id." : "."));
             sb.Append(" A problem that belongs to no single criterion (a failing test, a general defect) has criterion \"\": name the test in its text.");
+            sb.Append(" What runs after this review (re-checks of other tasks, the final review) is not part of this task: that it has not happened yet is never a reason to reject it or to leave a criterion unmet.");
         }
         else sb.Append("\nCheck the work against every acceptance criterion. Answer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what must be fixed (required when not approved)\"}");
         if (limits is not null) sb.Append($" Keep the feedback short and concrete: at most {limits.SummaryWords} words.");

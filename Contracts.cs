@@ -27,7 +27,18 @@ public sealed record ArchConstraint(string Constraint, string Kind);
 public sealed record ArchCommands(string Build, string Test, string Run);
 
 public sealed record DeveloperReport(string Status, string Summary, IReadOnlyList<string> FilesChanged, IReadOnlyList<CommandRun> Commands, IReadOnlyList<string> Decisions,
-    IReadOnlyList<string> Limitations, IReadOnlyList<string> OpenIssues, string NotesForNext);
+    IReadOnlyList<string> Limitations, IReadOnlyList<string> OpenIssues, string NotesForNext)
+{
+    // Why the work cannot go on, by kind (empty in reports written before the field existed): "implementation" stops the task;
+    // "orchestrator-verification" is only what the Orchestrator runs after the Developer, which never stops it.
+    public IReadOnlyList<DevBlocker> Blockers { get; init; } = [];
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool OnlyAwaitsVerification => Blockers.Count > 0 && Blockers.All(b => b.Kind == DevBlocker.Verification);
+}
+public sealed record DevBlocker(string Kind, string Detail)
+{
+    public const string Implementation = "implementation", Verification = "orchestrator-verification";
+}
 public sealed record CommandRun(string Command, string Outcome, string Note);
 
 public sealed record ReviewReport(bool Approved, IReadOnlyList<CriterionResult> Criteria, IReadOnlyList<TestResult> Tests, IReadOnlyList<ReviewProblem> Problems, string Feedback);
@@ -67,6 +78,7 @@ public static partial class Contracts
     private sealed record Bool : Node;
     private sealed record Arr(Node Item, int Max) : Node;
     private sealed record Obj(params (string Name, Node Node)[] Props) : Node;
+    private sealed record Opt(Node Inner) : Node;   // asked for by the schema, but an answer (or a stored report) without it is still accepted
 
     private static readonly Node Name = new Str(MaxName), Item = new Str(MaxItem), Long = new Str(MaxLong), Id = new Str(MaxId);
     private static Arr Ids(int max = MaxList) => new(Id, max);
@@ -101,7 +113,8 @@ public static partial class Contracts
             ("decisions", new Arr(Item, MaxList)),
             ("limitations", new Arr(Item, MaxList)),
             ("openIssues", new Arr(Item, MaxList)),
-            ("notesForNext", Long)),
+            ("notesForNext", Long),
+            ("blockers", new Opt(new Arr(new Obj(("kind", new Str(30, DevBlocker.Implementation, DevBlocker.Verification)), ("detail", Item)), MaxTaskList)))),
         [ContractKind.Review] = new Obj(
             ("approved", new Bool()),
             ("criteria", new Arr(new Obj(("id", Id), ("met", new Bool()), ("details", Item)), TaskBoard.MaxCriteria)),
@@ -149,6 +162,7 @@ public static partial class Contracts
             ["required"] = new JsonArray([.. o.Props.Select(p => (JsonNode)p.Name)]),
             ["additionalProperties"] = false,
         },
+        Opt o => ToSchema(o.Inner),
         _ => throw new InvalidOperationException(),
     };
 
@@ -170,6 +184,7 @@ public static partial class Contracts
         Bool => "true|false",
         Arr a => "[" + Template(a.Item) + "]",
         Obj o => "{" + string.Join(",", o.Props.Select(p => $"\"{p.Name}\":{Template(p.Node)}")) + "}",
+        Opt o => Template(o.Inner),
         _ => "",
     };
 
@@ -245,8 +260,11 @@ public static partial class Contracts
                 foreach (var (name, child) in o.Props)
                 {
                     if (e.TryGetProperty(name, out var value)) Validate(value, child, At(path, name), errors);
-                    else errors.Add($"{At(path, name)}: missing.");
+                    else if (child is not Opt) errors.Add($"{At(path, name)}: missing.");
                 }
+                return;
+            case Opt opt:
+                Validate(e, opt.Inner, path, errors);
                 return;
         }
     }
@@ -325,7 +343,10 @@ public static partial class Contracts
             var errors = new List<string>();
             var report = new DeveloperReport(S(r, "status"), S(r, "summary"), L(r, "filesChanged"),
                 [.. Each(r, "commands").Select(c => new CommandRun(S(c, "command"), S(c, "outcome"), S(c, "note")))],
-                L(r, "decisions"), L(r, "limitations"), L(r, "openIssues"), S(r, "notesForNext"));
+                L(r, "decisions"), L(r, "limitations"), L(r, "openIssues"), S(r, "notesForNext"))
+            {
+                Blockers = r.TryGetProperty("blockers", out _) ? [.. Each(r, "blockers").Select(b => new DevBlocker(S(b, "kind"), S(b, "detail")))] : [],
+            };
             NotEmpty(report.Summary, "summary", errors);
             Paths(report.FilesChanged, "filesChanged", errors);
             for (var i = 0; i < report.Commands.Count; i++) NotEmpty(report.Commands[i].Command, $"commands[{i}].command", errors);
@@ -548,6 +569,7 @@ public static partial class Contracts
         List("Decisions", r.Decisions);
         List("Limitations", r.Limitations);
         List("Open issues", r.OpenIssues);
+        List("Blockers", [.. r.Blockers.Select(b => $"[{b.Kind}] {b.Detail}")]);
         if (r.NotesForNext.Length > 0) sb.Append("Notes for the next task: ").Append(r.NotesForNext).Append('\n');
         return sb.ToString().Trim();
     }

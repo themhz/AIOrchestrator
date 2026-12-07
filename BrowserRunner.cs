@@ -7,6 +7,8 @@ using Microsoft.Playwright;
 //
 // What a run reports, per viewport: console errors, page errors, failed and 4xx / 5xx requests, requests to addresses that are not authorized (blocked),
 // horizontal overflow, images that did not load, navigation links without an accessible name, and the steps that did not hold.
+// A page opened by a goto that answers 4xx / 5xx is a "status" finding of its own, unless the step declares that status (an error page under test);
+// a declared status that does not come is a step that did not hold. An HTTP status is never an infrastructure failure: the app answered.
 //
 // Two kinds of "not passed", never mixed up:
 //   Failed          the APPLICATION has a defect: the findings go to the Developer like a failed required test.
@@ -16,7 +18,13 @@ using Microsoft.Playwright;
 public enum BrowserOutcome { Passed, Failed, Infrastructure }
 public enum InfraKind { NotInstalled, LaunchFailed, BrowserTimeout, TargetUnreachable }
 
-public sealed record BrowserFinding(string Kind, string Text);   // Kind: step | console | pageerror | request | violation | overflow | image | nav
+public sealed record BrowserFinding(string Kind, string Text);   // Kind: step | status | console | pageerror | request | violation | overflow | image | nav
+public static class BrowserStatus
+{
+    // The one way a "status" finding names a page: what the person accepts is matched against exactly this.
+    public static string Text(int status, string url) => Alert.Clean($"{status} GET {url}", 300, "status");
+    public static int? Code(string finding) => int.TryParse(finding.Split(' ')[0], out var code) ? code : null;
+}
 public sealed record BrowserShot(int Width, string Name, byte[] Png);
 public sealed record ViewportResult(int Width, IReadOnlyList<BrowserFinding> Findings, int StepsDone, int StepsTotal)
 {
@@ -222,7 +230,8 @@ public sealed class PlaywrightDriver(Func<BrowserInstallState>? status = null) :
         page.Console += (_, m) => { if (m.Type == "error" && !m.Text.StartsWith("Failed to load resource", StringComparison.OrdinalIgnoreCase)) Add("console", m.Text); };
         page.PageError += (_, e) => Add("pageerror", e);
         page.RequestFailed += (_, r) => { if (r.Failure is { } f && !f.Contains("BLOCKED_BY_CLIENT", StringComparison.OrdinalIgnoreCase) && !f.Contains("ERR_ABORTED", StringComparison.OrdinalIgnoreCase)) Add("request", $"{r.Method} {r.Url} failed: {f}"); };
-        page.Response += (_, r) => { if (r.Status >= 400) Add("request", $"{r.Status} {r.Request.Method} {r.Url}"); };
+        var navigating = false;   // a goto is running: its own page answer is judged by the step, not as a failed request
+        page.Response += (_, r) => { if (r.Status >= 400 && !(navigating && r.Request.IsNavigationRequest && r.Request.Frame == page.MainFrame)) Add("request", $"{r.Status} {r.Request.Method} {r.Url}"); };
 
         var done = 0;
         string? unreachable = null;
@@ -232,7 +241,11 @@ public sealed class PlaywrightDriver(Func<BrowserInstallState>? status = null) :
             progress?.Invoke(new BrowserProgress(width, Describe(step)));
             try
             {
-                await DoAsync(page, step, width, shots);
+                navigating = step.Op == "goto";
+                var answered = await DoAsync(page, step, width, shots);
+                navigating = false;
+                if (step.Op == "goto" && step.Status is { } want && answered != want) throw new InvalidOperationException($"the page answered {answered?.ToString() ?? "no status"}, expected {want}.");
+                if (step.Op == "goto" && step.Status is null && answered >= 400) lock (findings) { if (findings.Count < MaxFindings && BrowserStatus.Text(answered.Value, step.Url!) is var t && !findings.Any(f => f.Kind == "status" && f.Text == t)) findings.Add(new BrowserFinding("status", t)); }
                 done++;
                 if (step.Op == "goto") await ProbeAsync(page, Add);
             }
@@ -259,14 +272,15 @@ public sealed class PlaywrightDriver(Func<BrowserInstallState>? status = null) :
         _ => $"{s.Op} {Alert.Clean(s.Selector, 60)}",
     };
 
-    private static async Task DoAsync(IPage page, BrowserStep s, int width, List<BrowserShot> shots)
+    // Returns the HTTP status of the page a goto opened (null for every other step).
+    private static async Task<int?> DoAsync(IPage page, BrowserStep s, int width, List<BrowserShot> shots)
     {
         switch (s.Op)
         {
             case "goto":
-                await page.GotoAsync(s.Url!, new PageGotoOptions { WaitUntil = WaitUntilState.Load, Timeout = StepTimeoutMs });
+                var response = await page.GotoAsync(s.Url!, new PageGotoOptions { WaitUntil = WaitUntilState.Load, Timeout = StepTimeoutMs });
                 try { await page.WaitForLoadStateAsync(LoadState.NetworkIdle, new PageWaitForLoadStateOptions { Timeout = 3_000 }); } catch (Exception ex) when (ex is TimeoutException or PlaywrightException) { }
-                break;
+                return response?.Status;
             case "click": await page.Locator(s.Selector!).First.ClickAsync(new LocatorClickOptions { Timeout = StepTimeoutMs }); break;
             case "fill": await page.Locator(s.Selector!).First.FillAsync(s.Value!, new LocatorFillOptions { Timeout = StepTimeoutMs }); break;
             case "press": await page.Locator(s.Selector!).First.PressAsync(s.Value!, new LocatorPressOptions { Timeout = StepTimeoutMs }); break;
@@ -285,6 +299,7 @@ public sealed class PlaywrightDriver(Func<BrowserInstallState>? status = null) :
                 }
                 break;
         }
+        return null;
     }
 
     private static async Task PollAsync(Func<Task<bool>> holds, Func<Task<string>> why)

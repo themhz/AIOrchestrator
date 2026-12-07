@@ -512,8 +512,9 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                             return await End(ProjectStatus.NeedsAttention, $"{haltedId} is Blocked: {halted.Note} Last feedback: {Cut(halted.ReviewFeedback, 600)}. Fix it on the Task Board (or move it back to Pending) and continue.");
                         if (board.BrowserHeld is { Count: > 0 } browserHeld)
                         {
-                            // the TEST ENVIRONMENT failed, not the application: nothing goes back to a Developer; independent tasks have gone on; the person fixes it (Project panel)
-                            return await End(ProjectStatus.NeedsAttention, Cut(string.Join(" ", browserHeld.Select(t => $"{t.Id}: {t.BrowserHold}")) + " The Developer is not asked again: retry the browser check, or continue without browser evidence (the task is then never Verified).", 900));
+                            // the TEST ENVIRONMENT failed, or an undeclared error status needs the person's word: nothing goes back to a Developer; independent tasks have gone on (Project panel)
+                            var next = browserHeld.All(t => t.BrowserStatuses.Count > 0) ? "say whether these error statuses are intended, send the task back, or continue without browser evidence" : "retry the browser check, or continue without browser evidence";
+                            return await End(ProjectStatus.NeedsAttention, Cut(string.Join(" ", browserHeld.Select(t => t.BrowserStatuses.Count > 0 ? t.BrowserHold! : $"{t.Id}: {t.BrowserHold}")) + $" The Developer is not asked again: {next} (without evidence the task is never Verified).", 900));
                         }
                         if (board.AwaitingAcceptance is { Count: > 0 } held)
                         {

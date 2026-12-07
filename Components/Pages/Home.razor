@@ -2041,7 +2041,26 @@
 
     // The usage budget: its field, the progress bar and the numbers. Everything here is an estimate, and the note says so.
     private RenderFragment BrowserWaitPanel => @<div class="proj-frag">
-        @if (board is { } bwBoard && bwBoard.BrowserHeld is { Count: > 0 } heldTasks)
+        @if (board is { } stBoard && stBoard.BrowserHeld.Where(t => t.BrowserStatuses.Count > 0).ToList() is { Count: > 0 } asking)
+        {
+            <div class="proj-browser-wait proj-browser-status" role="alert">
+                <p><span class="alert-mark" aria-hidden="true">!</span> <b>Are these error pages intended?</b> Every step of the browser check held, but these pages answered with a status it did not declare. Nothing is verified yet and the Developer is not asked.</p>
+                @foreach (var held in asking)
+                {
+                    var heldId = held.Id;
+                    <div class="proj-browser-wait-row" data-task="@heldId">
+                        <p><b>@heldId</b></p>
+                        <ul>@foreach (var status in held.BrowserStatuses) { <li><code>@status</code></li> }</ul>
+                        <div class="form-actions">
+                            <button class="bw-expected" @onclick="() => ExpectStatusesAsync(heldId)" disabled="@(ProjectActive || bwBusy)">Intended: check again</button>
+                            <button class="secondary bw-defect" @onclick="() => SendBackStatusesAsync(heldId)" disabled="@(ProjectActive || bwBusy)">A defect: send to the Developer</button>
+                            <button class="secondary bw-waive" @onclick="() => WaiveBrowserAsync(heldId)" disabled="@(ProjectActive || bwBusy)" title="The Reviewer still reviews; the task is never marked Verified">Continue without browser evidence</button>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+        @if (board is { } bwBoard && bwBoard.BrowserHeld.Where(t => t.BrowserStatuses.Count == 0).ToList() is { Count: > 0 } heldTasks)
         {
             <div class="proj-browser-wait" role="alert">
                 <p><span class="alert-mark" aria-hidden="true">!</span> <b>Browser verification could not run</b> - the test environment failed, not the application. The Developer is not asked again and nothing is marked verified.</p>
@@ -2063,6 +2082,21 @@
 
     // A review that could not be READ (the Reviewer's format, not the work): the task is Blocked with its implementation kept; only the review runs again.
     private RenderFragment ReviewFailedPanel => @<div class="proj-frag">
+        @if (board is { } avBoard && avBoard.AwaitingVerification is { Count: > 0 } pending)
+        {
+            <div class="proj-review-failed proj-verify" role="alert">
+                <p><span class="alert-mark" aria-hidden="true">!</span> <b>The Developer reported blocked</b> - no implementation blocker and no failing required test is recorded. If the work is complete and only waits for verification, send it there: the browser check runs, then the Reviewer judges every criterion. The Developer is not run again.</p>
+                @foreach (var blockedTask in pending)
+                {
+                    var verifyId = blockedTask.Id;
+                    <div class="proj-review-failed-row" data-task="@verifyId">
+                        <p><b>@verifyId</b> <span class="mcp-meta">@blockedTask.Report!.Summary</span></p>
+                        @if (blockedTask.Report.OpenIssues.Count > 0) { <ul>@foreach (var issue in blockedTask.Report.OpenIssues) { <li class="mcp-meta">@issue</li> }</ul> }
+                        <div class="form-actions"><button class="secondary vf-run" @onclick="() => VerifyAsItIs(verifyId)" disabled="@ProjectActive">Verify and review (no Developer run)</button></div>
+                    </div>
+                }
+            </div>
+        }
         @if (board is { } rfBoard && rfBoard.ReviewFailed is { Count: > 0 } unreadable)
         {
             <div class="proj-review-failed" role="alert">

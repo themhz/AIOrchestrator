@@ -211,7 +211,7 @@ public static class CorrectiveTasks
         var whole = Regex.Replace(c.Text.Trim(), @"\s+", " ");
         if (whole.Length <= MaxQuoted) return [$"The reported problem is fixed: {whole}"];
         var points = Points(c.Text);
-        return [$"The reported problem is fixed: everything {c.Id} asks for, as written in full in the description, is done - no part of it is left out.",
+        return [$"The reported problem is fixed: everything {c.Id} asks of the application, as written in full in the description, is done - no part of it is left out (browser checks, reviews and the final review it mentions are run by the Orchestrator afterwards).",
                 .. points.Select((p, i) => $"{c.Id} point {i + 1} of {points.Count}: {p}")];
     }
 

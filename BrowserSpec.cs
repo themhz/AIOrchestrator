@@ -76,14 +76,15 @@ public static class BrowserPolicy
     public static bool Allows(string url, BrowserSettings s) => Uri.TryCreate(url, UriKind.Absolute, out var u) && Allows(u, s);
 }
 
-public sealed record BrowserStep(string Op, string? Url, string? Selector, string? Value, string? Kind, int? Count, string? Name);
+// Status (a goto only): the error status the page is meant to answer with (an error page under test). Without it any 4xx / 5xx is reported.
+public sealed record BrowserStep(string Op, string? Url, string? Selector, string? Value, string? Kind, int? Count, string? Name, int? Status = null);
 public sealed record BrowserSpec(IReadOnlyList<string> Covers, IReadOnlyList<int> Viewports, IReadOnlyList<BrowserStep> Steps)
 {
     public const int MaxBytes = 100_000, MaxSteps = 30, MaxText = 500, MaxSelector = 300, MaxCovers = 20;
 
     private static readonly string[] Ops = ["goto", "click", "fill", "press", "expect", "screenshot"];
     private static readonly string[] Kinds = ["text", "visible", "count", "url"];
-    private static readonly HashSet<string> Known = ["version", "covers", "viewports", "steps", "op", "url", "selector", "value", "kind", "count", "name"];
+    private static readonly HashSet<string> Known = ["version", "covers", "viewports", "steps", "op", "url", "selector", "value", "kind", "count", "name", "status"];
     private static readonly Regex AcId = new(@"\AAC\d{1,4}\z"), ShotName = new(@"\A[A-Za-z0-9_-]{1,40}\z");
 
     // Every problem is listed (the agent gets them all at once). Texts are redacted; relative URLs are resolved against the base URL.
@@ -98,7 +99,7 @@ public sealed record BrowserSpec(IReadOnlyList<string> Covers, IReadOnlyList<int
         {
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return (null, ["The spec must be one JSON object."]);
-            foreach (var p in root.EnumerateObject()) if (!Known.Contains(p.Name) || p.Name is "op" or "url" or "selector" or "value" or "kind" or "count" or "name") errors.Add($"Unknown property \"{Alert.Clean(p.Name, 40)}\".");
+            foreach (var p in root.EnumerateObject()) if (!Known.Contains(p.Name) || p.Name is "op" or "url" or "selector" or "value" or "kind" or "count" or "name" or "status") errors.Add($"Unknown property \"{Alert.Clean(p.Name, 40)}\".");
             if (!root.TryGetProperty("version", out var v) || v.ValueKind != JsonValueKind.Number || !v.TryGetInt32(out var version) || version != 1) errors.Add("version must be 1.");
 
             var covers = new List<string>();
@@ -150,6 +151,12 @@ public sealed record BrowserSpec(IReadOnlyList<string> Covers, IReadOnlyList<int
         int? count = s.TryGetProperty("count", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetInt32(out var cn) && cn is >= 0 and <= 10_000 ? cn : null;
         if (selector is not null && (selector.Length == 0 || selector.Length > MaxSelector)) errors.Add(where + $"selector must be 1 to {MaxSelector} characters.");
         if (value is not null && value.Length > MaxText) errors.Add(where + $"value is longer than {MaxText} characters.");
+        int? status = null;
+        if (s.TryGetProperty("status", out var sv))
+        {
+            if (op == "goto" && sv.ValueKind == JsonValueKind.Number && sv.TryGetInt32(out var code) && code is >= 400 and <= 499) status = code;
+            else errors.Add(where + "status is only for a goto of a page meant to answer with an error: a number from 400 to 499.");
+        }
         switch (op)
         {
             case "goto":
@@ -170,7 +177,7 @@ public sealed record BrowserSpec(IReadOnlyList<string> Covers, IReadOnlyList<int
             case "screenshot": if (name is null || !ShotName.IsMatch(name)) errors.Add(where + "screenshot needs a name of 1 to 40 letters, digits, _ or -."); break;
         }
         if (errors.Count > before) return null;
-        return new BrowserStep(op, url, selector is null ? null : Redaction.Redact(selector), value is null ? null : Redaction.Redact(value), kind, count, name);
+        return new BrowserStep(op, url, selector is null ? null : Redaction.Redact(selector), value is null ? null : Redaction.Redact(value), kind, count, name, status);
     }
 
     // A path ("/products") is resolved against the base URL; an absolute address must be authorized. null = refused.

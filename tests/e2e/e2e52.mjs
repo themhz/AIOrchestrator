@@ -162,5 +162,45 @@ console.log("-- 3: continue without browser evidence: the task finishes after th
   check("the wait panel is gone", !(await exists(".proj-browser-wait")));
 }
 
+console.log("-- 4: the Developer reports blocked while only verification is pending: sent to verification, the Developer is not run again; intended error pages are asked about, not treated as defects");
+{
+  const http = await import("node:http");
+  const pages = http.createServer((req, res) => {
+    const gone = req.url === "/missing";
+    res.writeHead(gone ? 404 : 200, { "content-type": "text/html" });
+    res.end("<html><head><link rel='icon' href='data:,'></head><body><main><h1>" + (gone ? "Not found" : "Catalog") + "</h1></main></body></html>");
+  });
+  await new Promise(r => pages.listen(0, "127.0.0.1", r));
+  const dir4 = await setup("brwhand", [task("a", "Build the catalog", "agent-2", ["R1", "R2"], ["C1", "C2"], [])], "Autonomous");
+  const flow = JSON.parse(fs.readFileSync(path.join(WDIR, "brwhand.json"), "utf8"));
+  const blocked = { ...report("catalog built; browser verification and the final review are pending", ["src/catalog.js"], ["browser verification is pending"], ""), status: "blocked" };
+  flow.nodes.find(n => n.id === "agent-2").instructions = "DEVA\nSTUBFINAL " + J(blocked) + "\nSTUBWRITE src/catalog.js catalog-v1";
+  fs.writeFileSync(path.join(WDIR, "brwhand.json"), J(flow));
+  await fresh(); await loadFile("brwhand"); await click(".proj-open"); await sleep(1200);   // (the team chosen by setup is kept on the board)
+  await openBrowser();
+  await ev(`document.querySelector('.bw-enabled').click()`); await sleep(300);
+  await pick(".bw-base", "http://127.0.0.1:" + pages.address().port); await pick(".bw-viewports", "1280"); await click(".bw-save");
+  fs.mkdirSync(path.join(dir4, ".aio", "browser"), { recursive: true });
+  fs.writeFileSync(path.join(dir4, ".aio", "browser", "task-1.json"), J({ version: 1, covers: ["AC1"], viewports: [1280], steps: [{ op: "goto", url: "/" }, { op: "expect", kind: "text", selector: "h1", value: "Catalog" }, { op: "goto", url: "/missing" }, { op: "expect", kind: "text", selector: "h1", value: "Not found" }] }));
+  for (const f of [LOG, EXECLOG]) fs.rmSync(f, { force: true });
+  await click(".proj-start");
+  check("the blocked report stops the project and offers verification", await waitFor(async () => await exists(".proj-verify"), 150), await status());
+  await idle(60);
+  check("the panel names the task and says the Developer is not run again", /task-1/.test((await txt(".proj-verify")) ?? "") && /not run again/i.test((await txt(".proj-verify")) ?? ""), (await txt(".proj-verify"))?.slice(0, 200));
+  await click(".vf-run"); await sleep(600);
+  check("sent to verification: In Review, nothing verified yet", boardOf("brwhand").tasks[0].state === "InReview" && !boardOf("brwhand").tasks[0].reviewApproved && !(await exists(".proj-verify")), boardOf("brwhand").tasks[0].state);
+  await click(".proj-continue");
+  check("the browser check runs and asks about the 404 page instead of calling it a defect or an environment failure", await waitFor(async () => await exists(".proj-browser-status"), 150), await status());
+  await idle(60);
+  const ask4 = (await txt(".proj-browser-status")) ?? "";
+  check("the question names the page and its status", /404 GET .*\/missing/.test(ask4) && !/could not run/i.test(ask4) && (await exists(".bw-expected")) && (await exists(".bw-defect")), ask4.slice(0, 300));
+  await shot("status");
+  await click(".bw-expected");
+  check("after 'intended' the project finishes", await waitFor(async () => boardOf("brwhand").project.status === "Completed", 150), await status());
+  const t4 = boardOf("brwhand").tasks[0];
+  check("task-1 is reviewed and verified by the browser; the Developer ran exactly once", t4.state === "Completed" && t4.reviewApproved === true && /browser-verified AC1/.test(t4.browserNote ?? "") && count("DEVA") === 1, `${t4.state} ${t4.reviewApproved} ${t4.browserNote} DevA ${count("DEVA")}`);
+  pages.close();
+}
+
 ws.close();
 process.exit(process.exitCode ?? 0);

@@ -33,6 +33,7 @@ public sealed class BrowserRecord
     public long Ms { get; set; }
     public List<BrowserViewportRecord> Viewports { get; set; } = [];
     public List<BrowserShotRecord> Shots { get; set; } = [];
+    public List<string> Expected { get; set; } = [];             // pages the run expected to answer with an error status (declared by the spec or accepted by the person)
     public Dictionary<string, string> Files { get; set; } = [];   // fingerprint of the task's files when it ran
     public string? InvalidatedBy { get; set; }
 
@@ -65,7 +66,7 @@ public sealed class BrowserEvidence(string indexPath, string shotsFolder, string
 
     private static bool Valid(BrowserRecord r) =>
         r is not null && IdPattern.IsMatch(r.Id ?? "") && Regex.IsMatch(r.TaskId ?? "", @"^task-\d{1,6}$") && Enum.TryParse<BrowserOutcome>(r.Outcome, out _)
-        && r.Viewports is { Count: <= 3 } && r.Shots is { Count: <= 30 } && r.Shots.All(s => FilePattern.IsMatch(s.File ?? "")) && r.Files is { Count: <= 2000 } && r.Covers is { Count: <= 20 };
+        && r.Viewports is { Count: <= 3 } && r.Shots is { Count: <= 30 } && r.Shots.All(s => FilePattern.IsMatch(s.File ?? "")) && r.Files is { Count: <= 2000 } && r.Covers is { Count: <= 20 } && r.Expected is { Count: <= BrowserSpec.MaxSteps };
 
     public IReadOnlyList<BrowserRecord> Load() { lock (Gate) return [.. Read().Items]; }
 
@@ -97,6 +98,7 @@ public sealed class BrowserEvidence(string indexPath, string shotsFolder, string
                 Id = id, TaskId = task.Id, Spec = Alert.Clean(specName, 80), Covers = [.. spec.Covers], Outcome = result.Outcome.ToString(), Infra = result.Infra?.ToString(),
                 InfraDetail = result.InfraDetail is null ? null : Alert.Clean(result.InfraDetail, 400), At = DateTime.UtcNow, Ms = result.Ms,
                 Files = print is null ? [] : new Dictionary<string, string>(print),
+                Expected = [.. spec.Steps.Where(s => s is { Op: "goto", Status: not null }).Select(s => BrowserStatus.Text(s.Status!.Value, s.Url!)).Distinct()],
                 Viewports = [.. result.Viewports.Select(v => new BrowserViewportRecord { Width = v.Width, Passed = v.Passed, StepsDone = v.StepsDone, StepsTotal = v.StepsTotal, Findings = [.. v.Findings.Select(f => new BrowserFinding(f.Kind, Alert.Clean(f.Text, 300)))] })],
             };
             try

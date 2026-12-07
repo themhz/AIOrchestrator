@@ -61,7 +61,7 @@ public sealed class DashboardModel
     public bool BrowserEnabled { get; init; }
     public IReadOnlyList<BrowserRow> Browser { get; init; } = [];                  // the browser runs, newest first
     public BrowserLiveRow? BrowserLive { get; init; }                              // the run that is going on now
-    public IReadOnlyList<BrowserWaitRow> BrowserWaits { get; init; } = [];         // tasks waiting because the test ENVIRONMENT failed (not the application)
+    public IReadOnlyList<BrowserWaitRow> BrowserWaits { get; init; } = [];         // tasks whose browser check waits for the person (environment failed, or an undeclared error status)
     public CostSummary Cost { get; init; } = new([], 0, 0, 0, 0, 0, 0, null, null, 0);
 
     public TaskNode? Task(string id) => Tasks.FirstOrDefault(t => t.Id == id);
@@ -149,7 +149,7 @@ public sealed class DashboardModel
         {
             case TaskState.Pending or TaskState.Proposed: return (Standing.Pending, t.State == TaskState.Proposed ? "Proposed: waits for approval." : "Waiting to run.");
             case TaskState.InProgress: return (Standing.Active, "A Developer is working on it.");
-            case TaskState.InReview: return (Standing.InReview, t.BrowserHold is not null ? "Waiting for you: the browser check could not run (the test environment failed, not the application)." : "The Reviewer is checking it.");
+            case TaskState.InReview: return (Standing.InReview, t.BrowserStatuses.Count > 0 ? "Waiting for you: pages of the browser check answered with an error status it did not declare - say whether that is intended." : t.BrowserHold is not null ? "Waiting for you: the browser check could not run (the test environment failed, not the application)." : "The Reviewer is checking it.");
             case TaskState.Blocked: return (Standing.Blocked, Cut(t.Note, 200) is { Length: > 0 } b ? b : "Blocked.");
         }
         foreach (var c in changes.Where(c => c.Status is ChangeStatus.Planned or ChangeStatus.Fixing or ChangeStatus.Accepted))

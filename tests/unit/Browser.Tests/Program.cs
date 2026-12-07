@@ -55,6 +55,9 @@ Check(BrowserSpec.Parse(Spec("""{"op":"click","selector":"a"}"""), settings).Spe
 Check(BrowserSpec.Parse(Spec(string.Join(",", Enumerable.Repeat("""{"op":"goto","url":"/"}""", 31))), settings).Spec is null, "more than 30 steps are refused");
 Check(BrowserSpec.Parse(Spec("""{"op":"goto","url":"/"}""", ""","viewports":[320,500,900,1200]"""), settings).Spec is null, "more than 3 viewports are refused");
 Check(BrowserSpec.Parse(Spec("""{"op":"goto","url":"/"},{"op":"click","selector":"x","bogus":1}"""), settings).Spec is null, "an unknown property in a step is refused");
+var (st, ste) = BrowserSpec.Parse(Spec("""{"op":"goto","url":"/x","status":404},{"op":"goto","url":"/y","status":403}"""), settings);
+Check(st is not null && st.Steps.Select(s => s.Status).SequenceEqual([404, 403]), "a goto may declare the error status its page is meant to answer: " + string.Join(" ", ste));
+Check(BrowserSpec.Parse(Spec("""{"op":"goto","url":"/x","status":200}"""), settings).Spec is null && BrowserSpec.Parse(Spec("""{"op":"goto","url":"/x","status":500}"""), settings).Spec is null && BrowserSpec.Parse(Spec("""{"op":"goto","url":"/x","status":"404"}"""), settings).Spec is null && BrowserSpec.Parse(Spec("""{"op":"goto","url":"/"},{"op":"click","selector":"a","status":404}"""), settings).Spec is null, "only 400-499, as a number, and only on a goto");
 var secret = BrowserSpec.Parse(Spec("""{"op":"goto","url":"/"},{"op":"fill","selector":"#k","value":"--token abc123secret"}"""), settings).Spec;
 Check(secret is not null && !secret.Steps[1].Value!.Contains("abc123secret"), "values are redacted");
 
@@ -142,6 +145,29 @@ else
     var missingEl = BrowserSpec.Parse(Spec("""{"op":"goto","url":"/"},{"op":"click","selector":"#nope"},{"op":"screenshot","name":"never"}""", ""","viewports":[1440]"""), rs).Spec!;
     var r3 = await BrowserRunner.RunAsync(missingEl, rs, ws, driver, null, CancellationToken.None);
     Check(r3.Outcome == BrowserOutcome.Failed && r3.Viewports[0].StepsDone == 1 && r3.Viewports[0].Findings.Any(f => f.Kind == "step") && r3.Shots.Count == 0, "a step that does not hold fails the run and stops that viewport (a missing element is an application finding)");
+    // error pages: an app whose /gone answers 404 and /private 403, each with a Greek page
+    {
+        var pages = new System.Net.HttpListener(); var ep = 23000 + Random.Shared.Next(900); pages.Prefixes.Add($"http://127.0.0.1:{ep}/"); pages.Start();
+        _ = Task.Run(async () => { while (pages.IsListening) { try { var c = await pages.GetContextAsync(); var path = c.Request.Url!.AbsolutePath;
+            var code = path == "/gone" ? 404 : path == "/private" ? 403 : path == "/boom" ? 500 : path == "/favicon.ico" ? 204 : 200;
+            var html = path == "/links" ? "<main><h1>Links</h1><a id='dead' href='/gone'>dead</a></main>" : path == "/withimg" ? "<main><h1>Σελίδα</h1><img src='/gone' width='10' height='10'></main>" : "<main><h1>Η σελίδα " + code + "</h1></main>";
+            c.Response.StatusCode = code; c.Response.ContentType = "text/html; charset=utf-8"; if (code != 204) await c.Response.OutputStream.WriteAsync(System.Text.Encoding.UTF8.GetBytes(html)); c.Response.Close(); } catch (Exception) { } } });
+        var es = new BrowserSettings { Enabled = true, BaseUrl = $"http://127.0.0.1:{ep}", TimeoutSeconds = 60 }; es.Validate();
+        async Task<BrowserRunResult> Check1(string steps) => await BrowserRunner.RunAsync(BrowserSpec.Parse(Spec(steps, ""","viewports":[390]"""), es).Spec!, es, ws, driver, null, CancellationToken.None);
+        string Found(BrowserRunResult r) => string.Join(" | ", r.Viewports.SelectMany(v => v.Findings).Select(f => f.Kind + ": " + f.Text));
+        var declared = await Check1("""{"op":"goto","url":"/gone","status":404},{"op":"expect","kind":"text","selector":"h1","value":"404"},{"op":"goto","url":"/private","status":403},{"op":"expect","kind":"text","selector":"h1","value":"403"}""");
+        Check(declared.Outcome == BrowserOutcome.Passed, "declared 404 and 403 pages pass: " + Found(declared));
+        var undeclared = await Check1("""{"op":"goto","url":"/gone"},{"op":"expect","kind":"text","selector":"h1","value":"404"},{"op":"goto","url":"/private"}""");
+        Check(undeclared.Outcome == BrowserOutcome.Failed && undeclared.Viewports[0].StepsDone == 3 && undeclared.Viewports[0].Findings.Select(f => f.Kind + " " + f.Text).SequenceEqual([$"status 404 GET http://127.0.0.1:{ep}/gone", $"status 403 GET http://127.0.0.1:{ep}/private"]),
+              "undeclared: every step runs, the two statuses are reported as such, never as an infrastructure failure: " + undeclared.Outcome + " " + Found(undeclared));
+        var wrong = await Check1("""{"op":"goto","url":"/","status":404}""");
+        Check(wrong.Outcome == BrowserOutcome.Failed && wrong.Viewports[0].Findings.Any(f => f.Kind == "step" && f.Text.Contains("200") && f.Text.Contains("404")), "an expected 404 that answers 200 does not hold: " + Found(wrong));
+        var image = await Check1("""{"op":"goto","url":"/withimg"}""");
+        Check(image.Outcome == BrowserOutcome.Failed && image.Viewports[0].Findings.Any(f => f.Kind == "request"), "a missing file inside a page is still a failed request: " + Found(image));
+        var clicked = await Check1("""{"op":"goto","url":"/links"},{"op":"click","selector":"#dead"},{"op":"expect","kind":"text","selector":"h1","value":"404"}""");
+        Check(clicked.Outcome == BrowserOutcome.Failed && clicked.Viewports[0].Findings.Any(f => f.Kind == "request" && f.Text.Contains("/gone")), "a link that leads to a 404 is still a defect: " + Found(clicked));
+        pages.Stop();
+    }
     site.Stop();
     var gone = await BrowserRunner.RunAsync(good, new BrowserSettings { Enabled = true, BaseUrl = $"http://127.0.0.1:{sp}", TimeoutSeconds = 30 }, ws, driver, null, CancellationToken.None);
     Check(gone.Outcome == BrowserOutcome.Infrastructure && gone.Infra == InfraKind.TargetUnreachable, "the app goes away: TargetUnreachable, not a defect");

@@ -138,6 +138,8 @@ public sealed class TaskItem
     public bool AwaitingAcceptance { get; set; }                   // Manual mode: the Reviewer approved it and it waits for the person's Accept (or Send back)
     public string? BrowserHold { get; set; }                       // Browser Testing: the browser check could not run (the test ENVIRONMENT failed): why, and what to do. The task waits for the person; its Developer is not asked again
     public bool BrowserWaived { get; set; }                        // the person accepted the task without browser evidence: it is never Verified
+    public List<string> BrowserStatuses { get; set; } = [];        // pages of the check that answered with an undeclared error status ("404 GET <url>"): the person says whether that is intended
+    public List<string> ExpectedStatuses { get; set; } = [];       // the ones the person said are intended: the next runs of the check expect them
     public string? BrowserNote { get; set; }                       // what the browser verified ("AC6 by BE3: 1440, 768, 390 px") or that the person waived it
     public List<string> PersonFeedback { get; set; } = [];         // the person's instructions for this task (interventions), given to the Developer and the Reviewer
     public ProgressState? Progress { get; set; }                   // the no-progress detection's memory of the last rejection (see ProgressTracker.cs)
@@ -314,7 +316,7 @@ public sealed class TaskBoard
     private static void StartOver(TaskItem task)   // (the browser decisions of the earlier attempt go with it)
     {
         (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults, task.ReviewApproved, task.Progress, task.AwaitingAcceptance) = (0, null, TaskIntegration.None, [], [], false, null, false);
-        (task.BrowserHold, task.BrowserWaived, task.BrowserNote) = (null, false, null);
+        (task.BrowserHold, task.BrowserWaived, task.BrowserNote, task.BrowserStatuses, task.ExpectedStatuses) = (null, false, null, [], []);
     }
 
     private const string ProposedByHand = "Only a project's plan proposes tasks.", AwaitsApproval = "It is part of a plan that waits for your approval in Project.";
@@ -502,17 +504,38 @@ public sealed class TaskBoard
     public IReadOnlyList<TaskItem> BrowserHeld => tasks.Where(t => t.BrowserHold is not null && t.State == TaskState.InReview).ToList();
 
     // The task waits: it is not Rejected (its Developer would change nothing) and not Blocked (it is not at fault); only the person can fix the environment.
-    public void HoldForBrowser(string id, string why)
+    // statuses: not an environment failure but a question - pages answered with an error status the check did not declare (ExpectStatuses / SendBackStatuses).
+    public const int MaxStatuses = 30;
+    public void HoldForBrowser(string id, string why, IReadOnlyList<string>? statuses = null)
     {
         var t = InState(id, TaskState.InReview);
-        (t.BrowserHold, t.Note, t.UpdatedAt) = (Cut(why, MaxNote), null, DateTime.UtcNow);
+        (t.BrowserHold, t.BrowserStatuses, t.Note, t.UpdatedAt) = (Cut(why, MaxNote), [.. (statuses ?? []).Take(MaxStatuses)], null, DateTime.UtcNow);
+    }
+
+    // The person says those pages are meant to answer with those statuses: the check runs again and expects them (the spec file is not touched).
+    public string? ExpectStatuses(string id)
+    {
+        if (Get(id) is not { BrowserHold: not null, State: TaskState.InReview, BrowserStatuses.Count: > 0 } t) return $"{id} is not waiting for a decision about error statuses.";
+        t.ExpectedStatuses = [.. t.ExpectedStatuses.Concat(t.BrowserStatuses).Distinct().TakeLast(MaxStatuses)];
+        (t.BrowserHold, t.BrowserStatuses, t.UpdatedAt) = (null, [], DateTime.UtcNow);
+        return null;
+    }
+
+    // The person says they are not intended: a defect, back to the Developer like any rejection.
+    public string? SendBackStatuses(string id)
+    {
+        if (Get(id) is not { BrowserHold: not null, State: TaskState.InReview, BrowserStatuses.Count: > 0 } t) return $"{id} is not waiting for a decision about error statuses.";
+        var feedback = "The browser check opened pages that answered with an error status, and the owner of the project says this is not intended:\n" + string.Join("\n", t.BrowserStatuses.Select(s => "- " + s));
+        (t.BrowserHold, t.BrowserStatuses) = (null, []);
+        Reject(id, feedback);
+        return null;
     }
 
     // Retry: the browser check runs again at the next step; nothing else is asked of anyone.
     public string? RetryBrowser(string id)
     {
         if (Get(id) is not { BrowserHold: not null, State: TaskState.InReview } t) return $"{id} is not waiting for a browser check.";
-        (t.BrowserHold, t.UpdatedAt) = (null, DateTime.UtcNow);
+        (t.BrowserHold, t.BrowserStatuses, t.UpdatedAt) = (null, [], DateTime.UtcNow);
         return null;
     }
 
@@ -520,6 +543,7 @@ public sealed class TaskBoard
     public string? WaiveBrowser(string id)
     {
         if (Get(id) is not { BrowserHold: not null, State: TaskState.InReview } t) return $"{id} is not waiting for a browser check.";
+        t.BrowserStatuses = [];
         (t.BrowserHold, t.BrowserWaived, t.BrowserNote, t.UpdatedAt) = (null, true, "browser verification was waived by the person: not verified in a browser", DateTime.UtcNow);
         return null;
     }
@@ -824,6 +848,35 @@ public sealed class TaskBoard
         return null;
     }
 
+    // ---- a Developer that reported "blocked": a real blocker stays; work that only waits for verification can go to it without the Developer ----
+    public const string DeveloperBlockedNote = "The developer reported it blocked:";
+
+    // What keeps the reported work from going on to verification, or null: a blocker it names as one of the implementation, or (for a "blocked" report)
+    // a required test that failed - as the app observed it in this round, else as reported. Never guessed from the report's free text.
+    public static string? StoppingBlocker(TaskItem t, DeveloperReport r)
+    {
+        if (r.Blockers.Where(b => b.Kind == DevBlocker.Implementation).ToList() is { Count: > 0 } real) return string.Join("; ", real.Select(b => b.Detail));
+        if (r.Status != "blocked") return null;
+        var round = t.Evidence.Where(e => e.Round == t.Rounds).ToList();
+        var failed = t.Tests.FirstOrDefault(x => Contracts.LatestFor(x, round) is { } seen ? seen.ExitCode != 0 : r.Commands.Any(c => c.Command == x.Text && c.Outcome == "failed"));
+        return failed is null ? null : $"the required test {failed.Id} ({failed.Text}) failed";
+    }
+
+    private bool CanVerify(TaskItem t) => !UseWorktrees && t is { State: TaskState.Blocked, Report.Status: "blocked" } && t.Note?.StartsWith(DeveloperBlockedNote, StringComparison.Ordinal) == true
+                                          && StoppingBlocker(t, t.Report) is null && NeedsAuthorization(t, true).Count == 0;
+
+    // Blocked by the Developer's own report with nothing the app knows to be wrong: the person may say the implementation is complete.
+    public IReadOnlyList<TaskItem> AwaitingVerification => tasks.Where(CanVerify).ToList();
+
+    // The person sends the reported work to verification: In Review with its report, rounds, observed commands and usage as they are. The Developer is
+    // not run, and nothing is verified by this: the browser check and the Reviewer decide.
+    public string? VerifyWithoutDeveloper(string id)
+    {
+        if (Get(id) is not { } t || !CanVerify(t)) return $"{id} cannot be verified as it is: it is not blocked by the Developer's report alone.";
+        (t.State, t.Result, t.Note, t.UpdatedAt) = (TaskState.InReview, Cut(Contracts.Render(t.Report!) + "\n\nNote from the Orchestrator: the Developer reported blocked; the owner of the project sent the work to verification as it is. Judge the work itself: approve only what the code, the tests and the browser evidence show.", MaxResult), null, DateTime.UtcNow);
+        return null;
+    }
+
     public void Block(string id, string note)
     {
         var t = InState(id, TaskState.Pending, TaskState.InProgress, TaskState.InReview, TaskState.Blocked);
@@ -1094,6 +1147,8 @@ public sealed class TaskBoard
             var shape = ValidateShape(new TaskInput(t.Title, t.Description, t.Priority, t.AcceptanceCriteria, t.Dependencies, t.AssignedAgentId, t.State));
             if (shape is not null) throw Bad($"{t.Id}: {shape}");
             if (t.Dependencies.Distinct().Count() != t.Dependencies.Count) throw Bad($"{t.Id} lists a dependency twice.");
+            (t.BrowserStatuses, t.ExpectedStatuses) = (t.BrowserStatuses ?? [], t.ExpectedStatuses ?? []);
+            if (t.BrowserStatuses.Count > MaxStatuses || t.ExpectedStatuses.Count > MaxStatuses || t.BrowserStatuses.Concat(t.ExpectedStatuses).Any(x => x is null || x.Length > 400)) throw Bad($"{t.Id} has invalid browser data.");
             t.PersonFeedback ??= [];
             if (t.PersonFeedback.Count > MaxPersonFeedback || t.PersonFeedback.Any(f => f is null || f.Length > MaxPersonFeedbackText + 100)) throw Bad($"{t.Id} has invalid instructions.");
             if (t.Rounds is < 0 or > 1000 || (t.ReviewFeedback?.Length ?? 0) > MaxFeedback + 20 || (t.Result?.Length ?? 0) > MaxResult + 20 || (t.Note?.Length ?? 0) > MaxNote + 20 || (t.BrowserHold?.Length ?? 0) > MaxNote + 20 || (t.BrowserNote?.Length ?? 0) > 600)
