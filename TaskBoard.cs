@@ -59,6 +59,12 @@ public sealed class ProjectInfo
     public int PlanRejections { get; set; }                        // how many times the person sent a plan back
     public List<Deferral> Deferred { get; set; } = [];             // mandatory requirements the approved plan does not build, each with the Project Manager's reason
     public List<string> FinalRequirements { get; set; } = [];      // the requirements the latest final review found unmet: a corrective plan must cover them
+    // Verification the app runs itself (Verification.cs): the commands the person authorized, and what the latest final review was a review OF (code,
+    // evidence and requirements), so that it is not repeated while none of them changed.
+    public List<VerifyCommand> VerifyCommands { get; set; } = [];
+    public string? FinalKey { get; set; }
+    public string? FinalVerdict { get; set; }                      // "approved" or "rejected": the answer to FinalKey
+    public DateTime? FinalAt { get; set; }
     // Phase 5 (see Approval.cs): the approval mode, how the current plan was approved, an architecture change the person asked for, interventions and authorizations
     public ApprovalMode Approval { get; set; }                     // Supervised (today's behaviour) when the file has none
     public string? PlanApprovedBy { get; set; }                    // "you" or "automatically (Autonomous mode)"
@@ -419,7 +425,7 @@ public sealed class TaskBoard
         if (mode == ProjectMode.Parallel && (targetBranch is null || targetCommit is null || !BaseBranchPattern.IsMatch(targetBranch) || !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         if (mode == ProjectMode.Waterfall && (targetBranch is not null && !BaseBranchPattern.IsMatch(targetBranch) || targetCommit is not null && !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Approval = Project.Approval, Interventions = Project.Interventions, Authorizations = Project.Authorizations, Mode = mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes, Browser = Project.Browser };
+        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Approval = Project.Approval, Interventions = Project.Interventions, Authorizations = Project.Authorizations, Mode = mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes, Browser = Project.Browser, VerifyCommands = Project.VerifyCommands };
         (Project.ArchitectId, Project.DeveloperIds) = team;
         return null;
     }
@@ -757,7 +763,7 @@ public sealed class TaskBoard
     {
         RemoveProposed();
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Profile = Project.Profile, Approval = Project.Approval, Authorizations = Project.Authorizations, Mode = Project.Mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes, Browser = Project.Browser };
+        Project = new ProjectInfo { Profile = Project.Profile, Approval = Project.Approval, Authorizations = Project.Authorizations, Mode = Project.Mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes, Browser = Project.Browser, VerifyCommands = Project.VerifyCommands };
         (Project.ArchitectId, Project.DeveloperIds) = team;
     }
 
@@ -955,8 +961,8 @@ public sealed class TaskBoard
             var spent = SpentTasks.Where(t => t.Cost is not null).ToDictionary(t => t.Id, t => t.Cost!);
             foreach (var t in old.tasks) if (spent.TryGetValue(t.Id, out var cost)) t.Cost = cost;
             var (now, restored) = (Project, old.Project);
-            (restored.ArchitectId, restored.DeveloperIds, restored.Profile, restored.Approval, restored.Interventions, restored.Authorizations, restored.ContextTokens, restored.CheckpointKeep, restored.StallRounds, restored.CheckpointExcludes, restored.PhaseCosts, restored.ExecutionId, restored.Browser) =
-                (now.ArchitectId, now.DeveloperIds, now.Profile, now.Approval, now.Interventions, now.Authorizations, now.ContextTokens, now.CheckpointKeep, now.StallRounds, now.CheckpointExcludes, now.PhaseCosts, now.ExecutionId, now.Browser);
+            (restored.ArchitectId, restored.DeveloperIds, restored.Profile, restored.Approval, restored.Interventions, restored.Authorizations, restored.ContextTokens, restored.CheckpointKeep, restored.StallRounds, restored.CheckpointExcludes, restored.PhaseCosts, restored.ExecutionId, restored.Browser, restored.VerifyCommands) =
+                (now.ArchitectId, now.DeveloperIds, now.Profile, now.Approval, now.Interventions, now.Authorizations, now.ContextTokens, now.CheckpointKeep, now.StallRounds, now.CheckpointExcludes, now.PhaseCosts, now.ExecutionId, now.Browser, now.VerifyCommands);
             restored.CancelledTasks = [.. now.CancelledTasks.Where(x => old.tasks.All(t => t.Id != x.Task.Id))];   // (one the restore brings back is on the board again)
             restored.Status = ProjectStatus.Stopped;
             restored.Message = ExecutionStore.Clean(message);
@@ -1071,6 +1077,23 @@ public sealed class TaskBoard
     {
         if (keep is { } k && (k < CheckpointStore.MinKeep || k > CheckpointStore.MaxKeep)) return $"Checkpoints kept: {CheckpointStore.MinKeep} to {CheckpointStore.MaxKeep} (or empty for {CheckpointStore.DefaultKeep}).";
         Project.CheckpointKeep = keep;
+        return null;
+    }
+
+    // The verification commands the person authorized (one per line, "build: ..." or "test: ..."; empty: the app runs nothing). Saving them IS the authorization.
+    public string? SetVerifyCommands(string? text)
+    {
+        var (commands, error) = global::VerifyCommands.Parse(text);
+        if (error is not null) return error;
+        Project.VerifyCommands = [.. commands];
+        return null;
+    }
+
+    // The person asks for the final review again although the code and the evidence have not changed.
+    public string? RepeatFinalReview()
+    {
+        if (Project.Status == ProjectStatus.Running) return "The project is running.";
+        (Project.FinalKey, Project.FinalVerdict) = (null, null);
         return null;
     }
 
@@ -1239,6 +1262,9 @@ public sealed class TaskBoard
         if (project.CheckpointKeep is { } keep && (keep < CheckpointStore.MinKeep || keep > CheckpointStore.MaxKeep)) throw Bad("the number of checkpoints kept is invalid.");
         if (project.StallRounds is { } stall && stall != 0 && (stall < 2 || stall > 5)) throw Bad("the no-progress limit is invalid.");
         if (project.Browser is { } browser && browser.Validate() is { } browserProblem) throw Bad("the browser testing settings are invalid: " + browserProblem);
+        project.VerifyCommands ??= [];
+        if (project.VerifyCommands.Count > global::VerifyCommands.MaxCommands || project.VerifyCommands.Any(c => global::VerifyCommands.Problem(c) is not null)
+            || (project.FinalKey?.Length ?? 0) > 200 || (project.FinalVerdict?.Length ?? 0) > 20) throw Bad("the verification settings are invalid.");
         if (CheckpointPolicy.ValidateUser(project.CheckpointExcludes) is not null) throw Bad("the checkpoint exclude patterns are invalid.");
         if (project.ContextTokens is { } budget && (budget < ContextBudget.MinTokens || budget > ContextBudget.MaxTokens)) throw Bad("the project's context budget is invalid.");
         if (!Enum.IsDefined(project.Profile) || project.PhaseCosts.Count > ProjectPhaseNames.Length || project.PhaseCosts.Any(kv => !ProjectPhaseNames.Contains(kv.Key) || kv.Value is null || !kv.Value.Valid))

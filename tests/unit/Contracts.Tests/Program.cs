@@ -191,6 +191,16 @@ Console.WriteLine("7. the final review");
     Check(Contracts.ParseFinal(Final(false, ""), reqs).Error is { } e3 && e3.Contains("a rejection must say what to fix"), "a rejection without problems or feedback is refused");
     Check(Contracts.ParseFinal(Final(true, ""), reqs).Error is null, "a plain approval is fine");
     Check(Contracts.ParseFinal(J(new { approved = false, problems = new[] { new { requirement = "", problem = "does not start" } }, feedback = "" }), reqs).Error is null, "a general problem (requirement \"\") is fine");
+
+    // each finding says what it is (Autonomous Repair, Phase 1); an answer without these fields still parses, and then it BLOCKS
+    var plain = Contracts.ParseFinal(Final(false, "R1"), reqs).Value!.Problems[0];
+    Check(plain is { Category: "defect", Severity: "high", Violates: "", Title: "", Issue: "", Pattern: "" } && plain.Files.Count == 0, "an old answer reads as a high defect with nothing stated about what it violates: " + plain);
+    var full = J(new { approved = false, feedback = "", problems = new[] { new { requirement = "R1", problem = "stale stock", title = "Stock goes stale", severity = "low", category = "unverified", violates = "none", files = new[] { "app/Cart.php" }, issue = "", pattern = "read before lock" } } });
+    Check(Contracts.ParseFinal(full, reqs).Value?.Problems[0] is { Title: "Stock goes stale", Severity: "low", Category: "unverified", Violates: "none", Pattern: "read before lock" } rich && rich.Files.SequenceEqual(["app/Cart.php"]), "the new fields are read: " + Contracts.ParseFinal(full, reqs).Error);
+    Check(Contracts.ParseFinal(full.Replace("\"low\"", "\"tiny\""), reqs).Error is { } e4 && e4.Contains("severity"), "an unknown severity is refused");
+    var schema = JsonNode.Parse(Contracts.Schema(ContractKind.FinalReview))!["properties"]!["problems"]!["items"]!["properties"]!.AsObject();
+    Check(schema["severity"]!["enum"]![0]!.GetValue<string>() == "high" && schema["category"]!["enum"]![0]!.GetValue<string>() == "defect" && schema["violates"]!["enum"]![0]!.GetValue<string>() == "requirement"
+          && new[] { "title", "files", "issue", "pattern" }.All(schema.ContainsKey), "the schema asks for them, the most cautious value first");
 }
 
 Console.WriteLine("8. renderings");

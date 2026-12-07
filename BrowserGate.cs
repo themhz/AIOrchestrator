@@ -20,6 +20,15 @@ public sealed record BrowserGateResult(BrowserGateKind Kind, string? Text = null
 
 public sealed record BrowserLive(string TaskId, string Spec, int Width, string Step, DateTime Since);
 
+// Every browser check of the project on its final code. Defects and Question say what is wrong with the application (or what the person must say), Infra
+// that the check could not run; Waived are tasks the person let through without browser evidence (never verified).
+public sealed record BrowserSweep(bool Passed, IReadOnlyList<BrowserRecord> Records, string? Infra)
+{
+    public string? Defects { get; init; }
+    public string? Question { get; init; }
+    public IReadOnlyList<string> Waived { get; init; } = [];
+}
+
 // What the browser is doing now, per workspace, for the Live Dashboard (display only).
 public static class BrowserActivity
 {
@@ -91,6 +100,38 @@ public sealed class BrowserGate(BrowserSettings settings, string workspace, Brow
     // The covered criteria of the task's valid specs that no Passed record (still holding) verifies. Empty: nothing is left unverified.
     public IReadOnlyList<string> Unverified(TaskItem task) =>
         [.. Specs(task).Where(s => s.Spec is not null).SelectMany(s => s.Spec!.Covers).Distinct().Where(ac => evidence.Passing(task.Id, ac) is null)];
+
+    // Before the final review: every check of every completed task, on the code as it is now. A result that passed on exactly this code is not run again.
+    public async Task<BrowserSweep> SweepAsync(IReadOnlyList<TaskItem> tasks, string print, CancellationToken ct)
+    {
+        var records = new List<BrowserRecord>();
+        var defects = new StringBuilder();
+        var asked = new List<string>();
+        var waived = new List<string>();
+        foreach (var task in tasks.Where(t => t.State == TaskState.Completed))
+        {
+            if (task.BrowserWaived) { waived.Add(task.Id); continue; }
+            foreach (var (name, parsed, errors) in Specs(task))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (parsed is null) { defects.Append($"The browser check request {BrowserSpecFiles.Folder}/{name} is not valid, so it could not run: {string.Join(" ", errors)}\n"); continue; }
+                var spec = Expecting(parsed, task.ExpectedStatuses);
+                if (evidence.ForTask(task.Id).FirstOrDefault(r => r.Spec == name) is { Passed: true, InvalidatedBy: null } kept && kept.Print == print) { records.Add(kept); continue; }
+                var result = await BrowserRunner.RunAsync(spec, settings, workspace, driver, p => { BrowserActivity.Set(workspace, new BrowserLive(task.Id, name, p.Width, p.Step, DateTime.UtcNow)); _ = changed?.Invoke(); }, ct);
+                BrowserActivity.Set(workspace, null);
+                var record = evidence.Record(task, name, spec, result, print);
+                if (result.Outcome == BrowserOutcome.Infrastructure) return new(false, records, $"{task.Id} {name} ({result.Infra}): {result.InfraDetail} {result.Fix}") { Waived = waived };
+                if (record is null) return new(false, records, "the browser evidence could not be stored (damaged or not writable).") { Waived = waived };
+                records.Add(record);
+                if (result.Outcome != BrowserOutcome.Failed) continue;
+                if (OnlyStatuses(record)) { asked.AddRange(record.Viewports.SelectMany(v => v.Findings.Select(f => f.Text))); continue; }
+                foreach (var v in record.Viewports.Where(v => !v.Passed))
+                    defects.Append($"{task.Id} {name} ({record.Id}) at {v.Width} px: {(v.Findings.Count > 0 ? string.Join("; ", v.Findings.Take(4).Select(f => f.Kind + ": " + f.Text)) : $"only {v.StepsDone} of {v.StepsTotal} steps ran")}\n");
+            }
+        }
+        var question = asked.Distinct().ToList() is { Count: > 0 } statuses ? "Pages answered with an error status that no check declares: " + string.Join("; ", statuses) : null;
+        return new(defects.Length == 0 && question is null, records, null) { Defects = defects.Length > 0 ? defects.ToString().TrimEnd() : null, Question = question, Waived = waived };
+    }
 
     public async Task<BrowserGateResult> CheckAsync(TaskItem task, CancellationToken ct)
     {

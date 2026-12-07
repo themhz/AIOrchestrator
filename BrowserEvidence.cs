@@ -36,6 +36,7 @@ public sealed class BrowserRecord
     public List<string> Expected { get; set; } = [];             // pages the run expected to answer with an error status (declared by the spec or accepted by the person)
     public Dictionary<string, string> Files { get; set; } = [];   // fingerprint of the task's files when it ran
     public string? InvalidatedBy { get; set; }
+    public string? Print { get; set; }                           // the whole project's code it ran on (a sweep before the final review); none for a task's own check
 
     public bool Passed => Outcome == nameof(BrowserOutcome.Passed);
 }
@@ -85,7 +86,7 @@ public sealed class BrowserEvidence(string indexPath, string shotsFolder, string
     }
 
     // Stores one run. The fingerprint is best effort: with none (no files known) the record is kept but never "holds".
-    public BrowserRecord? Record(TaskItem task, string specName, BrowserSpec spec, BrowserRunResult result)
+    public BrowserRecord? Record(TaskItem task, string specName, BrowserSpec spec, BrowserRunResult result, string? codePrint = null)
     {
         var (print, _) = Fingerprint(ProgressTracker.TaskFiles(task, userExcludes));
         lock (Gate)
@@ -95,7 +96,7 @@ public sealed class BrowserEvidence(string indexPath, string shotsFolder, string
             var id = "BE" + index.NextNumber++;
             var record = new BrowserRecord
             {
-                Id = id, TaskId = task.Id, Spec = Alert.Clean(specName, 80), Covers = [.. spec.Covers], Outcome = result.Outcome.ToString(), Infra = result.Infra?.ToString(),
+                Id = id, Print = codePrint, TaskId = task.Id, Spec = Alert.Clean(specName, 80), Covers = [.. spec.Covers], Outcome = result.Outcome.ToString(), Infra = result.Infra?.ToString(),
                 InfraDetail = result.InfraDetail is null ? null : Alert.Clean(result.InfraDetail, 400), At = DateTime.UtcNow, Ms = result.Ms,
                 Files = print is null ? [] : new Dictionary<string, string>(print),
                 Expected = [.. spec.Steps.Where(s => s is { Op: "goto", Status: not null }).Select(s => BrowserStatus.Text(s.Status!.Value, s.Url!)).Distinct()],

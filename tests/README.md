@@ -55,6 +55,7 @@ dotnet run --project tests/unit/Profiles.Tests            # execution profiles (
 dotnet run --project tests/unit/Change.Tests              # Phase 6: hints, file areas, impact analysis on a fixture graph, corrective plan, invalidation, at-risk dependents, verification, modes, storage (no agents)
 dotnet run --project tests/unit/Dashboard.Tests           # Phase 7: the dashboard snapshot: active stage, Completed / Verified / Accepted / Outdated / At risk, iterations, graph layers, cost counted once (no agents)
 dotnet run --project tests/unit/History.Tests             # the Execution History as shown: step types, verdict vs run status, task titles, iterations, the latest Final Review, filters, search (no agents)
+dotnet run --project tests/unit/Verification.Tests        # verification run by the app: code fingerprint, authorized commands, reuse, environment vs defect; one real `codex sandbox` check (skipped without Codex)
 dotnet run --project tests/unit/Approval.Tests            # Phase 5: approval gates, requests and their application, external actions, architecture diff, the Project Chat (no agents)
 dotnet run --project tests/unit/Checkpoints.Tests         # checkpoints: policy, shadow repository / snapshots, restore writer, store, evidence (REAL Git in %TEMP%)
 dotnet run --project tests/unit/Waterfall.Tests           # waterfall projects and the plan approval (fake agents, a folder in %TEMP%, no Git)

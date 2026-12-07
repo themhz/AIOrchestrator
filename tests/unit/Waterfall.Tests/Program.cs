@@ -1394,6 +1394,113 @@ try
         }
         site.Stop();
     }
+    Console.WriteLine("Verification before the final review (Autonomous Repair, Phase 1)");
+    {
+        var sitePort = 23000 + Random.Shared.Next(900);
+        var site = new System.Net.HttpListener(); site.Prefixes.Add($"http://127.0.0.1:{sitePort}/"); site.Start();
+        _ = Task.Run(async () => { while (site.IsListening) { try { var c = await site.GetContextAsync(); c.Response.StatusCode = 200; c.Response.Close(); } catch { break; } } });
+        const string Commands = "build: npm run build\ntest: php artisan test";
+        const string Spec = """{"version":1,"covers":["AC1"],"steps":[{"op":"goto","url":"/"},{"op":"expect","kind":"visible","selector":"h1"}]}""";
+        var plan = PlanT(("a", "Shop page", ["works"], [], "normal"));
+        string Done(string p) => JsonSerializer.Serialize(new { status = "done", summary = "built the page", filesChanged = new[] { "task-1.txt" }, commands = Array.Empty<object>(), decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+        int Finals() { lock (calls) return calls.Count(c => c.Agent == "Reviewer" && c.Prompt.Contains("Final review")); }
+        string LastFinal() { lock (calls) return calls.Last(c => c.Agent == "Reviewer" && c.Prompt.Contains("Final review")).Prompt; }
+        string Found(params (string Requirement, string Problem, string Category)[] problems) => JsonSerializer.Serialize(new { approved = false, feedback = "",
+            problems = problems.Select(x => new { requirement = x.Requirement, problem = x.Problem, title = x.Problem, severity = "high", category = x.Category, violates = "requirement", files = Array.Empty<string>(), issue = "", pattern = "" }) });
+        async Task<(ProjectDirector Dir, TaskBoard Board, string Folder, FakeSandbox Sandbox)> Setup(Func<string, string>? final = null, string? commands = Commands, FakeBrowser? driver = null)
+        {
+            Reset();
+            var store = new CheckpointStore(Path.Combine(temp, "cpv" + ++folderNo)); var folder = NewFolder();
+            if (driver is not null) { Directory.CreateDirectory(Path.Combine(folder, ".aio", "browser")); File.WriteAllText(Path.Combine(folder, ".aio", "browser", "task-1.json"), Spec); }
+            var (dir, board, f) = await Approved(Team(pm: _ => plan, dev: Done, review: p => ReviewJson(p), final: final ?? (_ => FinalJson(true)), strict: true, checkpoints: store, folder: folder));
+            if (board.SetVerifyCommands(commands) is { } bad) throw new Exception(bad);
+            var sandbox = new FakeSandbox();
+            dir.Sandbox = sandbox;
+            if (driver is not null) { board.Project.Browser = new BrowserSettings { Enabled = true, BaseUrl = $"http://127.0.0.1:{sitePort}" }; dir.BrowserDriver = driver; }
+            return (dir, board, f, sandbox);
+        }
+        async Task<ProjectResult> Continue(ProjectDirector dir, TaskBoard board) { if (board.ResumeProject() is { } no) throw new Exception(no); return await Run(dir); }
+
+        {
+            var (dir, board, _, sandbox) = await Setup(commands: "");
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && sandbox.Ran.Count == 0 && !LastFinal().Contains("Verification run by"), "without authorized commands the app runs nothing and the final review is as before: " + r.Message);
+        }
+        {
+            var (dir, board, _, sandbox) = await Setup();
+            var r = await Run(dir);
+            var prompt = LastFinal();
+            Check(r.Status == ProjectStatus.Completed && sandbox.Ran.SequenceEqual(["npm run build", "php artisan test"]), "the authorized commands ran, build first: " + r.Message + " " + string.Join(", ", sandbox.Ran));
+            Check(prompt.Contains("Verification run by") && prompt.Contains("`npm run build`: passed (exit 0)") && prompt.Contains("`php artisan test`: passed (exit 0)") && prompt.Contains("fingerprint"), "the final reviewer gets each command, its result and the code's fingerprint");
+            Check(prompt.Contains("read-only by design") && prompt.Contains("category unverified") && prompt.Contains("EVERY problem") && prompt.Contains("task-1"), "and is told that being read-only is not a defect, to list every problem, and which tasks cover what");
+        }
+        {
+            var (dir, board, _, sandbox) = await Setup();
+            sandbox.Answer = c => c.Contains("test") ? new SandboxRun(1, "Tests: 1 failed - CartTest::stock", null, 5) : new SandboxRun(0, "ok", null, 5);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && Finals() == 0 && r.Message!.Contains("php artisan test") && r.Message.Contains("CartTest::stock") && board.Count == 1, "a failing test: no final review is paid for and nothing is approved: " + r.Message);
+            Check(board.Project.Phase == ProjectPhase.FinalReview, "the project stays at the final review");
+        }
+        {
+            var (dir, board, _, sandbox) = await Setup();
+            sandbox.Probe = "writing outside the project folder was not blocked";
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && Finals() == 0 && sandbox.Ran.Count == 0 && r.Message!.Contains("could not run") && r.Message.Contains("not blocked") && board.Project.FinalRequirements.Count == 0, "an environment problem is said to be one: no review, no corrective work: " + r.Message);
+        }
+        {
+            var verdict = Found(("R1", "the stock goes stale", "defect"));
+            var (dir, board, folder, sandbox) = await Setup(final: _ => verdict);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && Finals() == 1 && board.Project.FinalRequirements.SequenceEqual(["R1"]), "a defect keeps its requirement: " + r.Message);
+            var again = await Continue(dir, board);
+            Check(again.Status == ProjectStatus.NeedsAttention && Finals() == 1 && sandbox.Ran.Count == 2 && again.Message!.Contains("not repeated") && again.Message.Contains("stale"), "Continue with the same code and evidence: no second review, the commands are not run again: " + again.Message);
+            File.AppendAllText(Path.Combine(folder, "task-1.txt"), "\n\n");
+            Check((await Continue(dir, board)).Message!.Contains("not repeated") && Finals() == 1, "a change of white space only is not worth another review");
+            File.AppendAllText(Path.Combine(folder, "task-1.txt"), "locked the row");
+            await Continue(dir, board);
+            Check(Finals() == 2, "changed code is reviewed again");
+            Check(board.RepeatFinalReview() is null, "the person may ask for the review to be repeated");
+            await Continue(dir, board);
+            Check(Finals() == 3, "and then it is");
+        }
+        {
+            var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "concurrency was never exercised", "unverified")));
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.FinalRequirements.Count == 0 && r.Message!.Contains("missing evidence") && board.Count == 1, "'could not confirm it' is missing evidence, not a defect: it names no requirement to rebuild: " + r.Message);
+        }
+        {
+            string? folderNow = null;
+            var (dir, board, folder, _) = await Setup(final: _ => { File.WriteAllText(Path.Combine(folderNow!, "late.txt"), "changed during the review"); return FinalJson(true); });
+            folderNow = folder;
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && r.Message!.Contains("changed while"), "files that changed while the reviewer ran make its approval invalid: " + r.Message);
+        }
+        {
+            var driver = new FakeBrowser(_ => new(BrowserOutcome.Passed, [new ViewportResult(1440, [], 2, 2)], [], null, null, 7));
+            var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "prices are rounded wrongly", "defect")), driver: driver);
+            await Run(dir);
+            Check(driver.Calls == 2 && LastFinal().Contains("Browser checks") && LastFinal().Contains("task-1.json: Passed"), $"every browser check of the project runs again on the final code, and the reviewer sees it (runs: {driver.Calls})");
+            await Continue(dir, board);
+            Check(driver.Calls == 2 && Finals() == 1, "unchanged code: the browser result is reused, nothing is repeated");
+        }
+        {
+            var n = 0;
+            var driver = new FakeBrowser(_ => ++n == 1 ? new(BrowserOutcome.Passed, [new ViewportResult(1440, [], 2, 2)], [], null, null, 7) : BrowserRunResult.Infrastructure(InfraKind.NotInstalled, "Chromium is not installed."));
+            var (dir, board, _, _) = await Setup(driver: driver);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && Finals() == 0 && r.Message!.Contains("could not run") && board.Project.FinalRequirements.Count == 0, "a browser that cannot start is an environment problem, not a defect: " + r.Message);
+        }
+        {
+            var n = 0;
+            var driver = new FakeBrowser(_ => ++n == 1 ? new(BrowserOutcome.Passed, [new ViewportResult(1440, [], 2, 2)], [], null, null, 7)
+                : new(BrowserOutcome.Failed, [new ViewportResult(390, [new BrowserFinding("overflow", "The page is wider than the viewport")], 2, 2)], [], null, null, 7));
+            var (dir, board, _, _) = await Setup(driver: driver);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && Finals() == 0 && r.Message!.Contains("wider than the viewport"), "a page that broke since its task is found before any review: " + r.Message);
+        }
+        site.Stop();
+    }
+
 }
 finally
 {
@@ -1481,6 +1588,15 @@ sealed class PmFake(Func<string, string> answer, List<Call> calls) : Agent("Proj
         await Task.Delay(20, ct);
         return StructuredOutput.Fit(OutputSchema, answer(prompt), prompt, Strict);
     }
+}
+
+sealed class FakeSandbox : ICommandSandbox
+{
+    public List<string> Ran { get; } = [];
+    public string? Probe { get; set; }
+    public Func<string, SandboxRun> Answer { get; set; } = _ => new SandboxRun(0, "ok", null, 5);
+    public Task<string?> ProbeAsync(string workspace, CancellationToken ct) => Task.FromResult(Probe);
+    public Task<SandboxRun> RunAsync(string command, string workspace, TimeSpan timeout, CancellationToken ct) { Ran.Add(command); return Task.FromResult(Answer(command)); }
 }
 
 sealed class FakeBrowser(Func<int, BrowserRunResult> run) : IBrowserDriver

@@ -47,7 +47,21 @@ public sealed record TestResult(string Id, string Result, string Details);
 public sealed record ReviewProblem(string Criterion, string File, string Problem);
 
 public sealed record FinalReport(bool Approved, IReadOnlyList<RequirementProblem> Problems, string Feedback);
-public sealed record RequirementProblem(string Requirement, string Problem);
+public sealed record RequirementProblem(string Requirement, string Problem)
+{
+    // What the finding is (Autonomous Repair). An answer without these reads cautiously: a high application defect, with nothing saying it violates nothing.
+    public const string Defect = "defect", Unverified = "unverified", Infrastructure = "infrastructure", Decision = "decision", Architecture = "architecture";
+    public static readonly string[] Categories = [Defect, Unverified, Infrastructure, Decision, Architecture];
+    public static readonly string[] Severities = ["high", "critical", "medium", "low"];
+    public static readonly string[] Violations = ["requirement", "criterion", "security", "data", "none"];
+    public string Title { get; init; } = "";
+    public string Severity { get; init; } = "high";
+    public string Category { get; init; } = Defect;
+    public IReadOnlyList<string> Files { get; init; } = [];
+    public string Issue { get; init; } = "";          // the registry's id when it is a known issue
+    public string Pattern { get; init; } = "";        // the kind of mistake, to look for it elsewhere
+    public string Violates { get; init; } = "";       // what it breaks; "" = not stated
+}
 
 // A required test of a task (T1, T2, ...): the text the Project Manager gave (a command such as "npm test", or a check).
 public sealed class TaskCheck
@@ -123,7 +137,9 @@ public static partial class Contracts
             ("feedback", Long)),
         [ContractKind.FinalReview] = new Obj(
             ("approved", new Bool()),
-            ("problems", new Arr(new Obj(("requirement", Id), ("problem", Item)), MaxList)),
+            ("problems", new Arr(new Obj(("requirement", Id), ("problem", Item),
+                ("title", new Opt(Name)), ("severity", new Opt(new Str(20, RequirementProblem.Severities))), ("category", new Opt(new Str(20, RequirementProblem.Categories))),
+                ("violates", new Opt(new Str(20, RequirementProblem.Violations))), ("files", new Opt(new Arr(Name, MaxTaskList))), ("issue", new Opt(Id)), ("pattern", new Opt(Item))), MaxList)),
             ("feedback", Long)),
     };
 
@@ -511,7 +527,13 @@ public static partial class Contracts
         {
             var r = doc!.RootElement;
             var errors = new List<string>();
-            var report = new FinalReport(B(r, "approved"), [.. Each(r, "problems").Select(p => new RequirementProblem(S(p, "requirement"), S(p, "problem")))], S(r, "feedback"));
+            static string Optional(JsonElement o, string name, string otherwise = "") => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? Redaction.Redact(v.GetString()!).Trim() : otherwise;
+            var report = new FinalReport(B(r, "approved"), [.. Each(r, "problems").Select(p => new RequirementProblem(S(p, "requirement"), S(p, "problem"))
+            {
+                Title = Optional(p, "title"), Severity = Optional(p, "severity", "high"), Category = Optional(p, "category", RequirementProblem.Defect), Violates = Optional(p, "violates"),
+                Issue = Optional(p, "issue"), Pattern = Optional(p, "pattern"),
+                Files = p.TryGetProperty("files", out var files) && files.ValueKind == JsonValueKind.Array ? [.. files.EnumerateArray().Select(f => Redaction.Redact(f.GetString() ?? "").Trim()).Where(f => f.Length > 0)] : [],
+            })], S(r, "feedback"));
             for (var i = 0; i < report.Problems.Count; i++)
             {
                 var p = report.Problems[i];
@@ -577,7 +599,7 @@ public static partial class Contracts
     public static string Render(FinalReport r)
     {
         var sb = new StringBuilder();
-        foreach (var p in r.Problems) sb.Append("- ").Append(p.Requirement.Length > 0 ? p.Requirement : "(general)").Append(": ").Append(p.Problem).Append('\n');
+        foreach (var p in r.Problems) sb.Append("- ").Append(p.Requirement.Length > 0 ? p.Requirement : "(general)").Append(p.Category == RequirementProblem.Defect ? "" : $" [{p.Category}]").Append(": ").Append(p.Problem).Append('\n');
         if (r.Feedback.Length > 0) sb.Append(sb.Length > 0 ? "\n" : "").Append(r.Feedback);
         return sb.ToString().Trim();
     }

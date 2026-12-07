@@ -32,6 +32,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     public Action? MemorySaved { get; set; }                                           // after every save of the memory (the page shows it again)
     public const int PromptPlanChars = 30_000;                                         // the most of the plan a prompt ever gets (the board keeps all of it)
     public IBrowserDriver? BrowserDriver { get; set; }                                 // Browser Testing (BrowserRunner.cs; default: headless Chromium through Playwright; the tests give a fake)
+    public ICommandSandbox? Sandbox { get; set; }                                     // runs the authorized verification commands (default: Codex's command sandbox; the tests give a fake)
     public Func<ContractKind, string?>? Schemas { get; init; }                         // where a contract's schema file is (default SchemaFiles.PathOf; see ContractStep)
 
     public WorktreeManager Manager { get; } = new(workspace, workflow);
@@ -368,6 +369,47 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                                                            [.. run.Value.Problems.Select(x => x.Requirement).Where(r => r.Length > 0).Distinct().Take(Contracts.MaxList)]);
             return (null, run.Value);
         }
+        // A Waterfall project with authorized verification commands: the app verifies first, and the reviewer judges what was verified (FinalVerification.cs).
+        // Never Completed without passing verification on the code that is there, and never reviewed twice while nothing changed.
+        async Task<ProjectResult> VerifiedFinalReviewAsync()
+        {
+            var settings = p.Browser;
+            var gate = settings is not { Enabled: true } ? null
+                : new BrowserGate(settings, workspace, new BrowserEvidence(checkpointStore!.BrowserPath(workflow, board.Workspace), checkpointStore.BrowserFolder(workflow, board.Workspace), workspace, p.CheckpointExcludes), BrowserDriver ?? new PlaywrightDriver(), cb.Changed);
+            var service = new VerificationService(Sandbox ?? new CodexSandbox(), new VerificationStore(checkpointStore!.VerificationPath(workflow, board.Workspace)), workspace, p.CheckpointExcludes,
+                what => { VerificationActivity.Set(board.Workspace, what); _ = cb.Changed?.Invoke(); });
+            VerifiedState verified;
+            try { verified = await FinalVerification.RunAsync(service, gate, board, workspace, ct); }
+            catch (OperationCanceledException) { return await End(ProjectStatus.Stopped, "Stopped by the user."); }
+            if (verified.Infra is { } environment)
+                return await End(ProjectStatus.NeedsAttention, Cut($"Verification could not run (a problem of the environment, not of the application, so nothing is sent back to a Developer): {environment}", 900));
+            if (!verified.Passed)
+                return await End(ProjectStatus.NeedsAttention, Cut("Verification failed, so no final review was run: " + verified.Failure, 900));
+
+            var listed = Listed();
+            var key = verified.Key(listed);
+            if (p.FinalKey == key && p.FinalVerdict == "approved") return await End(ProjectStatus.Completed, null);
+            if (p.FinalKey == key)
+                return await End(ProjectStatus.NeedsAttention, $"The final review was not repeated: neither the code nor the verification evidence changed since it. Its findings: {Cut(p.FinalFeedback, 600)}");
+
+            var (ended, final) = await FinalReviewAsync(FinalPrompt(listed, board.Tasks, limits, contract: true) + FinalVerification.Note(verified, board, p.FinalAt), workspace, "final review: problems found");
+            if (ended is not null) return ended;
+            p.FinalAt = DateTime.UtcNow;
+            var (after, _) = WorkspacePrint.Of(workspace, p.CheckpointExcludes);
+            if (after?.Strict != verified.Print!.Strict)
+            {
+                (p.FinalKey, p.FinalVerdict) = (null, null);
+                return await End(ProjectStatus.NeedsAttention, "Files changed while the final review ran, so its answer is not about the code that is there now: continue to verify and review again.");
+            }
+            (p.FinalKey, p.FinalVerdict) = (key, final!.Approved ? "approved" : "rejected");
+            if (final.Approved) return await End(ProjectStatus.Completed, null);
+            // only a defect of the application names a requirement to rebuild
+            p.FinalRequirements = [.. final.Problems.Where(x => x.Category == RequirementProblem.Defect).Select(x => x.Requirement).Where(r => r.Length > 0).Distinct().Take(Contracts.MaxList)];
+            var what = final.Problems.Count == 0 || final.Problems.Any(x => x.Category == RequirementProblem.Defect) ? "The final review found problems: "
+                : final.Problems.All(x => x.Category == RequirementProblem.Unverified) ? "The final review could not confirm everything: this is missing evidence, not a defect in the application, so nothing is rebuilt. "
+                : "The final review needs your decision: ";
+            return await End(ProjectStatus.NeedsAttention, what + Cut(p.FinalFeedback, 600));
+        }
         if (await MemoryReady() is { } notReady) return notReady;
         var devs = p.DeveloperIds.Select(id => (id, agents[id].Name, agents[id].Instructions)).ToList();
         var devSet = p.DeveloperIds.ToHashSet();
@@ -566,6 +608,8 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     await Save();
                     break;
                 }
+                case ProjectPhase.FinalReview when board.EffectiveMode == ProjectMode.Waterfall && p.VerifyCommands.Count > 0 && checkpointStore is not null:
+                    return await VerifiedFinalReviewAsync();
                 case ProjectPhase.FinalReview when board.EffectiveMode == ProjectMode.Waterfall:
                 {
                     // the work is in the folder itself: the Reviewer looks at it read-only; problems need a person (a waterfall adds no tasks after the approval)

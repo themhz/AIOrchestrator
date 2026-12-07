@@ -675,6 +675,8 @@ button:focus-visible, .dash-panel [tabindex]:focus-visible { outline: 2px solid 
 .proj-browser-wait .form-actions button, .proj-browser .form-actions button { margin: 0; }
 .proj-review-failed { background: #2b2616; border: 1px solid #ffd166; border-radius: 10px; padding: 10px 12px; margin: 10px 0; }
 .proj-review-failed .form-actions button { margin: 0; }
+.proj-verification { margin: 10px 0; } .proj-verification textarea { width: 100%; font-family: Consolas, monospace; font-size: .82rem; }
+.proj-verification .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; } .proj-verification .form-actions button { margin: 0; }
 .proj-browser { margin: 10px 0; } .proj-browser label { display: block; margin: 8px 0 3px; font-size: .8rem; color: #9aa4b2; }
 .proj-browser label.alerts-row { display: flex; align-items: center; gap: 8px; font-size: .9rem; color: #e4e6ea; } .proj-browser input[type="checkbox"] { width: auto; }
 .proj-browser .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }

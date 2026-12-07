@@ -1064,6 +1064,7 @@
                 }
                 @CheckpointsPanel
                 @BrowserSettingsPanel
+                @VerificationPanel
                 <p class="mcp-meta">History, usage and cost: one Execution History record per project. The Task Board shows every task with its branch, worktree and integration status.</p>
             }
         </div>
@@ -2249,6 +2250,25 @@
                 <button class="secondary bw-check-btn" @onclick="CheckBrowserNowAsync" disabled="@(bwBusy || BrowserInstall.Status() != BrowserInstallState.Installed)">Check now</button>
             </div>
         </details>
+    </div>;
+
+    private RenderFragment VerificationPanel => @<div class="proj-frag">
+        @{ EnsureVerifyForm(); var vp = board!.Project; }
+        @if (board.EffectiveMode == ProjectMode.Waterfall)
+        {
+            <details class="proj-verification">
+                <summary>Verification - build and test commands run by the Orchestrator (@(vp.VerifyCommands.Count > 0 ? vp.VerifyCommands.Count + " authorized" : "none authorized"))</summary>
+                <p class="mcp-meta">Before the final review the app itself runs these commands, in Codex's command sandbox: they write only inside the project folder, have no network and get no secrets of your environment. One per line, <code>build: ...</code> or <code>test: ...</code>. Saving them is your authorization; until then nothing runs.</p>
+                <textarea class="vf-commands" rows="4" @bind="vfText" disabled="@ProjectSettingsLocked" spellcheck="false" aria-label="Verification commands" placeholder="build: npm run build&#10;test: php artisan test"></textarea>
+                @if (vfError is not null) { <p class="hint vf-error">@vfError</p> }
+                @if (vfNotice is not null) { <p class="mcp-meta vf-notice">@vfNotice</p> }
+                <div class="form-actions">
+                    <button class="vf-save" @onclick="SaveVerification" disabled="@ProjectSettingsLocked">Save and authorize</button>
+                    <button class="secondary vf-suggest" @onclick="SuggestVerification" disabled="@ProjectSettingsLocked">Suggest from the plan</button>
+                    @if (vp.FinalVerdict == "rejected") { <button class="secondary vf-again" @onclick="RepeatFinalReview" disabled="@ProjectSettingsLocked" title="Ask the Reviewer again although the code and the evidence have not changed">Repeat the final review</button> }
+                </div>
+            </details>
+        }
     </div>;
 
     private RenderFragment SteerPanel => @<div class="proj-frag">
