@@ -209,12 +209,22 @@ public sealed partial class VerificationService(ICommandSandbox sandbox, Verific
     [GeneratedRegex(@"could not resolve host|ENOTFOUND|EAI_AGAIN|network is unreachable|getaddrinfo failed|is not recognized as an internal or external command|operation not permitted|EPERM", RegexOptions.IgnoreCase)]
     private static partial Regex Environmental();
 
+    // A result holds only for code that was there the whole time. A command may write files of its own, and the person may edit while it runs: then everything
+    // runs once more (it costs no tokens).
     public async Task<VerificationReport> RunAsync(IReadOnlyList<VerifyCommand> commands, CancellationToken ct)
     {
-        if (commands.Count == 0) return new(null, [], null);
-        if (commands.Select(VerifyCommands.Problem).FirstOrDefault(p => p is not null) is { } invalid) return new(null, [], invalid);
+        var (report, moved) = await OnceAsync(commands, ct);
+        if (!moved) return report;
+        (report, moved) = await OnceAsync(commands, ct);
+        return !moved ? report : new(report.Print, [], "The project's files changed while they were verified, twice, so no result holds for the code that is there. If a command writes them, add them to the project's excluded patterns.");
+    }
+
+    private async Task<(VerificationReport Report, bool Moved)> OnceAsync(IReadOnlyList<VerifyCommand> commands, CancellationToken ct)
+    {
+        if (commands.Count == 0) return (new(null, [], null), false);
+        if (commands.Select(VerifyCommands.Problem).FirstOrDefault(p => p is not null) is { } invalid) return (new(null, [], invalid), false);
         var (before, why) = WorkspacePrint.Of(workspace, excludes);
-        if (before is null) return new(null, [], "The project's files cannot be read, so nothing can be verified: " + why);
+        if (before is null) return (new(null, [], "The project's files cannot be read, so nothing can be verified: " + why), false);
 
         var records = new List<VerificationRecord>();
         var fresh = new List<VerificationRecord>();
@@ -225,7 +235,7 @@ public sealed partial class VerificationService(ICommandSandbox sandbox, Verific
             ct.ThrowIfCancellationRequested();
             if (store.Passed(command.Command, before.Strict) is { } kept) { records.Add(kept); continue; }
             if (!probeDone) (probed, probeDone) = (await sandbox.ProbeAsync(workspace, ct), true);
-            if (probed is not null) return new(before, [], "Verification commands cannot be run safely here: " + probed);
+            if (probed is not null) return (new(before, [], "Verification commands cannot be run safely here: " + probed), false);
             running?.Invoke(command.Command);
             SandboxRun run;
             try { run = await sandbox.RunAsync(command.Command, workspace, TimeSpan.FromSeconds(command.TimeoutSeconds), ct); }
@@ -241,12 +251,12 @@ public sealed partial class VerificationService(ICommandSandbox sandbox, Verific
             if (outcome == VerificationOutcome.Infrastructure)
                 infra ??= $"\"{command.Command}\" could not be verified ({(run.Infra ?? Line(tail))}). Run it yourself once if it needs to download something, then continue.";
         }
-        // the results are for the code as it is AFTERWARDS: a build may write files of its own
         var (after, whyAfter) = WorkspacePrint.Of(workspace, excludes);
-        if (after is null) return new(null, records, "The project's files cannot be read after the commands: " + whyAfter);
+        if (after is null) return (new(null, records, "The project's files cannot be read after the commands: " + whyAfter), false);
         foreach (var r in records) r.Print = after.Strict;
+        if (after.Strict != before.Strict) return (new(after, records, infra), true);
         if (fresh.Count > 0) store.Add(fresh);
-        return new(after, records, infra);
+        return (new(after, records, infra), false);
     }
 
     private static string Line(string tail) { var one = Regex.Replace(tail, @"\s+", " ").Trim(); return one.Length <= 200 ? one : "…" + one[^200..]; }

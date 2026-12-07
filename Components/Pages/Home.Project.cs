@@ -106,7 +106,7 @@ public partial class Home
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projVerifiedNow = false; }
     }
 
-    private bool ProjectSettingsLocked => running || board is null || board.Project.Status == ProjectStatus.Running;
+    private bool ProjectSettingsLocked => running || projBusy || board is null || board.Project.Status == ProjectStatus.Running;   // (busy: a restore, a recovery, an integration)
 
     private static int? ParseCount(string? text) => string.IsNullOrWhiteSpace(text) ? null : int.TryParse(text.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : -1;
 

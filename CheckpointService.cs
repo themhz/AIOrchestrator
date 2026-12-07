@@ -30,6 +30,9 @@ public sealed partial class CheckpointService(CheckpointStore store, TaskBoard b
         return await CaptureAsync(task.Id, $"{task.Id}: {task.Title}", integrationCommit, null, ct);
     }
 
+    // The state as it is now, belonging to no task (taken before an operation the person may want to undo). Returns why not, or null.
+    public Task<string?> TakeNowAsync(string summary, CancellationToken ct) => CaptureAsync("", summary, null, null, ct);
+
     private static readonly System.Text.RegularExpressions.Regex SnapshotRef = new(@"^S\d{1,6}$");
     private static bool IsSnapshot(Checkpoint c) => SnapshotRef.IsMatch(c.Ref);
 

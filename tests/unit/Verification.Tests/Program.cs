@@ -93,6 +93,21 @@ try
         writes.Answer = _ => { Write(ws, "src/generated.php", "stamp"); return new SandboxRun(0, "ok", null, 1); };
         var generated = await new VerificationService(writes, store, ws, []).RunAsync(commands, CancellationToken.None);
         Check(generated.Passed && generated.Print == Print(ws), "a command that writes a source file: the results are for the code as it is afterwards");
+
+        Write(ws, "src/a.php", "v4");
+        var edits = new FakeSandbox();
+        var ran = 0;
+        edits.Answer = _ => { if (++ran == 1) Write(ws, "src/a.php", "edited while it ran"); return new SandboxRun(0, "ok", null, 1); };
+        var moved = await new VerificationService(edits, store, ws, []).RunAsync(commands, CancellationToken.None);
+        Check(moved.Passed && edits.Ran.Count == 4 && moved.Print == Print(ws), $"files that change while the commands run: they all run again on the code that is there ({edits.Ran.Count} runs)");
+
+        Write(ws, "src/a.php", "v5");
+        var always = new FakeSandbox();
+        var stamp = 0;
+        always.Answer = _ => { Write(ws, "src/stamp.php", "run " + ++stamp); return new SandboxRun(0, "ok", null, 1); };
+        var unstable = await new VerificationService(always, store, ws, []).RunAsync(commands, CancellationToken.None);
+        Check(unstable is { Passed: false, Records.Count: 0, Infra: not null } && unstable.Infra.Contains("excluded") && store.Passed(commands[0].Command, Print(ws)!.Strict) is null,
+            "files that keep changing: no result counts and none is stored");
         Check((await new VerificationService(fake, store, ws, []).RunAsync([], CancellationToken.None)) is { Passed: false, Records.Count: 0 }, "no authorized command: nothing is verified");
     }
 

@@ -685,6 +685,7 @@ button:focus-visible, .dash-panel [tabindex]:focus-visible { outline: 2px solid 
 .dash-repair-lists details { margin-top: 8px; } .dash-repair-lists summary { cursor: pointer; font-weight: 600; } .dash-repair-lists ul { list-style: none; padding: 0; margin: 6px 0; max-height: 320px; overflow: auto; }
 .dash-repair-lists li { border-top: 1px solid #2b313c; padding: 6px 0; overflow-wrap: anywhere; } .dash-repair-lists li p { margin: 2px 0; }
 .proj-repair label.alerts-row { display: flex; align-items: center; gap: 8px; } .proj-repair input[type="checkbox"] { width: auto; }
+.rc-box { margin-top: 10px; border-top: 1px solid rgba(154,164,178,.25); padding-top: 6px; } .rc-preview ul { margin: 4px 0 10px; padding-left: 18px; max-height: 14rem; overflow: auto; } .rc-preview li { overflow-wrap: anywhere; margin-bottom: 3px; }
 .rp-limits { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; } .rp-limits label { display: flex; flex-direction: column; gap: 3px; font-size: .8rem; color: #9aa4b2; } .rp-limits input { width: 15rem; max-width: 100%; }
 .proj-browser { margin: 10px 0; } .proj-browser label { display: block; margin: 8px 0 3px; font-size: .8rem; color: #9aa4b2; }
 .proj-browser label.alerts-row { display: flex; align-items: center; gap: 8px; font-size: .9rem; color: #e4e6ea; } .proj-browser input[type="checkbox"] { width: auto; }

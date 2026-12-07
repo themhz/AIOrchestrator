@@ -2294,6 +2294,38 @@
                     <p class="mcp-meta rp-used">Used: @rs.Rounds.Count round(s), about @rpSpent.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) estimated credits.</p>
                     @if (rs.Text is not null) { <p class="hint rp-reason">@rs.Text</p> }
                 }
+                @if (RecoveryOffered)
+                {
+                    <div class="rc-box">
+                        <p class="mcp-meta">This project stopped at a rejected final review before the app kept a list of issues. Recovery reads its stored final reviews into that list and runs your verification commands. No agent runs, no completed work is reset, and a checkpoint is taken first.</p>
+                        <div class="form-actions"><button class="secondary rc-look" @onclick="PreviewRecovery" disabled="@ProjectSettingsLocked">Preview recovery</button></div>
+                        @if (rcPreview is { } rc)
+                        {
+                            <div class="rc-preview">
+                                @if (rc.Open.Count > 0)
+                                {
+                                    <p><strong>Still open (latest final review)</strong></p>
+                                    <ul class="rc-open">@foreach (var f in rc.Open) { <li>@f.Requirement @f.Problem</li> }</ul>
+                                }
+                                @if (rc.Fixed.Count > 0)
+                                {
+                                    <p><strong>Fixed since: closed only if verification passes</strong></p>
+                                    <ul class="rc-fixed">@foreach (var f in rc.Fixed) { <li>@f.Requirement @f.Problem <span class="mcp-meta">(@f.CoveredBy)</span></li> }</ul>
+                                }
+                                @if (rc.Unconfirmed.Count > 0)
+                                {
+                                    <p><strong>Earlier findings with no recorded fix: the next final review judges them</strong></p>
+                                    <ul class="rc-unconfirmed">@foreach (var f in rc.Unconfirmed) { <li>@f.Requirement @f.Problem</li> }</ul>
+                                }
+                                @if (rc.Blocker is { } why) { <p class="hint rc-blocker">@why</p> }
+                                else { <div class="form-actions"><button class="rc-confirm" @onclick="RecoverAsync" disabled="@ProjectSettingsLocked">Confirm recovery</button></div> }
+                            </div>
+                        }
+                    </div>
+                }
+                @if (projBusy && rcRecord is not null) { <p class="mcp-meta rc-busy">Recovering: the verification commands are running...</p> }
+                @if (rcError is not null) { <p class="hint rc-error">@rcError</p> }
+                @if (rcNotice is not null) { <p class="mcp-meta rc-notice">@rcNotice</p> }
             </details>
         }
     </div>;

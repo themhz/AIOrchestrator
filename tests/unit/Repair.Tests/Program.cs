@@ -212,6 +212,46 @@ try
         next.ResetProject();
         Check(next.Project.Status == ProjectStatus.Idle && next.Project.Repair is null, "a reset takes the authorization back: a new project is authorized anew");
     }
+
+    Console.WriteLine("10. recovering a project of the previous version: what the stored final reviews become");
+    {
+        var board = new TaskBoard("flow", Folder());
+        board.Project.DeveloperIds = ["agent-1"];
+        var done = new List<TaskItem>();
+        foreach (var title in new[] { "Cart", "Prices", "Fix the stale stock" })
+        {
+            board.Add(new TaskInput(title, "d", TaskPriority.Medium, ["works"], [], "agent-1", TaskState.Pending), new HashSet<string> { "agent-1" }, out var t);
+            (t!.State, t.ReviewApproved, t.CompletedAt) = (TaskState.Completed, true, new DateTime(2026, 12, 7, 10, 0, 0, DateTimeKind.Utc));
+            done.Add(t);
+        }
+        done[2].CompletedAt = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
+        ChangeFlow.Add(board, new Change { Kind = ChangeKind.Bug, Status = ChangeStatus.Fixing, Text = "fix the review", Requirements = ["R2"], Corrective = [done[2].Id] });
+        (board.Project.Status, board.Project.Phase, board.Project.Mode) = (ProjectStatus.NeedsAttention, ProjectPhase.FinalReview, ProjectMode.Waterfall);
+        string Review(bool approved, params (string R, string Text)[] problems) => System.Text.Json.JsonSerializer.Serialize(new { approved, feedback = "", problems = problems.Select(x => new { requirement = x.R, problem = x.Text }) });
+        StepRecord Final(int hour, string output) => new() { Type = "agent", Name = "Reviewer", TaskPhase = "final-review", Status = "Completed", StartedAt = new DateTime(2026, 12, 7, hour, 0, 0, DateTimeKind.Utc), Output = output };
+        var record = new ExecutionRecord { Id = "20261207T100000Z-aaaaaaaa", Workflow = "flow", Steps =
+        [
+            Final(11, Review(false, ("R2", "A stale form overwrites the stock."), ("R3", "Totals round twice."), ("R9", "Concurrent registration fails."))),
+            Final(13, Review(false, ("R9", "Concurrent registration fails."), ("R5", "The browser behaviour could not be verified."))),
+        ] };
+        var before = board.ToJson();
+        var preview = RepairRecovery.Preview(board, record);
+        Check(preview.Blocker!.Contains("verification"), "it needs the saved verification commands first: " + preview.Blocker);
+        board.SetVerifyCommands("test: php artisan test");
+        Check(RepairRecovery.Preview(board, record).Blocker!.Contains("repair"), "and the saved repair authorization");
+        board.Project.Status = ProjectStatus.Stopped; board.SetRepair(new RepairPolicy { Enabled = true, MaxCredits = 120 }); board.Project.Status = ProjectStatus.NeedsAttention;
+        before = board.ToJson();
+        preview = RepairRecovery.Preview(board, record);
+        Check(preview.Blocker is null && preview.Reviews == 2 && board.ToJson() == before, "the preview changes nothing: " + preview.Blocker);
+        Check(preview.Open.Select(f => f.Requirement).SequenceEqual(["R9", "R5"]) && preview.Open[1].Category == "unverified" && preview.Open[0].Category == "defect", "the latest review's findings are open; 'could not be verified' is missing evidence, not a defect");
+        Check(preview.Fixed is [{ Requirement: "R2", CoveredBy: "CH1" }], "an earlier finding whose reviewed fix came after it is fixed, to be verified");
+        Check(preview.Unconfirmed.Select(f => f.Requirement).SequenceEqual(["R3"]) && preview.Changes.SequenceEqual(["CH1"]), "one the latest review no longer names and no change covers is left for the next review; one repeated later is counted once");
+        RepairRecovery.Fill(board, preview, "print");
+        var issues = board.Project.Issues;
+        Check(issues.Count == 4 && issues.Count(i => i.Status == IssueStatus.Open) == 2 && issues.Count(i => i.Status == IssueStatus.FixedUnverified) == 2 && issues.Single(i => i.Requirements.Contains("R2")).ChangeIds.SequenceEqual(["CH1"]), "the registry is filled: " + string.Join(",", issues.Select(i => i.Status)));
+        Check(RepairRecovery.Preview(board, record).Blocker!.Contains("already"), "a second recovery changes nothing");
+        Check(RepairRecovery.Preview(board, null).Blocker is not null, "without the stored history there is nothing to recover from");
+    }
 }
 finally { try { Directory.Delete(temp, true); } catch (Exception) { } }
 

@@ -299,7 +299,7 @@ Expected for TechStore, to be confirmed by the preview: about 21 recorded findin
 | Event | What happens |
 |-------|--------------|
 | App closed or Stop | The round and its fingerprint are on the board; Continue resumes there. Finished verification on the same code is reused. |
-| Agent run fails | Today's rules (task Blocked); one automatic retry, then Infrastructure. |
+| Agent run fails | Task Blocked; during a repair the person is told it is an infrastructure problem. Not retried by itself: a failed run has no known cost, so the credit limit could not be kept (ruling, changed while building). |
 | Verification cannot run | Infrastructure: nothing goes to a Developer, nothing is approved. |
 | A repair makes things worse | The checkpoint before the round can be restored from the existing panel. The app never restores by itself. |
 | The registry or evidence file is damaged | Never overwritten; the loop stops and says so. |

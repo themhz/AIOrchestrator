@@ -1407,12 +1407,12 @@ try
         string LastFinal() { lock (calls) return calls.Last(c => c.Agent == "Reviewer" && c.Prompt.Contains("Final review")).Prompt; }
         string Found(params (string Requirement, string Problem, string Category)[] problems) => JsonSerializer.Serialize(new { approved = false, feedback = "",
             problems = problems.Select(x => new { requirement = x.Requirement, problem = x.Problem, title = x.Problem, severity = "high", category = x.Category, violates = "requirement", files = Array.Empty<string>(), issue = "", pattern = "" }) });
-        async Task<(ProjectDirector Dir, TaskBoard Board, string Folder, FakeSandbox Sandbox)> Setup(Func<string, string>? final = null, string? commands = Commands, FakeBrowser? driver = null)
+        async Task<(ProjectDirector Dir, TaskBoard Board, string Folder, FakeSandbox Sandbox)> Setup(Func<string, string>? final = null, string? commands = Commands, FakeBrowser? driver = null, Func<string, string>? dev = null)
         {
             Reset();
             var store = new CheckpointStore(Path.Combine(temp, "cpv" + ++folderNo)); var folder = NewFolder();
             if (driver is not null) { Directory.CreateDirectory(Path.Combine(folder, ".aio", "browser")); File.WriteAllText(Path.Combine(folder, ".aio", "browser", "task-1.json"), Spec); }
-            var (dir, board, f) = await Approved(Team(pm: _ => plan, dev: Done, review: p => ReviewJson(p), final: final ?? (_ => FinalJson(true)), strict: true, checkpoints: store, folder: folder));
+            var (dir, board, f) = await Approved(Team(pm: _ => plan, dev: dev ?? (p => Done(p)), review: p => ReviewJson(p), final: final ?? (_ => FinalJson(true)), strict: true, checkpoints: store, folder: folder));
             if (board.SetVerifyCommands(commands) is { } bad) throw new Exception(bad);
             var sandbox = new FakeSandbox();
             dir.Sandbox = sandbox;
@@ -1637,6 +1637,66 @@ try
                 $"a browser check that only fails later gets the guarded rounds and ends with a question naming it: {r.Status} {r.Message}");
         }
         Fake.Priced = false;
+
+        Console.WriteLine("Recovery of a project of the previous version (Phase 7)");
+        {
+            async Task<(ProjectDirector Dir, TaskBoard Board, FakeSandbox Sandbox, ExecutionRecord Record, string Folder)> OldProject()
+            {
+                var (dir, board, folder, sandbox) = await Setup(final: _ => Found(("R1", "the stock goes stale", "defect")), commands: "");
+                var recorder = new ExecutionRecorder("flow", "Build the shop");
+                await dir.RunAsync(new StepCallbacks(), recorder, new AgentSessions(), null, CancellationToken.None);
+                board.Project.Issues = [];                      // the previous version kept no registry
+                board.SetVerifyCommands(Commands);
+                Repair(board);
+                return (dir, board, sandbox, recorder.Finish(), folder);
+            }
+            {
+                var storeNo = folderNo + 1;                     // Setup numbers its checkpoint store first
+                var (dir, board, sandbox, record, _) = await OldProject();
+                var agentRuns = calls.Count;
+                var results = string.Join("|", board.Tasks.Select(t => $"{t.Id}:{t.State}:{t.Result}:{t.CompletedAt:O}"));
+                var (error, summary) = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(error is null && calls.Count == agentRuns && sandbox.Ran.Count == 2, $"recovery runs the verification commands and no agent: {error} {summary}");
+                Check(board.Project.Status == ProjectStatus.Stopped && board.Project.Issues is [{ Status: IssueStatus.Open }] && results == string.Join("|", board.Tasks.Select(t => $"{t.Id}:{t.State}:{t.Result}:{t.CompletedAt:O}")), "the project stops with its open finding in the registry, and no completed work is touched");
+                var again = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(again.Error!.Contains("already"), "a second recovery changes nothing: " + again.Error);
+                var cp = new CheckpointStore(Path.Combine(temp, "cpv" + storeNo)).List("flow", board.Workspace!).Last();
+                Check(cp.Summary.Contains("recovery"), "a checkpoint was taken before it: " + cp.Summary);
+                var restored = await dir.RestoreCheckpointAsync(cp.Id, cp.Id, true, CancellationToken.None);
+                Check(restored.Ok && board.Project.Issues.Count == 0, "restoring it undoes the recovery: " + restored.Message);
+            }
+            Fake.Priced = true;
+            {
+                var (dir, board, sandbox, record, _) = await OldProject();
+                await dir.RecoverAsync(record, CancellationToken.None);
+                var from = calls.Count;
+                var r = await Continue(dir, board);
+                Check(board.Project.Changes.Any(c => c.Issues.Count > 0) && Devs("task-2") == 1 && calls[from].Agent == "DevOne", $"the code is what the last review saw: Continue repairs at once, no review is paid first: {calls[from].Agent} {r.Status} {r.Message}");
+            }
+            {
+                var (dir, board, sandbox, record, folder) = await OldProject();
+                File.WriteAllText(Path.Combine(folder, "edited.txt"), "changed by hand after the review");
+                await dir.RecoverAsync(record, CancellationToken.None);
+                var from = calls.Count;
+                var r = await Continue(dir, board);
+                Check(calls[from].Agent == "Reviewer", $"the code changed since the last review: it is reviewed again first: {calls[from].Agent} {r.Status} {r.Message}");
+            }
+            {
+                var devRuns = 0;
+                var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "the stock goes stale", "defect")), dev: p => ++devRuns == 1 ? Done(p) : throw new InvalidOperationException("the agent process ended"));
+                Repair(board);
+                var r = await Run(dir);
+                Check(r.Status == ProjectStatus.NeedsAttention && board.Project.RepairState is { Reason: "Infrastructure" } state && state.Text!.Contains("the agent process ended") && state.Text.Contains("Pending") && devRuns == 2,
+                    $"an agent run that fails during a repair is an infrastructure problem for the person, and is not repeated by itself: {r.Status} {r.Message}");
+            }
+            Fake.Priced = false;
+            {
+                var (dir, board, sandbox, record, _) = await OldProject();
+                sandbox.Answer = _ => new SandboxRun(1, "Tests: 1 failed", null, 5);
+                var (error, summary) = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(error is null && summary!.Contains("fail") && board.Project.Issues.Count(i => i.Blocks) >= 2, $"a failing verification is recorded and nothing is closed: {error} {summary}");
+            }
+        }
         site.Stop();
     }
 
