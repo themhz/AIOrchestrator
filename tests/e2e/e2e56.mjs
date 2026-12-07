@@ -98,7 +98,14 @@ console.log("-- 1: authorize, start, and the project repairs itself until it is 
   const ran = fs.readFileSync(E.STUBWRITELOG, "utf8");
   check("the app ran the authorized command itself, in the sandbox", ran.includes('"sandbox":"stubtest src/shop.js shop-v1"'), ran.slice(0, 600));
   check("the panel shows what was used", /1 round/.test((await txt(".rp-used")) ?? ""), await txt(".proj-repair"));
-  await shot("repair-done");
+  await click(".proj-dashboard"); await sleep(1200);
+  const view = (await txt(".dash-repair")) ?? "";
+  check("the dashboard shows the round, the costs and the verified features", (await txt(".dash-rounds")) === "1 of 3" && /estimated credits of 120/.test((await txt(".dash-repair-cost")) ?? "") && /estimated credits/.test((await txt(".dash-total-cost")) ?? "") && (await txt(".dash-features-count")) === "1 of 1", view);
+  check("the resolved problem is listed by its title, and nothing remains or asks for you", /Resolved \(1\)/.test(view) && /Remaining \(0\)/.test(view) && !(await exists(".dash-need")), view);
+  await open(".dash-resolved"); await sleep(300);
+  check("with the requirement it serves", /Stale stock/.test((await txt(".dash-resolved")) ?? "") && /Users buy from the shop/.test((await txt(".dash-resolved")) ?? ""), await txt(".dash-resolved"));
+  await shot("dash-done");
+  await click(".dash-close"); await sleep(500);
 }
 
 console.log("-- 2: a problem that does not go away stops at the authorized round and says why");
@@ -116,6 +123,23 @@ console.log("-- 2: a problem that does not go away stops at the authorized round
   check("it says why and names what is still open", /authorized repair round/.test(why) && /Stale stock/.test(why), why);
   check("no third final review was paid for", count("REV") === 4, J(names()));
   await shot("repair-limit");
+  await click(".proj-dashboard"); await sleep(1200);
+  const need = (await txt(".dash-need")) ?? "";
+  check("the dashboard says first why you are needed", /You are needed/.test(need) && /Stale stock/.test(need) && (await exists(".dash-more-round")), need);
+  check("the open problem is under Remaining", /Stale stock/.test((await txt(".dash-remaining")) ?? ""), await txt(".dash-remaining"));
+  await shot("dash-need");
+  await send("Emulation.setDeviceMetricsOverride", { width: 420, height: 1400, deviceScaleFactor: 1, mobile: false }); await sleep(800);
+  check("on a narrow screen nothing sticks out of the repair view", await ev(`(()=>{const s=document.querySelector('.dash-repair'); return s.scrollWidth <= s.clientWidth + 1 && s.getBoundingClientRect().right <= window.innerWidth + 1})()`),
+    await ev(`(()=>{const s=document.querySelector('.dash-repair'); return JSON.stringify([s.scrollWidth, s.clientWidth, s.getBoundingClientRect().right, window.innerWidth])})()`));
+  check("and the rest of the dashboard follows it without overlapping", await ev(`(()=>{const g=document.querySelector('.dash-grid'), r=document.querySelector('.dash-repair'); return g.scrollHeight <= g.clientHeight + 1 && g.getBoundingClientRect().top >= r.getBoundingClientRect().bottom - 1})()`),
+    await ev(`(()=>{const g=document.querySelector('.dash-grid'); return JSON.stringify([g.scrollHeight, g.clientHeight])})()`));
+  await shot("dash-narrow");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 1700, deviceScaleFactor: 1, mobile: false }); await sleep(800);
+  await click(".dash-more-round"); await sleep(800);
+  check("one more round is authorized by the click, and the question is answered", boardOf("stuck").project.repair.maxRounds === 2 && !(await exists(".dash-need .dash-more-round")), J(boardOf("stuck").project.repair));
+  await click(".dash-continue");
+  const again = await waitFor(async () => boardOf("stuck").project?.repairState?.rounds?.length === 2 && boardOf("stuck").project?.status === "NeedsAttention", 240);
+  check("Continue uses exactly that one round and stops again", again && boardOf("stuck").project.repairState.reason !== null, J(boardOf("stuck").project?.repairState));
 }
 
 ws.close();

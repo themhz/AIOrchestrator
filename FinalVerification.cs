@@ -75,6 +75,16 @@ public static class FinalVerification
         }
     }
 
+    // Does the app's verification hold for the code as it is now (no command is run: the stored results are compared)? null: nothing to verify with.
+    public static bool? StandsNow(TaskBoard board, VerificationStore store, string workspace, IReadOnlyList<(BrowserRecord Record, bool Holds, string? Why)> browser)
+    {
+        if (board.Project.VerifyCommands.Count == 0) return null;
+        var (print, _) = WorkspacePrint.Of(workspace, board.Project.CheckpointExcludes);
+        if (print is null || board.Project.VerifyCommands.Any(c => store.Passed(c.Command, print.Strict) is null)) return false;
+        return board.Project.Browser is not { Enabled: true }
+            || browser.GroupBy(b => (b.Record.TaskId, b.Record.Spec)).Select(g => g.MaxBy(b => b.Record.At).Record).All(r => r.Passed && r.Print == print.Strict);
+    }
+
     // What the final reviewer is told, after the usual prompt.
     public static string Note(VerifiedState v, TaskBoard board, DateTime? since)
     {

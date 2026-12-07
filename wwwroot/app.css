@@ -646,7 +646,7 @@ button:focus-visible, .dash-panel [tabindex]:focus-visible { outline: 2px solid 
 @media (max-width: 1320px) { .dash-grid { grid-template-columns: 360px minmax(0, 1fr); } .dash-col-dock { grid-column: 1 / -1; } }
 @media (max-width: 860px) {
   .dash-panel { width: 100vw; height: 100vh; max-height: 100vh; border-radius: 0; top: 0; left: 0; transform: none; animation: none; }
-  .dash-grid { grid-template-columns: minmax(0, 1fr); } .dash-col { overflow: visible; } .dash-two { grid-template-columns: minmax(0, 1fr); }
+  .dash-grid { grid-template-columns: minmax(0, 1fr); flex: none; } .dash-col { overflow: visible; } .dash-two { grid-template-columns: minmax(0, 1fr); }
   .dash-head { padding: 10px 12px; } .dash-body { padding: 10px 12px 14px; } .dash-strip-cost { margin-left: 0; }
 }
 @media (prefers-reduced-motion: reduce) { .dash-panel, .dash-seg path, .dash-dot, .dash-progress-verified, .dash-progress-done, .dash-bar-fill { animation: none !important; transition: none !important; } }
@@ -677,6 +677,13 @@ button:focus-visible, .dash-panel [tabindex]:focus-visible { outline: 2px solid 
 .proj-review-failed .form-actions button { margin: 0; }
 .proj-verification { margin: 10px 0; } .proj-verification textarea { width: 100%; font-family: Consolas, monospace; font-size: .82rem; }
 .proj-verification .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; } .proj-verification .form-actions button { margin: 0; }
+.dash-repair { border: 1px solid #2b313c; border-radius: 10px; padding: 10px 12px; margin: 8px 0; }
+.dash-repair ~ .dash-grid { min-height: 560px; }
+.dash-need { border: 1px solid #b7791f; background: #2d2417; border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; } .dash-need p { margin: 4px 0; overflow-wrap: anywhere; }
+.dash-need-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } .dash-need-actions button { margin: 0; }
+.dash-repair-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; } .dash-repair-facts div { display: flex; flex-direction: column; min-width: 0; } .dash-repair-facts b { overflow-wrap: anywhere; }
+.dash-repair-lists details { margin-top: 8px; } .dash-repair-lists summary { cursor: pointer; font-weight: 600; } .dash-repair-lists ul { list-style: none; padding: 0; margin: 6px 0; max-height: 320px; overflow: auto; }
+.dash-repair-lists li { border-top: 1px solid #2b313c; padding: 6px 0; overflow-wrap: anywhere; } .dash-repair-lists li p { margin: 2px 0; }
 .proj-repair label.alerts-row { display: flex; align-items: center; gap: 8px; } .proj-repair input[type="checkbox"] { width: auto; }
 .rp-limits { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; } .rp-limits label { display: flex; flex-direction: column; gap: 3px; font-size: .8rem; color: #9aa4b2; } .rp-limits input { width: 15rem; max-width: 100%; }
 .proj-browser { margin: 10px 0; } .proj-browser label { display: block; margin: 8px 0 3px; font-size: .8rem; color: #9aa4b2; }

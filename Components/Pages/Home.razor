@@ -1114,6 +1114,7 @@
                     </div>
                 }
                 @if (dm.BrowserLive is { } liveBrowser) { <p class="dash-chip dash-st-active dash-browser-live" data-browser-live="true">▶ Browser: @liveBrowser.TaskId · @liveBrowser.Width px · @liveBrowser.Step</p> }
+                @if (dm.Repair is { } repairView) { <DashRepair View="repairView" OnConfirm="DashConfirmIssue" OnDismiss="DashDismissIssue" OnMoreRound="DashMoreRound" OnChanges='() => DashTab("changes")' /> }
                 <div class="dash-grid">
                     <section class="dash-col dash-col-ring" aria-label="Lifecycle and inspector">
                         <DashRing Model="dm" Selected="dashSel" OnSelect="DashSelect" />

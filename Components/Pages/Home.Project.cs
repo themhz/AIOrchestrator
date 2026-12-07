@@ -91,13 +91,19 @@ public partial class Home
     }
 
     // The evidence is checked against the files now (it hashes them): when the project is opened and after a run or a restore, not at every save
+    private bool? projVerifiedNow;     // the app's verification holds for the code as it is now (see FinalVerification.StandsNow)
+
     private void LoadEvidence()
     {
+        projVerifiedNow = null;
         if (board is null || wfName is null || workspace is null) { (projEvidence, projBrowser) = ([], []); return; }
         try { projEvidence = new TestEvidence(CheckpointStore.Default.EvidencePath(wfName, board.Workspace), workspace, board.Project.CheckpointExcludes).Status(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projEvidence = []; }
         try { projBrowser = BrowserEvidenceNow()?.Status() ?? []; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projBrowser = []; }
+        if (running || board.Project.Status == ProjectStatus.Running) return;     // the files are changing: nothing is claimed verified meanwhile
+        try { projVerifiedNow = FinalVerification.StandsNow(board, new VerificationStore(CheckpointStore.Default.VerificationPath(wfName, board.Workspace)), workspace, projBrowser); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projVerifiedNow = false; }
     }
 
     private bool ProjectSettingsLocked => running || board is null || board.Project.Status == ProjectStatus.Running;

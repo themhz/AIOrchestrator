@@ -1,0 +1,68 @@
+@* Verification and automatic repair, for a person: why they are needed, what happens now, how far the repair is and what it cost, what is being fixed, what remains,
+   what is done and which features are verified. Display only: every button is the page's own handler. *@
+<section class="dash-repair" aria-label="Verification and repair">
+    @if (View.Waiting is not null)
+    {
+        <div class="dash-need" data-reason="@View.WaitingKind">
+            <p><span class="alert-mark" aria-hidden="true">!</span> <b>You are needed:</b> @View.Waiting</p>
+            <div class="dash-need-actions">
+                @if (View.WaitingKind == "RoundLimit") { <button class="dash-more-round" @onclick="() => OnMoreRound.InvokeAsync()">Authorize one more round</button> }
+                @if (View.PlannedChange is { } planned) { <button class="secondary dash-open-change" @onclick="() => OnChanges.InvokeAsync()">Open @planned</button> }
+                @if (View.WaitingKind is "RoundLimit" or "Budget" or "NoProgress") { <span class="dash-muted">To change the limits, save the repair settings in the project panel.</span> }
+                @if (View.WaitingKind == "Infrastructure") { <span class="dash-muted">Fix the environment, then press Continue.</span> }
+            </div>
+        </div>
+    }
+    <div class="dash-repair-facts">
+        <div><span class="dash-muted">Now</span><b class="dash-now">@View.Now</b></div>
+        <div><span class="dash-muted">Repair rounds</span><b class="dash-rounds">@(View.Enabled ? $"{View.Rounds} of {View.MaxRounds}" : "automatic repair is off")</b></div>
+        @if (View.Enabled) { <div><span class="dash-muted">Repair cost</span><b class="dash-repair-cost">@View.Spent</b></div> }
+        <div><span class="dash-muted">Project cost so far</span><b class="dash-total-cost">@View.Total</b></div>
+        <div><span class="dash-muted">Features verified</span><b class="dash-features-count">@View.Features.Count(f => f.State == "Verified") of @View.Features.Count</b></div>
+    </div>
+    <div class="dash-repair-lists">
+        @List("Being fixed", "dash-fixing", View.Fixing, true)
+        @List("Remaining", "dash-remaining", View.Remaining, true)
+        @List("Resolved", "dash-resolved", View.Resolved, false)
+        @if (View.Known.Count > 0) { @List("Known issues (they do not block)", "dash-known", View.Known, false) }
+        <details class="dash-features">
+            <summary>Features (@View.Features.Count(f => f.State == "Problem") with a problem, @View.Features.Count(f => f.State == "Not verified") not verified)</summary>
+            <ul>
+                @foreach (var f in View.Features.OrderBy(f => f.State == "Problem" ? 0 : f.State == "Not verified" ? 1 : 2))
+                {
+                    <li data-state="@f.State"><span class="dash-chip">@f.State</span> @f.Text@if (f.Detail.Length > 0) { <span class="dash-muted"> - @f.Detail</span> }</li>
+                }
+            </ul>
+        </details>
+    </div>
+</section>
+
+@code {
+    [Parameter, EditorRequired] public RepairView View { get; set; } = null!;
+    [Parameter] public EventCallback<string> OnConfirm { get; set; }
+    [Parameter] public EventCallback<string> OnDismiss { get; set; }
+    [Parameter] public EventCallback OnMoreRound { get; set; }
+    [Parameter] public EventCallback OnChanges { get; set; }
+
+    private RenderFragment List(string title, string css, IReadOnlyList<IssueRow> rows, bool open) => @<details class="@css" open="@(open && rows.Count > 0)">
+        <summary>@title (@rows.Count)</summary>
+        <ul>
+            @foreach (var i in rows.Take(40))
+            {
+                var id = i.Id;
+                <li data-issue="@i.Id">
+                    <p><b>@i.Title</b> <span class="dash-chip">@i.State</span> <span class="dash-muted">@i.Severity · @i.Id</span></p>
+                    @if (i.Why.Length > 0) { <p class="dash-muted">@i.Why</p> }
+                    @if (i.Detail.Length > 0) { <p class="dash-muted">@i.Detail</p> }
+                    @if (i.CanConfirm || i.CanDismiss)
+                    {
+                        <p class="dash-need-actions">
+                            @if (i.CanConfirm) { <button class="dash-confirm" @onclick="() => OnConfirm.InvokeAsync(id)">Fix it</button> }
+                            @if (i.CanDismiss) { <button class="secondary dash-dismiss" @onclick="() => OnDismiss.InvokeAsync(id)" title="You say this is not a problem">Dismiss</button> }
+                        </p>
+                    }
+                </li>
+            }
+        </ul>
+    </details>;
+}

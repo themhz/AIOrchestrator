@@ -181,6 +181,28 @@ public static partial class IssueRegistry
 
     private static void Reopen(Issue issue, IssueStatus status) => (issue.Status, issue.ResolvedAt, issue.Resolution, issue.ResolvedFiles) = (status, null, null, []);
 
+    // ---- the person's answers ----------------------------------------------------------------------------------------------------------------
+
+    // "Fix it": whatever was open about it (a decision, a doubt), it is now a defect the repair works on.
+    public static string? Confirm(TaskBoard board, string id)
+    {
+        if (board.Project.Status == ProjectStatus.Running) return "The project is running: stop it first.";
+        if (board.Project.Issues.FirstOrDefault(i => i.Id == id) is not { Blocks: true } issue) return $"{id} is not open.";
+        lock (board.Project.ExtrasGate) (issue.Category, issue.Status, issue.Attempts) = (RequirementProblem.Defect, IssueStatus.Open, 0);
+        return null;
+    }
+
+    // "Dismiss": the person says it is not a problem. A failing check is not an opinion: it stays until it passes.
+    public static string? Dismiss(TaskBoard board, string id)
+    {
+        if (board.Project.Status == ProjectStatus.Running) return "The project is running: stop it first.";
+        if (board.Project.Issues.FirstOrDefault(i => i.Id == id) is not { Blocks: true } issue) return $"{id} is not open.";
+        if (issue.Source is Issue.Verification or Issue.Browser) return $"{id} is a failing check: fix it, change the check, or remove the command.";
+        Resolve(board, issue, "dismissed by you");
+        lock (board.Project.ExtrasGate) issue.Status = IssueStatus.Dismissed;
+        return null;
+    }
+
     // ---- the app's own verification ----------------------------------------------------------------------------------------------------------
 
     public static IssueChanges Observe(TaskBoard board, VerifiedState verified)

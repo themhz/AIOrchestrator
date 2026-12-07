@@ -189,6 +189,59 @@ Console.WriteLine("Browser Testing");
     Check(DashboardModel.Build(old, null, [], [], []) is { BrowserEnabled: false, Browser.Count: 0 }, "a project without browser settings (every existing project) shows nothing");
 }
 
+Console.WriteLine("Repair and verification as a person reads it (Autonomous Repair, Phase 6)");
+{
+    var (b, m, folder) = Finished();
+    Check(DashboardModel.Build(b, m, [], [], []).Repair is null, "a project without verification, issues or repair shows nothing new");
+    b.SetVerifyCommands("test: php artisan test");
+    RequirementProblem Found(string req, string title, string category = "defect", string severity = "high", string violates = "requirement") =>
+        new(req, title + " (details).") { Title = title, Category = category, Severity = severity, Violates = violates };
+    IssueRegistry.Ingest(b, [Found("R2", "The cart forgets items"), Found("R3", "Checkout charges twice"), Found("R1", "Guests or members only?", "decision"), Found("R4", "Footer spacing", severity: "low", violates: "none"), Found("R4", "Old typo")], "p", new HashSet<string>());
+    var issues = b.Project.Issues;
+    issues[1].Status = IssueStatus.Fixing;
+    IssueRegistry.Resolve(b, issues[4], "verified");
+    (b.Project.Status, b.Project.Phase, b.Project.Message) = (ProjectStatus.NeedsAttention, ProjectPhase.FinalReview, "stopped");
+    b.Project.Repair = new RepairPolicy { Enabled = true, MaxRounds = 3, MaxCredits = 120 };
+    b.Project.RepairState = new RepairState { Reason = "Decision", Text = "Your decision is needed: IS3 Guests or members only?.", Rounds = [new RepairRound { Number = 1, CreditsAtStart = 1, CreditsAtEnd = 4.5, Issues = ["IS2"] }] };
+    var v = DashboardModel.Build(b, m, [], [], [], verifiedNow: true).Repair!;
+    Check(v.Fixing is [{ Title: "Checkout charges twice" }] && v.Fixing[0].Why.Contains("Users pay at checkout"), "what is being fixed, by its title, and the requirement it serves");
+    Check(v.Remaining.Select(i => i.Title).SequenceEqual(["The cart forgets items", "Guests or members only?"]) && v.Resolved is [{ Title: "Old typo" }] && v.Known is [{ Title: "Footer spacing" }], "remaining, resolved and known are apart");
+    Check(v.Remaining[1] is { State: "Needs your decision", CanConfirm: true, CanDismiss: true } && v.Remaining[0] is { CanConfirm: false }, "a decision can be answered: fix it or dismiss it");
+    Check(v.Rounds == 1 && v.MaxRounds == 3 && v.Spent.Contains("3.5") && v.Spent.Contains("120"), "the round of the authorized ones, and what the repair cost of its limit: " + v.Spent);
+    Check(v.Waiting is not null && v.Waiting.Contains("Guests or members only") && v.WaitingKind == "Decision", "one sentence says why you are needed");
+    Check(v.Features.Single(f => f.Id == "R1").State == "Problem" && v.Features.Single(f => f.Id == "R2").State == "Problem" && v.Features.Count == 4, "a feature with an open issue shows the problem");
+    var (b2, m2, _) = Finished();
+    b2.SetVerifyCommands("test: php artisan test");
+    var good = DashboardModel.Build(b2, m2, [], [], [], verifiedNow: true).Repair!;
+    var stale = DashboardModel.Build(b2, m2, [], [], [], verifiedNow: false).Repair!;
+    Check(good.Features.All(f => f.State == "Verified") && stale.Features.All(f => f.State == "Not verified"), "Verified only with the app's verification of the code as it is now");
+    b2.Project.PhaseCosts = new() { ["implement"] = new TaskCost { Runs = 1, Unpriced = 1 } };
+    var unknown = DashboardModel.Build(b2, m2, [], [], [], verifiedNow: true).Repair!;
+    Check(unknown.Total.Contains("not known") && !unknown.Total.Contains("about 0"), "an unpriced run is 'not known', never zero: " + unknown.Total);
+    b2.Project.PhaseCosts = new() { ["implement"] = new TaskCost { Runs = 1, Credits = 0.003 } };
+    var tiny = DashboardModel.Build(b2, m2, [], [], []).Repair!;
+    Check(tiny.Total == "less than 0.1 estimated credits", "a small cost is not shown as zero: " + tiny.Total);
+    var live = DashboardModel.Build(b2, m2, [], [], [], verifying: "php artisan test").Repair!;
+    Check(live.Now.Contains("php artisan test"), "what is happening now includes the command the app is running");
+}
+
+Console.WriteLine("The person's answers to an issue");
+{
+    var (b, m, _) = Finished();
+    IssueRegistry.Ingest(b, [new RequirementProblem("R1", "Guests or members only?") { Category = "decision", Severity = "high" }, new RequirementProblem("R2", "A race?") { Severity = "high" }], "p", new HashSet<string>());
+    b.Project.Status = ProjectStatus.NeedsAttention;
+    Check(IssueRegistry.Confirm(b, "IS1") is null && b.Project.Issues[0] is { Status: IssueStatus.Open, Category: "defect" }, "'fix it' makes a decision a defect the repair works on");
+    Check(IssueRegistry.Dismiss(b, "IS2") is null && b.Project.Issues[1] is { Status: IssueStatus.Dismissed } && !b.Project.Issues[1].Blocks && IssueRegistry.Dismiss(b, "IS2") is not null, "'dismiss' closes it, once");
+    b.Project.Status = ProjectStatus.Running;
+    Check(IssueRegistry.Dismiss(b, "IS1") is not null && b.Project.Issues[0].Status == IssueStatus.Open, "not while the project runs");
+    b.Project.Status = ProjectStatus.NeedsAttention;
+    b.Project.Issues[0].Source = Issue.Verification;
+    Check(IssueRegistry.Dismiss(b, "IS1")!.Contains("check"), "a failing check cannot be dismissed away");
+    b.Project.Repair = new RepairPolicy { Enabled = true, MaxRounds = 1, MaxCredits = 10 };
+    b.Project.RepairState = new RepairState { Reason = "RoundLimit", Text = "all used", Rounds = [new RepairRound { Number = 1, CreditsAtEnd = 0 }] };
+    Check(b.AddRepairRound() is null && b.Project.Repair.MaxRounds == 2 && b.Project.RepairState is { Reason: null, Rounds.Count: 1 }, "one more round is one more, what was used stays counted");
+}
+
 try { Directory.Delete(temp, true); } catch (IOException) { }
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;

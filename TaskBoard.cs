@@ -1081,6 +1081,19 @@ public sealed class TaskBoard
         return null;
     }
 
+    // One more repair round, on top of the ones already used (the credit limit stays as it was saved).
+    public string? AddRepairRound()
+    {
+        if (Project.Status == ProjectStatus.Running) return "The project is running: stop it first.";
+        if (Project.Repair is not { Enabled: true } policy) return "Automatic repair is off.";
+        var used = Project.RepairState?.Rounds.Count ?? 0;
+        var rounds = Math.Max(policy.MaxRounds, used) + 1;
+        if (rounds > RepairPolicy.MaxRoundsLimit) return $"At most {RepairPolicy.MaxRoundsLimit} rounds: save the repair settings again to start a new count.";
+        policy.MaxRounds = rounds;
+        if (Project.RepairState is { } state) (state.Reason, state.Text) = (null, null);
+        return null;
+    }
+
     public static readonly string[] ProjectPhaseNames = ["architect", "plan", "implement", "review", "final-review"];
 
     // Everything the tasks spent (every run: retries, corrections and reviews, also of tasks that were never verified) per task the Reviewer
