@@ -806,6 +806,22 @@ public sealed class TaskBoard
         return blocked;
     }
 
+    // ---- a review that gave no usable answer (the Reviewer's FORMAT failed, not the work): the task is Blocked, but only the review needs to run again ----
+    public static readonly string[] ReviewFailureNotes = ["The reviewer did not answer with a valid assessment", "The reviewer did not answer with a valid decision", "The review failed:"];
+    public static bool IsReviewFailure(string? note) => note is not null && ReviewFailureNotes.Any(n => note.StartsWith(n, StringComparison.Ordinal));
+
+    // Blocked only because the review could not be read, and the implementation is there: the Developer has nothing to do.
+    public IReadOnlyList<TaskItem> ReviewFailed => tasks.Where(t => t.State == TaskState.Blocked && IsReviewFailure(t.Note) && !string.IsNullOrWhiteSpace(t.Result)).ToList();
+
+    // The person asks the Reviewer again: the task is In Review exactly as it was (its result, rounds, evidence and test results are untouched); the Developer is not run.
+    public string? ReviewAgain(string id)
+    {
+        if (Get(id) is not { State: TaskState.Blocked } t || !IsReviewFailure(t.Note)) return $"{id} is not blocked by an unreadable review.";
+        if (string.IsNullOrWhiteSpace(t.Result)) return $"{id} has no implementation to review: move it back to Pending.";
+        (t.State, t.Note, t.UpdatedAt) = (TaskState.InReview, null, DateTime.UtcNow);
+        return null;
+    }
+
     public void Block(string id, string note)
     {
         var t = InState(id, TaskState.Pending, TaskState.InProgress, TaskState.InReview, TaskState.Blocked);

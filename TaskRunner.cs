@@ -265,7 +265,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                     {
                         board.Block(task.Id, noAssessment);
                         await Changed();
-                        error = $"{task.Id}: {noAssessment}";
+                        error = $"{task.Id}: {noAssessment} The implementation is kept: ask the Reviewer again in Project (the Developer is not run again).";
                         break;
                     }
                     var sentBackBlocked = false;
@@ -472,7 +472,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                             if (verdict.Invalid is { } noAssessment)
                             {
                                 lock (gate) board.Block(id, noAssessment);
-                                flags.Error ??= $"{id}: {noAssessment}"; flags.Failed = true;
+                                flags.Error ??= $"{id}: {noAssessment} The implementation is kept: ask the Reviewer again in Project (the Developer is not run again)."; flags.Failed = true;
                                 await Changed();
                                 return false;
                             }
@@ -569,7 +569,9 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
         int round; List<CommandEvidence> before; List<string> ids; List<TaskCheck> tests;
         lock (gate) (round, before, ids, tests) = (task.Rounds, [.. task.Evidence.Where(e => e.Round == task.Rounds)], [.. task.CriteriaIds], [.. task.Tests]);
         var spec = new ContractSpec<ReviewReport>(ContractKind.Review, (answer, observed) => Contracts.ParseReview(answer, ids, tests, [.. before, .. observed]));
-        var run = await ContractStep.RunAsync(steps!, reviewerId, RoleAgent(reviewerId, task, "review"), spec, prompt, ReviewInfo(task), where ?? workspace, sessionKey ?? reviewerId, ct, options!.Schemas);
+        // the schema file of THIS task: only its own criterion ids and test ids can be written (Contracts.ReviewSchema); a caller's own schemas (tests) are used as given
+        Func<ContractKind, string?> schemas = options!.Schemas ?? (_ => SchemaFiles.PathOfReview(ids, [.. tests.Select(t => t.Id)]));
+        var run = await ContractStep.RunAsync(steps!, reviewerId, RoleAgent(reviewerId, task, "review"), spec, prompt, ReviewInfo(task), where ?? workspace, sessionKey ?? reviewerId, ct, schemas);
         lock (gate) Keep(task, run.Observed, "review", round);
         return new(run.Cancelled, run.Error, run.Value, run.Mismatch, run.LastOutput);
     }
@@ -794,6 +796,8 @@ public static class TaskPrompts
                                                               : $". {string.Join(", ", passed)} were observed passing in this round: do not run them again");
             foreach (var id in earlier) sb.Append($". {id} passed earlier ({reused![id].Id}: {reused[id].Command}, exit 0) and its files, dependency manifests, configuration and tools are unchanged since: do not run it again");
             sb.Append(". Report EVERY criterion and EVERY required test by its ID. Approve only when every criterion is met and every required test passed; otherwise list what must be fixed.");
+            sb.Append($" Two kinds of ID, never mixed: criterion IDs ({string.Join(", ", task.CriteriaIds)}) go in criteria[].id and in problems[].criterion" + (task.Tests.Count > 0 ? $"; test IDs ({string.Join(", ", task.Tests.Select(x => x.Id))}) go only in tests[].id." : "."));
+            sb.Append(" A problem that belongs to no single criterion (a failing test, a general defect) has criterion \"\": name the test in its text.");
         }
         else sb.Append("\nCheck the work against every acceptance criterion. Answer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what must be fixed (required when not approved)\"}");
         if (limits is not null) sb.Append($" Keep the feedback short and concrete: at most {limits.SummaryWords} words.");

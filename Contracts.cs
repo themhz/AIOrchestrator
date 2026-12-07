@@ -118,6 +118,24 @@ public static partial class Contracts
 
     public static string Schema(ContractKind kind) => ToSchema(Shapes[kind]).ToJsonString();
 
+    // The Reviewer's schema for ONE task: the ids it may write are the task's own (criteria[].id and problems[].criterion are criterion ids - the latter or "" -
+    // and tests[].id are test ids), so a test id cannot be filed as a criterion. A list without ids keeps the plain string (an empty enum is not a valid schema).
+    // The app's validation is the same either way; this only keeps the Reviewer from writing what would be refused.
+    public static string ReviewSchema(IReadOnlyList<string> criterionIds, IReadOnlyList<string> testIds)
+    {
+        var schema = ToSchema(Shapes[ContractKind.Review]);
+        void Limit(string array, string field, IEnumerable<string> allowed)
+        {
+            var list = allowed.ToList();
+            if (list.Count == 0) return;
+            schema["properties"]![array]!["items"]!["properties"]![field] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray([.. list.Select(i => (JsonNode)i)]) };
+        }
+        Limit("criteria", "id", criterionIds);
+        Limit("tests", "id", testIds);
+        Limit("problems", "criterion", criterionIds.Count == 0 ? [] : ["", .. criterionIds]);
+        return schema.ToJsonString();
+    }
+
     private static JsonObject ToSchema(Node node) => node switch
     {
         Str { Enum.Length: > 0 } s => new JsonObject { ["type"] = "string", ["enum"] = new JsonArray([.. s.Enum.Select(e => (JsonNode)e)]) },
@@ -139,7 +157,8 @@ public static partial class Contracts
     {
         var shape = Shapes[kind];
         if (enforced)
-            return $"Answer with ONE JSON object with the fields {string.Join(", ", shape.Props.Select(p => p.Name))} (the output schema gives the exact shape).";
+            return $"Answer with ONE JSON object with the fields {string.Join(", ", shape.Props.Select(p => p.Name))} (the output schema gives the exact shape)."
+                   + (kind == ContractKind.Review ? " Criteria are AC ids, tests are T ids; problems[].criterion is an AC id or \"\"." : "");
         return "Answer with ONE JSON object of exactly this shape and nothing else (every field is required; use \"\" or [] for none; a|b means one of these values):\n"
                + Template(shape);
     }
@@ -354,13 +373,14 @@ public static partial class Contracts
                 [.. Each(r, "tests").Select(c => new TestResult(S(c, "id"), S(c, "result"), S(c, "details")))],
                 [.. Each(r, "problems").Select(c => new ReviewProblem(S(c, "criterion"), S(c, "file"), S(c, "problem")))],
                 S(r, "feedback"));
+            report = NormalizeReview(report, criterionIds, testIds);
             void Known(IEnumerable<string> ids, IReadOnlyList<string> allowed, string path, string what)
             {
                 var seen = new HashSet<string>();
                 var i = 0;
                 foreach (var id in ids)
                 {
-                    if (!allowed.Contains(id)) errors.Add($"{path}[{i}].id: unknown {what} {Short(id)} (this task has {(allowed.Count == 0 ? "none" : string.Join(", ", allowed))}).");
+                    if (!allowed.Contains(id)) errors.Add($"{path}[{i}].id: unknown {what} {Short(id)} (this task has {(allowed.Count == 0 ? "none" : string.Join(", ", allowed))}){Confusion(id, what == "criterion" ? testIds : criterionIds, what == "criterion" ? "test" : "criterion")}.");
                     else if (!seen.Add(id)) errors.Add($"{path}[{i}].id: {id} is reported twice.");
                     i++;
                 }
@@ -370,12 +390,46 @@ public static partial class Contracts
             for (var i = 0; i < report.Problems.Count; i++)
             {
                 var p = report.Problems[i];
-                if (p.Criterion.Length > 0 && !criterionIds.Contains(p.Criterion)) errors.Add($"problems[{i}].criterion: unknown criterion {Short(p.Criterion)} (\"\" for a general problem).");
+                if (p.Criterion.Length > 0 && !criterionIds.Contains(p.Criterion)) errors.Add($"problems[{i}].criterion: unknown criterion {Short(p.Criterion)} (this task has {(criterionIds.Count == 0 ? "none" : string.Join(", ", criterionIds))}; \"\" for a general problem){Confusion(p.Criterion, testIds, "test")}.");
                 if (p.File.Length > 0 && PathProblem(p.File) is { } bad) errors.Add($"problems[{i}].file: {bad}");
                 NotEmpty(p.Problem, $"problems[{i}].problem", errors);
             }
             return errors.Count > 0 ? (null, Join(errors)) : (report, null);
         }
+    }
+
+    // "T1" where a criterion id belongs (or the other way round) is named, so the correction run knows what it got wrong.
+    private static string Confusion(string id, IReadOnlyList<string> other, string otherKind) =>
+        other.Contains(Canonical(id, other) ?? "") ? $": {Canonical(id, other)} is a {otherKind} id, not a {(otherKind == "test" ? "criterion" : "test")} id" : "";
+
+    // The id as the task writes it when the text differs only in FORM (case, spaces, brackets, quotes, backticks), or null. An id is never guessed: "AC 1"/"[ac1]" are AC1, "AC9" is nobody's.
+    private static string? Canonical(string id, IReadOnlyList<string> allowed)
+    {
+        if (allowed.Contains(id)) return id;
+        var form = id.Trim().Trim('[', ']', '(', ')', '`', '"', '\'', '*', ' ', ':', '.').Replace(" ", "");
+        var hits = allowed.Where(a => string.Equals(a, form, StringComparison.OrdinalIgnoreCase)).ToList();
+        return hits.Count == 1 ? hits[0] : null;
+    }
+
+    // The safe, deterministic part of a correction: only the FORM of an id changes, never a conclusion. approved, met, result and every problem stay as the Reviewer wrote them.
+    //  - an id written in another form (" ac1 ", "[AC2]", "t1") is the task's id;
+    //  - a problem filed under a TEST id (T1) is a problem of the task as a whole: its criterion becomes "" and the problem text names the test ("[T1] ..."), so nothing is lost.
+    // Anything else (an id that is nobody's, a test where a criterion is reported) is left for the validation, which refuses it.
+    private static ReviewReport NormalizeReview(ReviewReport r, IReadOnlyList<string> criterionIds, IReadOnlyList<string> testIds)
+    {
+        ReviewProblem Problem(ReviewProblem p)
+        {
+            if (p.Criterion.Length == 0) return p;
+            if (Canonical(p.Criterion, criterionIds) is { } criterion) return p with { Criterion = criterion };
+            if (Canonical(p.Criterion, testIds) is { } test) return p with { Criterion = "", Problem = p.Problem.StartsWith($"[{test}]", StringComparison.Ordinal) ? p.Problem : $"[{test}] {p.Problem}" };
+            return p;
+        }
+        return r with
+        {
+            Criteria = [.. r.Criteria.Select(c => c with { Id = Canonical(c.Id, criterionIds) ?? c.Id })],
+            Tests = [.. r.Tests.Select(t => t with { Id = Canonical(t.Id, testIds) ?? t.Id })],
+            Problems = [.. r.Problems.Select(Problem)],
+        };
     }
 
     // Why an assessment does not hold together (empty = it does). An approval must report every criterion met and every required test passed,

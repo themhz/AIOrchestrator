@@ -947,6 +947,7 @@
                     </details>
                 }
                 @BrowserWaitPanel
+                @ReviewFailedPanel
                 @SteerPanel
                 @ChangesPanel
                 @ChatPanel
@@ -1037,6 +1038,7 @@
                     </section>
                     <aside class="dash-col dash-col-dock" aria-label="Chat and requests">
                         @BrowserWaitPanel
+                        @ReviewFailedPanel
                         @ChatPanel
                         @SteerPanel
                     </aside>
@@ -2053,6 +2055,24 @@
                             <button class="secondary bw-retry" @onclick="() => RetryBrowserAsync(heldId)" disabled="@(ProjectActive || bwBusy)">Retry the browser check</button>
                             <button class="secondary bw-waive" @onclick="() => WaiveBrowserAsync(heldId)" disabled="@(ProjectActive || bwBusy)" title="The Reviewer still reviews; the task is never marked Verified">Continue without browser evidence</button>
                         </div>
+                    </div>
+                }
+            </div>
+        }
+    </div>;
+
+    // A review that could not be READ (the Reviewer's format, not the work): the task is Blocked with its implementation kept; only the review runs again.
+    private RenderFragment ReviewFailedPanel => @<div class="proj-frag">
+        @if (board is { } rfBoard && rfBoard.ReviewFailed is { Count: > 0 } unreadable)
+        {
+            <div class="proj-review-failed" role="alert">
+                <p><span class="alert-mark" aria-hidden="true">!</span> <b>The review could not be read</b> - the Reviewer's answer was not in the required format. The work itself was not judged: the Developer is not asked again.</p>
+                @foreach (var bad in unreadable)
+                {
+                    var badId = bad.Id;
+                    <div class="proj-review-failed-row" data-task="@badId">
+                        <p><b>@badId</b> <span class="mcp-meta">@bad.Note</span></p>
+                        <div class="form-actions"><button class="secondary rv-again" @onclick="() => ReviewAgain(badId)" disabled="@ProjectActive">Ask the Reviewer again</button></div>
                     </div>
                 }
             </div>

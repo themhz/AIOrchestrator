@@ -92,6 +92,42 @@ Console.WriteLine("3. the Reviewer's assessment: shape and IDs");
     Check(Contracts.ReadReview(Review(true, test: [Test("T1", "skipped")]), criteria, testIds).Error is { } e6 && e6.Contains("tests[0].result"), "a test result outside passed|failed|not-run is refused");
 }
 
+Console.WriteLine("3b. the Reviewer confuses a TEST id (T1) with a criterion id (AC1): the real TechStoreV2 failure");
+{
+    // "The reviewer did not answer with a valid assessment twice (problems[3].criterion: unknown criterion T1)": a rejection whose 4th problem names the failed TEST as its criterion
+    var four = new object[] { new { criterion = "AC1", file = "", problem = "no cart" }, new { criterion = "AC2", file = "src/a.ts", problem = "no totals" }, new { criterion = "", file = "", problem = "style" },
+                              new { criterion = "T1", file = "", problem = "npm test fails: 3 specs red" } };
+    var answer = Review(false, [Crit("AC1", false), Crit("AC2", false)], [Test("T1", "failed")], four, "fix the cart");
+    var (fixedReport, fixedError) = Contracts.ReadReview(answer, criteria, testIds);
+    Check(fixedError is null && fixedReport is { Approved: false } && fixedReport.Problems.Count == 4, "the exact failure is read: the problem is kept, the conclusion (rejected) is the Reviewer's: " + fixedError);
+    Check(fixedReport is not null && fixedReport.Problems[3].Criterion == "" && fixedReport.Problems[3].Problem.StartsWith("[T1] ") && fixedReport.Problems[3].Problem.Contains("3 specs red"), "a test id as the criterion becomes a general problem that still names the test: nothing is lost");
+    Check(fixedReport is not null && fixedReport.Problems[0].Criterion == "AC1" && fixedReport.Problems[1].Criterion == "AC2" && fixedReport.Tests[0].Result == "failed" && fixedReport.Criteria.All(c => !c.Met), "every other field is exactly what the Reviewer said");
+    Check(Contracts.ParseReview(answer, criteria, tests, none).Value is { Approved: false } rejected && rejected.Problems.Count == 4, "ParseReview (what the runner uses) accepts it as a rejection: the Developer then gets all four problems");
+    Check(Contracts.ReadReview(Review(false, problems: [new { criterion = "t1", file = "", problem = "x" }]), criteria, testIds).Value is { } lower && lower.Problems[0].Criterion == "" && lower.Problems[0].Problem.StartsWith("[T1] "), "t1 (lower case) is the test T1 as well");
+    // an approval can never be rescued by the correction
+    Check(Contracts.ParseReview(Review(true, problems: [new { criterion = "T1", file = "", problem = "npm test fails" }]), criteria, tests, none).Error is { } approvalError && approvalError.Contains("approval lists problems"), "an approval that lists a problem (even one filed under T1) is still not an approval");
+    Check(Contracts.ParseReview(Review(true, [Crit("AC1"), Crit("AC2")], [Test("T1", "failed")]), criteria, tests, none).Error is not null, "an approval with a failed test is still refused");
+    // formatting only: case, brackets, spaces
+    var formatted = Contracts.ReadReview(Review(true, [Crit(" ac1 "), Crit("[AC2]")], [Test("`T1`")]), criteria, testIds).Value;
+    Check(formatted is not null && formatted.Criteria.Select(c => c.Id).SequenceEqual(["AC1", "AC2"]) && formatted.Tests[0].Id == "T1", "' ac1 ', '[AC2]' and '`T1`' are read as AC1, AC2 and T1");
+    // what stays an error: an id that exists nowhere, a test reported as a criterion, ambiguity
+    Check(Contracts.ReadReview(Review(false, problems: [new { criterion = "AC9", file = "", problem = "x" }]), criteria, testIds).Error is { } e9 && e9.Contains("AC9"), "an id that is nobody's (AC9) is still refused");
+    Check(Contracts.ReadReview(Review(false, problems: [new { criterion = "T9", file = "", problem = "x" }]), criteria, testIds).Error is { } e10 && e10.Contains("T9"), "a test id the task does not have (T9) is still refused");
+    Check(Contracts.ReadReview(Review(true, [Crit("AC1"), Crit("T1")]), criteria, testIds).Error is { } e11 && e11.Contains("T1") && e11.Contains("test") && e11.Contains("AC1"), "T1 in criteria[] is refused, and the error says it is a TEST id and which criterion ids exist");
+    Check(Contracts.ReadReview(Review(false, problems: [new { criterion = "T1", file = "", problem = "x" }]), criteria, []).Error is { } e12 && e12.Contains("T1"), "when the task has no test T1, T1 is not rescued");
+    // the output schema is constrained to the task's own ids
+    var schema = JsonNode.Parse(Contracts.ReviewSchema(criteria, testIds))!;
+    string[] Enum(JsonNode? n) => [.. n!["enum"]!.AsArray().Select(x => x!.GetValue<string>())];
+    var props = schema["properties"]!;
+    Check(Enum(props["criteria"]!["items"]!["properties"]!["id"]).SequenceEqual(["AC1", "AC2"]), "the schema allows only the task's criterion ids in criteria[].id");
+    Check(Enum(props["tests"]!["items"]!["properties"]!["id"]).SequenceEqual(["T1"]), "the schema allows only the task's test ids in tests[].id");
+    Check(Enum(props["problems"]!["items"]!["properties"]!["criterion"]).SequenceEqual(["", "AC1", "AC2"]), "problems[].criterion is a criterion id or \"\" (T1 cannot be written)");
+    var noTests = JsonNode.Parse(Contracts.ReviewSchema(criteria, []))!;
+    Check(noTests["properties"]!["tests"]!["items"]!["properties"]!["id"]!["enum"] is null && noTests["required"]!.AsArray().Count == 5, "a task without tests: no empty enum (invalid), the shape is the same");
+    Check(Contracts.Schema(ContractKind.Review) == Contracts.ReviewSchema([], []) || Contracts.ReviewSchema([], []).Contains("\"criteria\""), "the generic schema is untouched");
+    Check(Contracts.Instructions(ContractKind.Review, true).Contains("AC") && Contracts.Instructions(ContractKind.Review, true).Length < 300 && !Contracts.Instructions(ContractKind.Review, true).Contains('\n'), "the enforced instruction names the difference and stays one short line");
+}
+
 Console.WriteLine("4. contradictions");
 {
     IReadOnlyList<string> C(string answer, IReadOnlyList<CommandEvidence>? seen = null) =>

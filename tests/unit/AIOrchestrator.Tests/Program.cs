@@ -362,6 +362,9 @@ Console.WriteLine("9. Agent contracts: the schema reaches codex exec and exec re
         File.WriteAllText(file!, "{}");
         Check(SchemaFiles.PathOf(ContractKind.Developer, root) == file && File.ReadAllText(file!) == Contracts.Schema(ContractKind.Developer), "a changed file is written again");
         Check(SchemaFiles.PathOf(ContractKind.FinalReview, root)!.EndsWith("finalreview-v1.json"), "one file per contract");
+        var r1 = SchemaFiles.PathOfReview(["AC1", "AC2"], ["T1"], root); var r2 = SchemaFiles.PathOfReview(["AC1"], [], root);
+        Check(r1 is not null && Path.GetFileName(r1).StartsWith("review-") && Path.GetFileName(r1).EndsWith("-v1.json") && File.ReadAllText(r1) == Contracts.ReviewSchema(["AC1", "AC2"], ["T1"]), "a task's Reviewer schema is its own file (review-<ids>-v1.json) with its ids");
+        Check(r1 != r2 && SchemaFiles.PathOfReview(["AC1", "AC2"], ["T1"], root) == r1 && SchemaFiles.PathOfReview(["AC1"], [], Path.Combine(root, "a&b")) is null, "one file per set of ids, the same set the same file, an unsafe folder no schema");
         Check(SchemaFiles.PathOf(ContractKind.Review, Path.Combine(root, "a&b")) is null && SchemaFiles.PathOf(ContractKind.Review, Path.Combine(root, "q\"x")) is null,
               "a folder whose path could not be passed safely to cmd.exe gives no schema (the flag is left out)");
         Check(SchemaFiles.DefaultRoot == Path.GetDirectoryName(TaskStore.Directory), "by default next to the app's tasks folder (not written here: a test never touches the real app data)");

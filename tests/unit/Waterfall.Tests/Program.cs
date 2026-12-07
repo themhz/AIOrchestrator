@@ -1126,6 +1126,52 @@ try
         site.Stop();
     }
 
+    Console.WriteLine("Part 4. The Reviewer's FORMAT fails (TechStoreV2: 'unknown criterion T1'): the Developer is never run again for it, the review is recoverable");
+    {
+        var withTest = PlanT(("a", "Shop page", ["works", "looks fine"], ["npm test"], "normal"));
+        int Ran4(string agent) { lock (calls) return calls.Count(c => c.Agent == agent && c.Task == "task-1"); }
+        // the exact failure: a rejection that files the failed TEST (T1) as the criterion of its 4th problem
+        string TestAsCriterion(string p) => JsonSerializer.Serialize(new
+        {
+            approved = false, criteria = new[] { new { id = "AC1", met = false, details = "" }, new { id = "AC2", met = true, details = "" } }, tests = new[] { new { id = "T1", result = "failed", details = "" } },
+            problems = new object[] { new { criterion = "AC1", file = "", problem = "no page" }, new { criterion = "", file = "", problem = "style" }, new { criterion = "AC1", file = "task-1.txt", problem = "empty" },
+                                      new { criterion = "T1", file = "", problem = "npm test fails: 3 specs red" } }, feedback = "fix the page",
+        });
+        // 1: unambiguous form error: corrected deterministically - no correction run, the rejection reaches the Developer with all four problems, the second round is approved
+        {
+            Reset(); var reviews = 0;
+            var (dir, board, _) = await Approved(Team(pm: _ => withTest, dev: p => DevJson("built"), review: p => ++reviews == 1 ? TestAsCriterion(p) : ReviewJson(p), final: _ => FinalJson(true), strict: true));
+            var r = await Run(dir);
+            var t = board.Get("task-1")!;
+            Check(r.Status == ProjectStatus.Completed && t.State == TaskState.Completed && reviews == 2, "a test id filed as a criterion costs NO second review run: the review ran twice (reject, approve), not three times: " + r.Message);
+            Check(Ran4("DevOne") == 2 && calls.Where(c => c.Agent == "DevOne" && c.Task == "task-1").Last().Prompt is var fb && fb.Contains("no page") && fb.Contains("[T1] npm test fails: 3 specs red") && fb.Contains("empty") && fb.Contains("style"),
+                  "the Developer is run once more because the Reviewer REJECTED the work, and gets all four problems (the T1 one named by its test): " + Ran4("DevOne") + " " + calls.Where(c => c.Agent == "DevOne" && c.Task == "task-1").Last().Prompt[^700..]);
+        }
+        // 2: not a form error (an id that is nobody's): twice -> the task is Blocked with the implementation kept; the Developer is not run again; the person asks the Reviewer again
+        {
+            Reset(); var reviews = 0;
+            string Bad(string p) => ReviewJson(p).Replace("\"criteria\":[", "\"criteria\":[{\"id\":\"AC9\",\"met\":true,\"details\":\"\"},");
+            var (dir, board, _) = await Approved(Team(pm: _ => withTest, dev: p => DevJson("built"), review: p => ++reviews <= 2 ? Bad(p) : ReviewJson(p), final: _ => FinalJson(true), strict: true));
+            var r = await Run(dir);
+            var t = board.Get("task-1")!;
+            var resultBefore = t.Result; var roundsBefore = t.Rounds;
+            Check(r.Status == ProjectStatus.Failed && t.State == TaskState.Blocked && TaskBoard.IsReviewFailure(t.Note) && reviews == 2 && Ran4("DevOne") == 1, "an unreadable review (after its ONE correction) blocks the task, the Developer ran once: " + r.Status + " " + t.State + " " + t.Note + " reviews=" + reviews + " dev=" + Ran4("DevOne") + " " + r.Message);
+            Check(r.Message!.Contains("ask the Reviewer again") && r.Message.Contains("Developer is not run again"), "the project says what to do: " + r.Message);
+            Check(board.ReviewFailed.Count == 1 && board.ReviewFailed[0].Id == "task-1", "the board lists the task as blocked by an unreadable review");
+            Check(board.ReviewAgain("task-1") is null && t.State == TaskState.InReview && t.Note is null && t.Result == resultBefore && t.Rounds == roundsBefore, "Ask the Reviewer again: In Review, its result, rounds and evidence untouched");
+            Check(board.ResumeProject() is null, "Continue is accepted");
+            var r2 = await Run(dir);
+            Check(r2.Status == ProjectStatus.Completed && t.State == TaskState.Completed && Ran4("DevOne") == 1 && Ran4("Reviewer") == 3, "recovered without rebuilding: the Reviewer ran once more, the Developer never again: " + r2.Status + " " + t.State + " rev=" + Ran4("Reviewer") + " dev=" + Ran4("DevOne") + " " + r2.Message);
+        }
+        // 3: the recovery is for unreadable reviews only: a task blocked for another reason, or without an implementation, is refused
+        {
+            var b = new TaskBoard("wf", null);
+            Check(b.ReviewAgain("task-9") is not null, "an unknown task is refused");
+            Check(TaskBoard.IsReviewFailure("The reviewer did not answer with a valid assessment twice (problems[3].criterion: unknown criterion T1).") && TaskBoard.IsReviewFailure("The review failed: codex exited")
+                  && !TaskBoard.IsReviewFailure("Sent back 3 time(s) by the reviewer") && !TaskBoard.IsReviewFailure(null), "the saved note of the real failure is recognised (an existing project needs no migration); other notes are not");
+        }
+    }
+
 }
 finally
 {

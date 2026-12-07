@@ -516,6 +516,14 @@ public partial class Home
         if (TrySaveBoard()) (projNotice, projNoticeIsError) = ($"Authorized for {taskId}: {ExternalActions.Name(action)}. Continue to go on.", false);
     }
 
+    // The Reviewer's answer could not be read: only the review runs again (the task is In Review as it was); Continue then goes on.
+    private void ReviewAgain(string taskId)
+    {
+        if (board is null || ProjectActive) return;
+        if (board.ReviewAgain(taskId) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = ($"{taskId} goes back to the Reviewer; the Developer is not run again. Continue to go on.", false);
+    }
+
     private IReadOnlyList<string> LiveLines() => [.. nodes.Where(n => n.Status == NodeStatus.Running).Select(n => $"{n.Agent.Name} is running ({taskPhase})")];
 
     private ProjectSnapshot Snapshot() => ProjectSnapshot.Build(board!, projMemory, projCheckpoints, running ? LiveLines() : []);

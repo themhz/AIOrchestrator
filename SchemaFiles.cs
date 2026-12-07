@@ -18,13 +18,25 @@ public static partial class SchemaFiles
 
     public static string? PathOf(ContractKind kind) => PathOf(kind, DefaultRoot);
 
-    internal static string? PathOf(ContractKind kind, string root)
+    internal static string? PathOf(ContractKind kind, string root) => Write(root, $"{kind.ToString().ToLowerInvariant()}-{Version}.json", Contracts.Schema(kind));
+
+    // The Reviewer's schema for one task: its own criterion and test ids as the only allowed values (Contracts.ReviewSchema). One file per set of ids
+    // (review-<hash>-v1.json); the sets are few (a task has a handful of criteria and tests) and the files are tiny.
+    public static string? PathOfReview(IReadOnlyList<string> criterionIds, IReadOnlyList<string> testIds) => PathOfReview(criterionIds, testIds, DefaultRoot);
+
+    internal static string? PathOfReview(IReadOnlyList<string> criterionIds, IReadOnlyList<string> testIds, string root)
+    {
+        var schema = Contracts.ReviewSchema(criterionIds, testIds);
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(schema)))[..12].ToLowerInvariant();
+        return Write(root, $"review-{hash}-{Version}.json", schema);
+    }
+
+    private static string? Write(string root, string name, string schema)
     {
         try
         {
-            var file = Path.GetFullPath(Path.Combine(root, "schemas", $"{kind.ToString().ToLowerInvariant()}-{Version}.json"));
+            var file = Path.GetFullPath(Path.Combine(root, "schemas", name));
             if (file.Length > 240 || !SafePath().IsMatch(file)) return null;
-            var schema = Contracts.Schema(kind);
             lock (gate)
             {
                 if (!File.Exists(file) || File.ReadAllText(file) != schema)
