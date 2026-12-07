@@ -31,6 +31,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     public TimeSpan MemoryRetryDelay { get; init; } = TimeSpan.FromMilliseconds(250);  // waited after the 1st failed try, twice that after the 2nd
     public Action? MemorySaved { get; set; }                                           // after every save of the memory (the page shows it again)
     public const int PromptPlanChars = 30_000;                                         // the most of the plan a prompt ever gets (the board keeps all of it)
+    public IBrowserDriver? BrowserDriver { get; set; }                                 // Browser Testing (BrowserRunner.cs; default: headless Chromium through Playwright; the tests give a fake)
     public Func<ContractKind, string?>? Schemas { get; init; }                         // where a contract's schema file is (default SchemaFiles.PathOf; see ContractStep)
 
     public WorktreeManager Manager { get; } = new(workspace, workflow);
@@ -484,8 +485,11 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                             return await End(ProjectStatus.NeedsAttention, CheckpointPause(notTaken));
                         CheckpointProblem = null;
                         var evidence = checkpointStore is null || !waterfall ? null : new TestEvidence(checkpointStore.EvidencePath(workflow, board.Workspace), workspace, board.Project.CheckpointExcludes);
+                        var browserSettings = board.Project.Browser;
+                        var browserGate = !waterfall || checkpointStore is null || browserSettings is not { Enabled: true } ? null
+                            : new BrowserGate(browserSettings, workspace, new BrowserEvidence(checkpointStore.BrowserPath(workflow, board.Workspace), checkpointStore.BrowserFolder(workflow, board.Workspace), workspace, board.Project.CheckpointExcludes), BrowserDriver ?? new PlaywrightDriver(), cb.Changed);
                         var runner = new TaskRunner(board, agents, requirements, workspace, SaveAll, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall, Contracts: true, Schemas: Schemas, Memory: memory, Checkpoint: checkpoints is null ? null : checkpoints.TakeAsync,
-                            Evidence: evidence,
+                            Evidence: evidence, Browser: browserGate,
                             BeforeTask: checkpointStore is null || !waterfall ? null : (next, token) => CheckOutsideChanges(next.Id, token),
                             Boundary: async token =>
                             {
@@ -505,6 +509,11 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         if (summary.CheckpointFailure is { } checkpointFailure) return await End(ProjectStatus.NeedsAttention, CheckpointPause(checkpointFailure));
                         if (summary.Halted is { } haltedId && board.Get(haltedId) is { } halted)
                             return await End(ProjectStatus.NeedsAttention, $"{haltedId} is Blocked: {halted.Note} Last feedback: {Cut(halted.ReviewFeedback, 600)}. Fix it on the Task Board (or move it back to Pending) and continue.");
+                        if (board.BrowserHeld is { Count: > 0 } browserHeld)
+                        {
+                            // the TEST ENVIRONMENT failed, not the application: nothing goes back to a Developer; independent tasks have gone on; the person fixes it (Project panel)
+                            return await End(ProjectStatus.NeedsAttention, Cut(string.Join(" ", browserHeld.Select(t => $"{t.Id}: {t.BrowserHold}")) + " The Developer is not asked again: retry the browser check, or continue without browser evidence (the task is then never Verified).", 900));
+                        }
                         if (board.AwaitingAcceptance is { Count: > 0 } held)
                         {
                             // Manual mode: the project waits for the person; nothing runs ahead of the acceptance

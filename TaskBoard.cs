@@ -48,6 +48,7 @@ public sealed class ProjectInfo
     public ExecutionProfile Profile { get; set; } = ExecutionProfile.Balanced;          // the token economy of the project (see ExecutionProfiles.cs)
     public int? ContextTokens { get; set; }                                            // the context budget in estimated tokens (null: the profile's; see ContextBuilder.cs)
     public int? CheckpointKeep { get; set; }                                           // how many checkpoints are kept, 5 to 100 (null: 20; see CheckpointStore.cs)
+    public BrowserSettings? Browser { get; set; }                                       // Browser Testing (Part 3; null: not set up - every existing project): see BrowserSpec.cs
     public int? StallRounds { get; set; }                                              // identical failures in a row with no progress that stop a task: 0 (off) or 2 to 5 (null: 2; see ProgressTracker.cs)
     public string? ExternalNotice { get; set; }                                        // files that changed outside the app since the last checkpoint, seen before a task started (see CheckpointRestore.cs)
     public List<string> CheckpointExcludes { get; set; } = [];                         // patterns a checkpoint never captures, in addition to the defaults (see CheckpointPolicy.cs)
@@ -135,6 +136,9 @@ public sealed class TaskItem
     public List<string> Deliverables { get; set; } = [];
     public string? Risk { get; set; }                              // low | medium | high
     public bool AwaitingAcceptance { get; set; }                   // Manual mode: the Reviewer approved it and it waits for the person's Accept (or Send back)
+    public string? BrowserHold { get; set; }                       // Browser Testing: the browser check could not run (the test ENVIRONMENT failed): why, and what to do. The task waits for the person; its Developer is not asked again
+    public bool BrowserWaived { get; set; }                        // the person accepted the task without browser evidence: it is never Verified
+    public string? BrowserNote { get; set; }                       // what the browser verified ("AC6 by BE3: 1440, 768, 390 px") or that the person waived it
     public List<string> PersonFeedback { get; set; } = [];         // the person's instructions for this task (interventions), given to the Developer and the Reviewer
     public ProgressState? Progress { get; set; }                   // the no-progress detection's memory of the last rejection (see ProgressTracker.cs)
     public DeveloperReport? Report { get; set; }                   // the Developer's latest report (its contract)
@@ -307,8 +311,11 @@ public sealed class TaskBoard
 
     // A task the person moves back to Pending starts over: a new round 0, so the evidence and test results of the earlier attempt go
     // (otherwise its observed commands would count as the new round's).
-    private static void StartOver(TaskItem task) =>
+    private static void StartOver(TaskItem task)   // (the browser decisions of the earlier attempt go with it)
+    {
         (task.Rounds, task.Note, task.Integration, task.Evidence, task.TestResults, task.ReviewApproved, task.Progress, task.AwaitingAcceptance) = (0, null, TaskIntegration.None, [], [], false, null, false);
+        (task.BrowserHold, task.BrowserWaived, task.BrowserNote) = (null, false, null);
+    }
 
     private const string ProposedByHand = "Only a project's plan proposes tasks.", AwaitsApproval = "It is part of a plan that waits for your approval in Project.";
 
@@ -402,7 +409,7 @@ public sealed class TaskBoard
         if (mode == ProjectMode.Parallel && (targetBranch is null || targetCommit is null || !BaseBranchPattern.IsMatch(targetBranch) || !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         if (mode == ProjectMode.Waterfall && (targetBranch is not null && !BaseBranchPattern.IsMatch(targetBranch) || targetCommit is not null && !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Approval = Project.Approval, Interventions = Project.Interventions, Authorizations = Project.Authorizations, Mode = mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes };
+        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Approval = Project.Approval, Interventions = Project.Interventions, Authorizations = Project.Authorizations, Mode = mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes, Browser = Project.Browser };
         (Project.ArchitectId, Project.DeveloperIds) = team;
         return null;
     }
@@ -488,7 +495,33 @@ public sealed class TaskBoard
     public void HoldForAcceptance(string id)
     {
         var t = InState(id, TaskState.InReview);
-        (t.AwaitingAcceptance, t.ReviewApproved, t.Note, t.UpdatedAt) = (true, true, null, DateTime.UtcNow);
+        (t.AwaitingAcceptance, t.ReviewApproved, t.Note, t.UpdatedAt) = (true, !t.BrowserWaived, null, DateTime.UtcNow);
+    }
+
+    // ---- Browser Testing (Part 3): the browser check could not run, for a reason that is not the application's ----
+    public IReadOnlyList<TaskItem> BrowserHeld => tasks.Where(t => t.BrowserHold is not null && t.State == TaskState.InReview).ToList();
+
+    // The task waits: it is not Rejected (its Developer would change nothing) and not Blocked (it is not at fault); only the person can fix the environment.
+    public void HoldForBrowser(string id, string why)
+    {
+        var t = InState(id, TaskState.InReview);
+        (t.BrowserHold, t.Note, t.UpdatedAt) = (Cut(why, MaxNote), null, DateTime.UtcNow);
+    }
+
+    // Retry: the browser check runs again at the next step; nothing else is asked of anyone.
+    public string? RetryBrowser(string id)
+    {
+        if (Get(id) is not { BrowserHold: not null, State: TaskState.InReview } t) return $"{id} is not waiting for a browser check.";
+        (t.BrowserHold, t.UpdatedAt) = (null, DateTime.UtcNow);
+        return null;
+    }
+
+    // The person goes on without browser evidence: the Reviewer still reviews, but the task is never Verified and says so.
+    public string? WaiveBrowser(string id)
+    {
+        if (Get(id) is not { BrowserHold: not null, State: TaskState.InReview } t) return $"{id} is not waiting for a browser check.";
+        (t.BrowserHold, t.BrowserWaived, t.BrowserNote, t.UpdatedAt) = (null, true, "browser verification was waived by the person: not verified in a browser", DateTime.UtcNow);
+        return null;
     }
 
     public IReadOnlyList<TaskItem> AwaitingAcceptance => tasks.Where(t => t.AwaitingAcceptance && t.State == TaskState.InReview).ToList();
@@ -664,7 +697,7 @@ public sealed class TaskBoard
     {
         RemoveProposed();
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Profile = Project.Profile, Approval = Project.Approval, Authorizations = Project.Authorizations, Mode = Project.Mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes };
+        Project = new ProjectInfo { Profile = Project.Profile, Approval = Project.Approval, Authorizations = Project.Authorizations, Mode = Project.Mode, ContextTokens = Project.ContextTokens, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes, Browser = Project.Browser };
         (Project.ArchitectId, Project.DeveloperIds) = team;
     }
 
@@ -706,7 +739,7 @@ public sealed class TaskBoard
     public void ApproveForIntegration(string id)
     {
         var t = InState(id, TaskState.InReview);
-        (t.Integration, t.Note, t.ReviewApproved, t.UpdatedAt) = (TaskIntegration.Approved, null, true, DateTime.UtcNow);
+        (t.Integration, t.Note, t.ReviewApproved, t.UpdatedAt) = (TaskIntegration.Approved, null, !t.BrowserWaived, DateTime.UtcNow);
     }
 
     // The merge succeeded: only now is the task Completed.
@@ -742,7 +775,7 @@ public sealed class TaskBoard
     public void Approve(string id)
     {
         var t = InState(id, TaskState.InReview);
-        (t.State, t.Note, t.ReviewApproved, t.UpdatedAt) = (TaskState.Completed, null, true, DateTime.UtcNow);
+        (t.State, t.Note, t.ReviewApproved, t.UpdatedAt) = (TaskState.Completed, null, !t.BrowserWaived, DateTime.UtcNow);   // (a task accepted without browser evidence is never Verified)
         t.CompletedAt = t.UpdatedAt;
     }
 
@@ -817,8 +850,8 @@ public sealed class TaskBoard
             var spent = tasks.Where(t => t.Cost is not null).ToDictionary(t => t.Id, t => t.Cost!);
             foreach (var t in old.tasks) if (spent.TryGetValue(t.Id, out var cost)) t.Cost = cost;
             var (now, restored) = (Project, old.Project);
-            (restored.ArchitectId, restored.DeveloperIds, restored.Profile, restored.Approval, restored.Interventions, restored.Authorizations, restored.ContextTokens, restored.CheckpointKeep, restored.StallRounds, restored.CheckpointExcludes, restored.PhaseCosts, restored.ExecutionId) =
-                (now.ArchitectId, now.DeveloperIds, now.Profile, now.Approval, now.Interventions, now.Authorizations, now.ContextTokens, now.CheckpointKeep, now.StallRounds, now.CheckpointExcludes, now.PhaseCosts, now.ExecutionId);
+            (restored.ArchitectId, restored.DeveloperIds, restored.Profile, restored.Approval, restored.Interventions, restored.Authorizations, restored.ContextTokens, restored.CheckpointKeep, restored.StallRounds, restored.CheckpointExcludes, restored.PhaseCosts, restored.ExecutionId, restored.Browser) =
+                (now.ArchitectId, now.DeveloperIds, now.Profile, now.Approval, now.Interventions, now.Authorizations, now.ContextTokens, now.CheckpointKeep, now.StallRounds, now.CheckpointExcludes, now.PhaseCosts, now.ExecutionId, now.Browser);
             restored.Status = ProjectStatus.Stopped;
             restored.Message = ExecutionStore.Clean(message);
             tasks.Clear();
@@ -935,6 +968,14 @@ public sealed class TaskBoard
         return null;
     }
 
+    // Browser Testing settings (null turns them off). Validated; the project's own state is not touched.
+    public string? SetBrowser(BrowserSettings? settings)
+    {
+        if (settings?.Validate() is { } problem) return problem;
+        Project.Browser = settings;
+        return null;
+    }
+
     public string? SetStallRounds(int? rounds)
     {
         if (rounds is { } r && r != 0 && (r < 2 || r > 5)) return "The no-progress limit is 0 (off) or 2 to 5 identical failures in a row (or empty for 2).";
@@ -1037,7 +1078,7 @@ public sealed class TaskBoard
             if (t.Dependencies.Distinct().Count() != t.Dependencies.Count) throw Bad($"{t.Id} lists a dependency twice.");
             t.PersonFeedback ??= [];
             if (t.PersonFeedback.Count > MaxPersonFeedback || t.PersonFeedback.Any(f => f is null || f.Length > 700)) throw Bad($"{t.Id} has invalid instructions.");
-            if (t.Rounds is < 0 or > 1000 || (t.ReviewFeedback?.Length ?? 0) > MaxFeedback + 20 || (t.Result?.Length ?? 0) > MaxResult + 20 || (t.Note?.Length ?? 0) > MaxNote + 20)
+            if (t.Rounds is < 0 or > 1000 || (t.ReviewFeedback?.Length ?? 0) > MaxFeedback + 20 || (t.Result?.Length ?? 0) > MaxResult + 20 || (t.Note?.Length ?? 0) > MaxNote + 20 || (t.BrowserHold?.Length ?? 0) > MaxNote + 20 || (t.BrowserNote?.Length ?? 0) > 600)
                 throw Bad($"{t.Id} has invalid work data.");
             if (!Enum.IsDefined(t.Integration) || (t.Worktree is not null && !GoodPath(t.Worktree)) || (t.Branch is not null && !TaskBranchPattern.IsMatch(t.Branch)) || (t.IntegratedCommit is not null && !CommitPattern.IsMatch(t.IntegratedCommit)))
                 throw Bad($"{t.Id} has invalid worktree data.");
@@ -1085,6 +1126,7 @@ public sealed class TaskBoard
         }
         if (project.CheckpointKeep is { } keep && (keep < CheckpointStore.MinKeep || keep > CheckpointStore.MaxKeep)) throw Bad("the number of checkpoints kept is invalid.");
         if (project.StallRounds is { } stall && stall != 0 && (stall < 2 || stall > 5)) throw Bad("the no-progress limit is invalid.");
+        if (project.Browser is { } browser && browser.Validate() is { } browserProblem) throw Bad("the browser testing settings are invalid: " + browserProblem);
         if (CheckpointPolicy.ValidateUser(project.CheckpointExcludes) is not null) throw Bad("the checkpoint exclude patterns are invalid.");
         if (project.ContextTokens is { } budget && (budget < ContextBudget.MinTokens || budget > ContextBudget.MaxTokens)) throw Bad("the project's context budget is invalid.");
         if (!Enum.IsDefined(project.Profile) || project.PhaseCosts.Count > ProjectPhaseNames.Length || project.PhaseCosts.Any(kv => !ProjectPhaseNames.Contains(kv.Key) || kv.Value is null || !kv.Value.Valid))
