@@ -70,7 +70,100 @@ Check(BrowserSpecFiles.Find(Fresh("empty"), "task-3").Count == 0, "no folder: no
 File.WriteAllText(Path.Combine(ws, ".aio", "browser", "task-5.json"), new string('x', 100_001));
 Check(BrowserSpec.Parse(BrowserSpecFiles.Find(ws, "task-5").Single().Json, settings).Spec is null, "an oversized file is refused when parsed");
 
+
+Console.WriteLine("Runner: the app under test, infrastructure vs defect");
+var listener = new System.Net.HttpListener();
+var port = 18000 + Random.Shared.Next(1000);
+var alive = new BrowserSettings { Enabled = true, BaseUrl = $"http://127.0.0.1:{port}", TimeoutSeconds = 30 };
+Check(alive.Validate() is null, "test settings valid");
+var specOk = BrowserSpec.Parse(Spec("""{"op":"goto","url":"/"}"""), alive).Spec!;
+var fakeCalls = 0;
+var passing = new FakeDriver(_ => { fakeCalls++; return new BrowserRunResult(BrowserOutcome.Passed, [new ViewportResult(1440, [], 1, 1)], [], null, null, 5); });
+var down = await BrowserRunner.RunAsync(specOk, alive, ws, passing, null, CancellationToken.None);
+Check(down.Outcome == BrowserOutcome.Infrastructure && down.Infra == InfraKind.TargetUnreachable && fakeCalls == 0, "nothing answers and no start command: TargetUnreachable, the browser is not even started");
+Check(down.Fix is not null && down.InfraDetail!.Contains("start command"), "and the person is told what to do");
+var exits = new BrowserSettings { Enabled = true, BaseUrl = alive.BaseUrl, StartCommand = "exit 3", TimeoutSeconds = 20 };
+Check(exits.Validate() is null, "start command valid");
+var exited = await BrowserRunner.RunAsync(specOk, exits, ws, passing, null, CancellationToken.None);
+Check(exited.Infra == InfraKind.TargetUnreachable && exited.InfraDetail!.Contains("exit code 3"), "a start command that ends early: TargetUnreachable with its exit code");
+listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+listener.Start();
+_ = Task.Run(async () => { while (listener.IsListening) { try { var c = await listener.GetContextAsync(); c.Response.StatusCode = 200; var b = System.Text.Encoding.UTF8.GetBytes("<html><body>ok</body></html>"); await c.Response.OutputStream.WriteAsync(b); c.Response.Close(); } catch (Exception) { } } });
+var up = await BrowserRunner.RunAsync(specOk, alive, ws, passing, null, CancellationToken.None);
+Check(up.Outcome == BrowserOutcome.Passed && fakeCalls == 1, "an app that answers: the driver runs and its result is returned");
+var throwing = await BrowserRunner.RunAsync(specOk, alive, ws, new FakeDriver(_ => throw new InvalidOperationException("driver exploded")), null, CancellationToken.None);
+Check(throwing.Outcome == BrowserOutcome.Infrastructure && throwing.Infra == InfraKind.LaunchFailed, "a driver that throws is an infrastructure failure, never a pass or a defect");
+var cts = new CancellationTokenSource(); cts.Cancel();
+Check(await ThrowsCancel(() => BrowserRunner.RunAsync(specOk, alive, ws, passing, null, cts.Token)), "cancellation propagates");
+static async Task<bool> ThrowsCancel(Func<Task> f) { try { await f(); return false; } catch (OperationCanceledException) { return true; } }
+var noBrowser = await new PlaywrightDriver(() => BrowserInstallState.Missing).RunAsync(specOk, alive, null, CancellationToken.None);
+Check(noBrowser.Outcome == BrowserOutcome.Infrastructure && noBrowser.Infra == InfraKind.NotInstalled && noBrowser.Viewports.Count == 0 && noBrowser.Fix!.Contains("Install browser"), "Chromium missing: NotInstalled, no viewport results, the fix names the button");
+Check(new ViewportResult(390, [new BrowserFinding("overflow", "x")], 1, 1).Passed == false && new ViewportResult(390, [], 1, 2).Passed == false && new ViewportResult(390, [], 2, 2).Passed, "a viewport passes only with no finding and every step done");
+Check(BrowserRunResult.Infrastructure(InfraKind.NotInstalled, "token=abc123secretvalue").InfraDetail!.Contains("abc123secretvalue") == false, "infrastructure details are redacted");
+
+Console.WriteLine("Real Chromium");
+if (Environment.GetEnvironmentVariable("AIO_TEST_INSTALL") == "1" && BrowserInstall.Status() != BrowserInstallState.Installed)
+{
+    var why = await BrowserInstall.InstallAsync();
+    Check(why is null && BrowserInstall.Status() == BrowserInstallState.Installed, "Install browser: Chromium is installed into " + BrowserInstall.Folder + (why is null ? "" : " - " + why));
+}
+if (BrowserInstall.Status() != BrowserInstallState.Installed) Console.WriteLine("  SKIPPED (Chromium is not installed in " + BrowserInstall.Folder + "; press Install browser in the app, or set AIO_TEST_INSTALL=1 to install it here)");
+else
+{
+    var page = """
+    <html><head><title>t</title><meta name="viewport" content="width=device-width"></head><body>
+    <nav><a href="/a">Home</a> <a href="/b"><span></span></a></nav>
+    <h1 id="h">Products</h1>
+    <div class="card">1</div><div class="card">2</div><div class="card">3</div>
+    <div id="wide" style="width:900px;height:20px;background:#ccc"></div>
+    <img src="/missing.png" width="20" height="20">
+    <script>console.error("boom from page");</script>
+    <a id="out" href="https://evil.example/x">out</a>
+    <script>fetch("https://evil.example/data").catch(()=>{});</script>
+    </body></html>
+    """;
+    var clean = "<html><body><nav><a href='/'>Home</a></nav><h1>Hello</h1><ul><li class='card'>a</li><li class='card'>b</li></ul><input id='q'><p id='out'></p><script>document.getElementById('q').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('out').textContent='searched '+e.target.value})</script></body></html>";
+    var site = new System.Net.HttpListener(); var sp = 19000 + Random.Shared.Next(900); site.Prefixes.Add($"http://127.0.0.1:{sp}/"); site.Start();
+    _ = Task.Run(async () => { while (site.IsListening) { try { var c = await site.GetContextAsync(); var path = c.Request.Url!.AbsolutePath; var body = path == "/missing.png" ? null : System.Text.Encoding.UTF8.GetBytes(path == "/bad" ? page : clean); c.Response.StatusCode = body is null ? 404 : 200; c.Response.ContentType = "text/html"; if (body is not null) await c.Response.OutputStream.WriteAsync(body); c.Response.Close(); } catch (Exception) { } } });
+    var rs = new BrowserSettings { Enabled = true, BaseUrl = $"http://127.0.0.1:{sp}", TimeoutSeconds = 60 };
+    rs.Validate();
+    var driver = new PlaywrightDriver();
+    var steps = new List<string>();
+    var good = BrowserSpec.Parse(Spec("""{"op":"goto","url":"/"},{"op":"expect","kind":"text","selector":"h1","value":"Hello"},{"op":"expect","kind":"count","selector":".card","count":2},{"op":"fill","selector":"#q","value":"lamp"},{"op":"press","selector":"#q","value":"Enter"},{"op":"expect","kind":"text","selector":"#out","value":"searched lamp"},{"op":"screenshot","name":"home"}""", ""","viewports":[1440,768,390]"""), rs).Spec!;
+    var r1 = await BrowserRunner.RunAsync(good, rs, ws, driver, p => steps.Add($"{p.Width}:{p.Step}"), CancellationToken.None);
+    Check(r1.Outcome == BrowserOutcome.Passed && r1.Viewports.Count == 3 && r1.Viewports.All(v => v.Passed), "a healthy page passes at 1440, 768 and 390: " + string.Join("; ", r1.Viewports.SelectMany(v => v.Findings).Select(f => f.Text)));
+    Check(r1.Shots.Count == 3 && r1.Shots.All(s => s.Png.Length > 100 && s.Png[1] == (byte)'P') && steps.Count >= 21, "three screenshots (PNG) and live progress for every step");
+    var badSpec = BrowserSpec.Parse(Spec("""{"op":"goto","url":"/bad"},{"op":"expect","kind":"count","selector":".card","count":3},{"op":"screenshot","name":"bad"}""", ""","viewports":[390]"""), rs).Spec!;
+    var r2 = await BrowserRunner.RunAsync(badSpec, rs, ws, driver, null, CancellationToken.None);
+    var kinds = r2.Viewports.SelectMany(v => v.Findings).Select(f => f.Kind).ToHashSet();
+    Check(r2.Outcome == BrowserOutcome.Failed, "a defective page is Failed (an application defect), not Infrastructure");
+    Check(kinds.Contains("overflow") && kinds.Contains("image") && kinds.Contains("console") && kinds.Contains("nav") && kinds.Contains("request"), "it reports overflow, a broken image, a console error, a nameless nav link and a failed request: " + string.Join(",", kinds));
+    Check(kinds.Contains("violation") || r2.Viewports.SelectMany(v => v.Findings).Any(f => f.Text.Contains("evil.example")), "the request to the unauthorized address was blocked and reported");
+    var missingEl = BrowserSpec.Parse(Spec("""{"op":"goto","url":"/"},{"op":"click","selector":"#nope"},{"op":"screenshot","name":"never"}""", ""","viewports":[1440]"""), rs).Spec!;
+    var r3 = await BrowserRunner.RunAsync(missingEl, rs, ws, driver, null, CancellationToken.None);
+    Check(r3.Outcome == BrowserOutcome.Failed && r3.Viewports[0].StepsDone == 1 && r3.Viewports[0].Findings.Any(f => f.Kind == "step") && r3.Shots.Count == 0, "a step that does not hold fails the run and stops that viewport (a missing element is an application finding)");
+    site.Stop();
+    var gone = await BrowserRunner.RunAsync(good, new BrowserSettings { Enabled = true, BaseUrl = $"http://127.0.0.1:{sp}", TimeoutSeconds = 30 }, ws, driver, null, CancellationToken.None);
+    Check(gone.Outcome == BrowserOutcome.Infrastructure && gone.Infra == InfraKind.TargetUnreachable, "the app goes away: TargetUnreachable, not a defect");
+    var timeoutSettings = new BrowserSettings { Enabled = true, BaseUrl = $"http://127.0.0.1:{port}", TimeoutSeconds = 10 };
+    var slow = new System.Net.HttpListener(); var slowPort = 20000 + Random.Shared.Next(900); slow.Prefixes.Add($"http://127.0.0.1:{slowPort}/"); slow.Start();
+    _ = Task.Run(async () => { while (slow.IsListening) { try { var c = await slow.GetContextAsync(); _ = Task.Run(async () => { await Task.Delay(30000); try { c.Response.Close(); } catch (Exception) { } }); } catch (Exception) { } } });
+    var ts = new BrowserSettings { Enabled = true, BaseUrl = $"http://127.0.0.1:{slowPort}", ReadyPath = "/", TimeoutSeconds = 10, StartCommand = null };
+    ts.Validate();
+    var slowSpec = BrowserSpec.Parse(Spec("""{"op":"goto","url":"/"}"""), ts).Spec!;
+    var r4 = await driver.RunAsync(slowSpec, ts, null, CancellationToken.None);   // (the readiness check is the runner's: here the driver itself meets a server that never answers)
+    Check(r4.Outcome == BrowserOutcome.Infrastructure && r4.Infra is InfraKind.BrowserTimeout or InfraKind.TargetUnreachable, "a server that never answers ends within the time limit as an infrastructure failure: " + r4.Infra);
+    slow.Stop();
+    await Task.Delay(500);
+    Check(!System.Diagnostics.Process.GetProcessesByName("chrome-headless-shell").Any(p => { try { return p.StartTime > DateTime.Now.AddMinutes(-2); } catch (Exception) { return false; } }), "no headless browser process is left behind");
+}
+listener.Stop();
 //@@APPEND@@
 try { Directory.Delete(temp, true); } catch (IOException) { }
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
+
+sealed class FakeDriver(Func<BrowserSpec, BrowserRunResult> run) : IBrowserDriver
+{
+    public Task<BrowserRunResult> RunAsync(BrowserSpec spec, BrowserSettings settings, Action<BrowserProgress>? progress, CancellationToken ct) => Task.FromResult(run(spec));
+}
