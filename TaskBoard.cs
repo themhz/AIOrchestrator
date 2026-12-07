@@ -481,7 +481,7 @@ public sealed class TaskBoard
 
     // ---- Phase 5: approval modes, acceptance of tasks (Manual), interventions and authorizations (see Approval.cs) ----
 
-    public const int MaxInterventions = 200, MaxInterventionText = 2000, MaxPersonFeedback = 5;
+    public const int MaxInterventions = 200, MaxInterventionText = 2000, MaxPersonFeedback = 5, MaxPersonFeedbackText = MaxInterventionText + 100;
 
     // The mode can be switched at any time (also while the project runs): every gate reads it when it is reached.
     public string? SetApproval(ApprovalMode mode)
@@ -562,7 +562,7 @@ public sealed class TaskBoard
         var clean = ExecutionStore.Clean(text?.Trim());
         if (string.IsNullOrEmpty(clean)) return "Say what the task should do differently.";
         if (t.PersonFeedback.Count >= MaxPersonFeedback) return $"{id} already has {MaxPersonFeedback} instructions from you: edit the task instead.";
-        t.PersonFeedback.Add(Cut(clean, 600)!);
+        t.PersonFeedback.Add(Cut(clean, MaxPersonFeedbackText)!);   // (a whole bug report fits: it is never cut)
         t.UpdatedAt = DateTime.UtcNow;
         return null;
     }
@@ -630,12 +630,14 @@ public sealed class TaskBoard
         }
     }
 
-    // A Completed project is reopened for the corrective work of an approved change: it stops at the Execution phase (Continue runs the tasks) and returns to Completed by itself.
+    // A project that is Completed, or at its final review (rejected or interrupted), goes back to Execution for the corrective work of an approved change: it stops there (Continue runs
+    // the tasks, and the final review comes after them). The findings of a rejected final review are kept: they stand until a final review approves.
     public void ReopenForChange(string changeId)
     {
-        if (Project.Status != ProjectStatus.Completed) return;
-        (Project.Status, Project.Phase, Project.CompletedAt, Project.FinalRounds, Project.FinalFeedback, Project.Message) =
-            (ProjectStatus.Stopped, ProjectPhase.Execution, null, 0, null, $"{changeId} was approved: its corrective work is ready. Continue runs it.");
+        var completed = Project.Status == ProjectStatus.Completed;
+        if (!completed && Project.Phase != ProjectPhase.FinalReview) return;
+        if (completed) (Project.CompletedAt, Project.FinalRounds, Project.FinalFeedback) = (null, 0, null);
+        (Project.Status, Project.Phase, Project.Message) = (ProjectStatus.Stopped, ProjectPhase.Execution, $"{changeId} was approved: its corrective work is ready. Continue runs it.");
     }
 
     public IReadOnlyList<Intervention> QueuedInterventions { get { lock (Project.ExtrasGate) return [.. Project.InterventionList.Where(i => i.Status == InterventionStatus.Queued)]; } }
@@ -1093,7 +1095,7 @@ public sealed class TaskBoard
             if (shape is not null) throw Bad($"{t.Id}: {shape}");
             if (t.Dependencies.Distinct().Count() != t.Dependencies.Count) throw Bad($"{t.Id} lists a dependency twice.");
             t.PersonFeedback ??= [];
-            if (t.PersonFeedback.Count > MaxPersonFeedback || t.PersonFeedback.Any(f => f is null || f.Length > 700)) throw Bad($"{t.Id} has invalid instructions.");
+            if (t.PersonFeedback.Count > MaxPersonFeedback || t.PersonFeedback.Any(f => f is null || f.Length > MaxPersonFeedbackText + 100)) throw Bad($"{t.Id} has invalid instructions.");
             if (t.Rounds is < 0 or > 1000 || (t.ReviewFeedback?.Length ?? 0) > MaxFeedback + 20 || (t.Result?.Length ?? 0) > MaxResult + 20 || (t.Note?.Length ?? 0) > MaxNote + 20 || (t.BrowserHold?.Length ?? 0) > MaxNote + 20 || (t.BrowserNote?.Length ?? 0) > 600)
                 throw Bad($"{t.Id} has invalid work data.");
             if (!Enum.IsDefined(t.Integration) || (t.Worktree is not null && !GoodPath(t.Worktree)) || (t.Branch is not null && !TaskBranchPattern.IsMatch(t.Branch)) || (t.IntegratedCommit is not null && !CommitPattern.IsMatch(t.IntegratedCommit)))

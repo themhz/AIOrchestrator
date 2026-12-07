@@ -301,6 +301,34 @@ Console.WriteLine("7. the queue, security and storage");
     Check(cb.Project.Changes.Count <= ChangeFlow.MaxChanges && cb.Project.Changes.Last().Id == "CH130", "the list is bounded (the oldest finished ones go), ids keep counting");
 }
 
+Console.WriteLine("8. the report is never cut; a decision taken before the fix does not hide what the fix changed; a rejected final review is still owed");
+{
+    var (b, m, _) = Finished();
+    var long8 = "cart bug (R2). " + string.Join(" ", Enumerable.Range(1, 120).Select(i => "detail" + i)) + " LAST-WORD";
+    b.Get("task-4")!.State = TaskState.Pending;
+    var (c, _) = ChangeFlow.Analyse(b, m, null, Report(long8 + " also R4", kind: ChangeKind.Bug));
+    var fix = b.Get(c!.Corrective[0])!;
+    Check(long8.Length > 900 && fix.Description.Contains(long8) && fix.AcceptanceCriteria.All(x => x.Length <= TaskBoard.MaxCriterion && !x.EndsWith('…')) && fix.AcceptanceCriteria[0].Contains("in full in the description"), "a long report without a list: whole in the description, and no criterion holds a cut copy");
+    Check(b.Get("task-4")!.PersonFeedback.Single().EndsWith("LAST-WORD also R4") && TaskBoard.Parse(b.ToJson(), "wf", b.Workspace).Get("task-4")!.PersonFeedback.Single() == b.Get("task-4")!.PersonFeedback.Single(), "an unfinished task it concerns gets the whole report too (and it survives a reload)");
+
+    var (b2, m2, _) = Finished();
+    var (c2, _) = ChangeFlow.Analyse(b2, m2, null, Report("cart bug (R2)"));
+    ChangeFlow.Approve(b2, m2, null, c2!.Id, "you");
+    Check(ChangeFlow.SetAtRisk(b2, c2.Id, "task-3", true) is null && !c2.Established, "choosing Re-check before the fix runs does not mark the fix as already observed");
+    var f2 = b2.Get(c2.Corrective[0])!;
+    (f2.State, f2.ReviewApproved, f2.Report) = (TaskState.Completed, true, new DeveloperReport("done", "x", ["db/migrations/002.sql"], [], [], [], [], ""));
+    b2.Project.Status = ProjectStatus.Running;
+    ChangeFlow.Establish(b2);
+    Check(c2.Observed.SequenceEqual(["db/migrations/002.sql"]) && c2.Significant && c2.Rechecks.Count == 1, "so its real effect is still seen (a database change: significant), and the re-check is made once");
+
+    var (b3, m3, _) = Finished();
+    (b3.Project.Status, b3.Project.Phase, b3.Project.FinalFeedback, b3.Project.CompletedAt) = (ProjectStatus.NeedsAttention, ProjectPhase.FinalReview, "- R2: wrong total", null);
+    var (c3, _) = ChangeFlow.Analyse(b3, m3, null, Report("cart bug (R2)"));
+    ChangeFlow.Approve(b3, m3, null, c3!.Id, "you");
+    Check(b3.Project is { Phase: ProjectPhase.Execution, Status: ProjectStatus.Stopped, FinalFeedback: "- R2: wrong total" } && c3.FinalReview && ChangeFlow.NeedsFinalReview(b3) && ChangeFlow.PendingBeforeFinalReview(b3),
+          "approved after a rejected final review: back to Execution, the review is owed, and it cannot run while the fix is open");
+}
+
 bool ThrowsInvalid(Action a) { try { a(); return false; } catch (InvalidDataException) { return true; } }
 
 try { CheckpointStore.DeleteFolder(temp); } catch { }

@@ -455,6 +455,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 }
                 case ProjectPhase.Execution:
                 {
+                    if (ChangeFlow.CompleteReports(board) > 0) await Save();
                     if (board.Tasks.Any(t => t.State != TaskState.Completed))
                     {
                         var waterfall = board.EffectiveMode == ProjectMode.Waterfall;
@@ -552,6 +553,14 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         }
                     }
                     p.Phase = ProjectPhase.FinalReview;
+                    await Save();
+                    break;
+                }
+                case ProjectPhase.FinalReview when ChangeFlow.PendingBeforeFinalReview(board):
+                {
+                    // the final review is never run (or paid for) ahead of open work or verification: back to Execution, which does it and returns here
+                    ChangeFlow.OweFinalReview(board);
+                    p.Phase = ProjectPhase.Execution;
                     await Save();
                     break;
                 }
