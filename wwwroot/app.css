@@ -647,3 +647,14 @@ button:focus-visible, .dash-panel [tabindex]:focus-visible { outline: 2px solid 
   .dash-head { padding: 10px 12px; } .dash-body { padding: 10px 12px 14px; } .dash-strip-cost { margin-left: 0; }
 }
 @media (prefers-reduced-motion: reduce) { .dash-panel, .dash-seg path, .dash-dot, .dash-progress-verified, .dash-progress-done, .dash-bar-fill { animation: none !important; transition: none !important; } }
+
+/* alerts: the "!" in front of the reason a project stopped or is blocked; the notification settings */
+.alert-mark { display: inline-flex; align-items: center; justify-content: center; width: 1.25em; height: 1.25em; margin-right: 6px; border-radius: 50%; background: #d23c36; color: #fff; font-weight: 800; font-size: .85em; line-height: 1; vertical-align: middle; }
+.dash-strip-message.is-alert, .proj-message { overflow-wrap: anywhere; }
+.dash-strip-message.is-alert { color: #ffb4ae; }
+.alerts-panel { width: 460px; max-width: 94vw; }
+.alerts-panel label { display: block; margin: 10px 0 4px; font-size: .8rem; color: #9aa4b2; }
+.alerts-panel label.alerts-row { display: flex; align-items: center; gap: 8px; font-size: .9rem; color: #e4e6ea; }
+.alerts-panel input[type="checkbox"] { width: auto; }
+.alerts-panel .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.alerts-panel .form-actions button { margin: 0; }

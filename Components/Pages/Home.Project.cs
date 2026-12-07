@@ -301,8 +301,10 @@ public partial class Home
             {
                 (board.Project.Status, board.Project.Message) = (ProjectStatus.Failed, ex.Message); // never left "Running" when nothing runs
                 TaskStore.Save(board);
+                RaiseProjectAlert(ProjectStatus.Failed, ex.Message);
                 throw;
             }
+            RaiseProjectAlert(board?.Project.Status ?? result.Status, board?.Project.Message ?? result.Message);   // what the Director left on the board (it may have ended Completed -> NeedsAttention)
             var report = new List<string> { $"Project {result.Status}." + (result.Message is null ? "" : " " + result.Message) };
             if (director.MemoryProblem is { } memoryProblem) report.Add(memoryProblem);   // the work went on; the memory catches up at the next save or run
             return new ExecutionOutcome(report, result.Status is ProjectStatus.Failed or ProjectStatus.NeedsAttention ? result.Message : null);

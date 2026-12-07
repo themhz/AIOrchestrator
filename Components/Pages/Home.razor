@@ -39,6 +39,7 @@
         <button class="secondary mem-open" @onclick="ToggleMemory" @onclick:stopPropagation>Shared Memory</button>
         <button class="secondary hist-open" @onclick="OpenHistory" @onclick:stopPropagation>Execution History</button>
         <button class="secondary lim-open" @onclick="OpenLimits" @onclick:stopPropagation>Usage Limits</button>
+        <button class="secondary alerts-open" @onclick="OpenAlerts" @onclick:stopPropagation title="Windows and phone notifications when a project stops or is blocked">Notifications</button>
         <button class="secondary" @onclick="OpenMcp" @onclick:stopPropagation>MCP Servers</button>
         <button class="secondary" @onclick="AddIf" @onclick:stopPropagation disabled="@running">+ Add IF</button>
         <button class="secondary" @onclick="AddLoop" @onclick:stopPropagation disabled="@(running || loopSlot is not null)"
@@ -700,7 +701,7 @@
                 {
                     <p class="mcp-meta proj-hint">@blocker</p>
                 }
-                <p class="proj-status">Status: <b class="proj-status-text proj-status-@pj.Status.ToString().ToLowerInvariant()">@StatusLabel(pj.Status)</b>@if (pj.Status != ProjectStatus.Idle) { <span class="mcp-meta"> · phase: @pj.Phase</span> }@if (pj.Message is not null) { <span class="mcp-meta proj-message"> — @pj.Message</span> }</p>
+                <p class="proj-status">Status: <b class="proj-status-text proj-status-@pj.Status.ToString().ToLowerInvariant()">@StatusLabel(pj.Status)</b>@if (pj.Status != ProjectStatus.Idle) { <span class="mcp-meta"> · phase: @pj.Phase</span> }@if (pj.Message is not null) { <span class="mcp-meta proj-message">@if (NeedsPerson(pj.Status)) { <span class="alert-mark" aria-hidden="true">!</span> } — @pj.Message</span> }</p>
                 <ol class="proj-phases">
                     @foreach (var (phase, label) in ProjectPhases)
                     {
@@ -980,6 +981,8 @@
             </header>
             <div class="dash-body">
                 <DashStrip Model="dm" />
+                @if (BudgetPauseText is { } pausedFor) { <p class="dash-strip-message is-alert dash-paused"><span class="alert-mark" aria-hidden="true">!</span> @pausedFor</p> }
+                @if (alertLastProblem is not null) { <p class="hint dash-alert-problem">@alertLastProblem</p> }
                 @if (projNotice is not null) { <p class="@(projNoticeIsError ? "hint" : "mcp-meta") dash-notice">@projNotice</p> }
                 @if (dblocker is not null && !running) { <p class="mcp-meta dash-blocker">@dblocker</p> }
                 @if (dm.Agents.Count > 0)
@@ -1253,6 +1256,30 @@
                 </div>
                 <p class="mcp-meta wf-folder">Stored in @TaskStore.Directory (not in the workspace). Nothing is assigned or run automatically.</p>
             }
+        </div>
+    }
+
+    @if (alertsOpen)
+    {
+        @* Notifications: a Windows toast and an optional phone message (ntfy) when a project stops, is blocked or fails. The ntfy topic is the only thing that leaves this computer, and only when it is set. *@
+        <div class="backdrop" @onclick="CloseAlerts" @onclick:stopPropagation></div>
+        <div class="form-panel alerts-panel" @onclick:stopPropagation>
+            <h2>Notifications</h2>
+            <p class="mcp-meta">Sent when a project fails, is blocked, needs your attention or approval, or pauses because of the budget. Never for a project that completes or that you stop yourself.</p>
+            <label class="alerts-row"><input type="checkbox" class="alerts-windows" @bind="alertEdit.Windows" /> Windows notification</label>
+            <label for="alerts-topic">Phone (ntfy) topic - empty: no phone notification</label>
+            <input id="alerts-topic" class="alerts-topic" @bind="alertEdit.NtfyTopic" @bind:event="oninput" autocomplete="off" spellcheck="false" placeholder="e.g. aiorch-3f9c1a7d52b04e68a1c9" />
+            <label for="alerts-server">ntfy server</label>
+            <input id="alerts-server" class="alerts-server" @bind="alertEdit.NtfyServer" autocomplete="off" spellcheck="false" />
+            <p class="mcp-meta">On your phone: install the free ntfy app and subscribe to the same topic. The reason text (secrets removed) is sent to the server; the topic works like a password, so keep it long and private.</p>
+            @if (alertError is not null) { <p class="hint alerts-error">@alertError</p> }
+            @if (alertNotice is not null) { <p class="mcp-meta alerts-notice">@alertNotice</p> }
+            <div class="form-actions">
+                <button class="alerts-save" @onclick="SaveAlerts">Save</button>
+                <button class="secondary alerts-test" @onclick="TestAlerts" disabled="@alertBusy">Send a test</button>
+                <button class="secondary alerts-newtopic" @onclick="NewAlertTopic">New random topic</button>
+                <button class="secondary alerts-close" @onclick="CloseAlerts">Close</button>
+            </div>
         </div>
     }
 

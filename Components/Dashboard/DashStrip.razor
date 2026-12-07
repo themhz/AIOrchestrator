@@ -18,10 +18,12 @@
         }
         <span class="dash-strip-item dash-strip-cost" title="Estimated from what Codex reported; nothing here calls an agent.">≈ @DashFormat.Credits(Model.Cost.TotalCredits) credits (≈ $@DashFormat.Usd(Model.Cost.TotalCredits))@(Model.Cost.Unpriced > 0 ? " · " + Model.Cost.Unpriced + " run(s) unpriced" : "")</span>
     </div>
-    @if (Model.Message is not null && Model.Status is not ProjectStatus.Completed) { <p class="dash-strip-message">@Model.Message</p> }
+    @if (Model.Message is not null && Model.Status is not ProjectStatus.Completed) { <p class="@MessageClass">@if (Alerting) { <span class="alert-mark" aria-hidden="true">!</span> } @Model.Message</p> }
 </div>
 
 @code {
     [Parameter, EditorRequired] public DashboardModel Model { get; set; } = null!;
+    private bool Alerting => Model.Status is ProjectStatus.Failed or ProjectStatus.NeedsAttention or ProjectStatus.AwaitingApproval;
+    private string MessageClass => Alerting ? "dash-strip-message is-alert" : "dash-strip-message";
     private int Pct(int n) => Model.Total == 0 || n <= 0 ? 0 : Math.Min(100, n * 100 / Model.Total);
 }
