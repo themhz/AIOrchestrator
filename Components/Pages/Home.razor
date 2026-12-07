@@ -833,14 +833,14 @@
                             <tr class="proj-cost-total"><td><b>Project</b></td><td>@pj.PhaseCosts.Values.Sum(c => c.Runs)</td><td>@Tokens(pj.PhaseCosts.Values.Sum(c => c.Input))</td><td>@Tokens(pj.PhaseCosts.Values.Sum(c => c.Cached))</td><td>@Tokens(pj.PhaseCosts.Values.Sum(c => c.Output))</td><td><b>@Credits2(pj.PhaseCosts.Values.Sum(c => c.Credits))</b></td><td>$@Usd2(pj.PhaseCosts.Values.Sum(c => c.Credits))</td></tr>
                         </tbody>
                     </table>
-                    @if (board.Tasks.Any(t => t.Cost is { Runs: > 0 }))
+                    @if (board.SpentTasks.Any(t => t.Cost is { Runs: > 0 }))
                     {
                         <table class="proj-task-costs">
                             <thead><tr><th>Task</th><th>Complexity</th><th>Runs</th><th>Input</th><th>Output</th><th>≈ Credits</th></tr></thead>
                             <tbody>
-                                @foreach (var t in board.Tasks.Where(t => t.Cost is { Runs: > 0 }))
+                                @foreach (var t in board.SpentTasks.Where(t => t.Cost is { Runs: > 0 }))
                                 {
-                                    <tr class="proj-task-cost" data-task="@t.Id"><td>@t.Id @t.Title@(t.ReviewDeferred ? " (final review)" : "")</td><td>@t.Complexity.ToString().ToLowerInvariant()</td><td>@t.Cost!.Runs</td><td>@Tokens(t.Cost.Input)</td><td>@Tokens(t.Cost.Output)</td><td>@Credits2(t.Cost.Credits)</td></tr>
+                                    <tr class="proj-task-cost" data-task="@t.Id"><td>@t.Id @t.Title@(t.ReviewDeferred ? " (final review)" : "")@(board.Get(t.Id) is null ? " (cancelled)" : "")</td><td>@t.Complexity.ToString().ToLowerInvariant()</td><td>@t.Cost!.Runs</td><td>@Tokens(t.Cost.Input)</td><td>@Tokens(t.Cost.Output)</td><td>@Credits2(t.Cost.Credits)</td></tr>
                                 }
                             </tbody>
                         </table>
@@ -2237,18 +2237,27 @@
                 {
                     <details class="proj-changes" open>
                         <summary>Bug reports and change requests — impact first, then only what is affected is re-opened and re-tested</summary>
-                        @foreach (var c in pj.Changes.TakeLast(6).Reverse())
+                        @* the latest ones, and every older one that still has an effect (it must stay reachable) *@
+                        @foreach (var c in pj.Changes.Where((x, i) => i >= pj.Changes.Count - 6 || ChangeFlow.InEffect(board, x)).Reverse())
                         {
                             var cid = c.Id;
                             <div class="proj-change" data-id="@c.Id" data-status="@c.Status">
                                 <div><b>@c.Id</b> @(c.Kind == ChangeKind.Bug ? "Bug" : "Change") — <span class="proj-change-status">@c.Status</span>: @c.Text</div>
                                 @if (c.Note is not null) { <div class="hint proj-change-note">@c.Note</div> }
-                                @if (c.Direct.Count > 0)
+                                @if (ChangeFlow.IdenticalTo(board, c) is { } twin)
+                                {
+                                    <div class="proj-change-duplicate" data-twin="@twin.Id">Identical to @twin.Id@(twin.Corrective.Count > 0 ? $" ({string.Join(", ", twin.Corrective.Select(x => board.Get(x) is { } tt ? $"{x} {TaskBoard.StateLabel(tt.State)}" : x))})" : ""): keep one and @(c.Status is ChangeStatus.NeedsPerson or ChangeStatus.Planned ? "dismiss" : "cancel") the other.</div>
+                                }
+                                @foreach (var gone in pj.CancelledTasks.Where(x => x.ChangeId == cid))
+                                {
+                                    <div class="hint proj-change-removed" data-task="@gone.Task.Id">@gone.Task.Id was taken off the plan (kept in the history): @gone.Task.Title@(gone.Task.Cost is { Runs: > 0 } spent ? $" · {spent.Runs} run(s), ≈ {Credits2(spent.Credits)} credits" : " · never ran")</div>
+                                }
+                                @if (c.Direct.Count > 0 && c.Status != ChangeStatus.Cancelled)
                                 {
                                     <div class="proj-change-direct">Touches (re-opened): @string.Join(", ", c.Direct)@(c.Requirements.Count > 0 ? " — " + string.Join(", ", c.Requirements) : "")@(c.Entries.Count > 0 ? $" · memory Outdated: {c.Entries.Count}" : "")@(c.Evidence.Count > 0 ? $" · evidence invalidated: {c.Evidence.Count}" : "")</div>
                                 }
-                                @if (c.Open.Count > 0) { <div class="proj-change-open">Unfinished, given as an instruction: @string.Join(", ", c.Open)</div> }
-                                @foreach (var r in c.AtRisk)
+                                @if (c.Open.Count > 0 && c.Status != ChangeStatus.Cancelled) { <div class="proj-change-open">Unfinished, given as an instruction: @string.Join(", ", c.Open)</div> }
+                                @foreach (var r in c.Status == ChangeStatus.Cancelled ? [] : c.AtRisk)
                                 {
                                     var rid = r.TaskId;
                                     <div class="proj-atrisk" data-task="@r.TaskId" data-state="@r.State">@r.TaskId — <b>@r.State</b>: @r.Why
@@ -2272,6 +2281,23 @@
                                         <button class="proj-change-approve" @onclick="() => ApproveChangeAsync(cid)" disabled="@ProjectActive">Approve the corrective plan</button>
                                         <button class="secondary proj-change-dismiss" @onclick="() => DismissChange(cid)" disabled="@ProjectActive">Dismiss</button>
                                     </div>
+                                }
+                                @if (ChangeFlow.Cancellable(board, c) && !ProjectActive)
+                                {
+                                    @if (projCancelChange != c.Id)
+                                    {
+                                        <div class="task-pm-row"><button class="secondary proj-change-cancel" @onclick="() => projCancelChange = cid">Cancel change request…</button></div>
+                                    }
+                                    else
+                                    {
+                                        <ul class="proj-change-preview">
+                                            @foreach (var line in ChangeFlow.CancelPreview(board, cid)) { <li>@line</li> }
+                                        </ul>
+                                        <div class="task-pm-row">
+                                            <button class="proj-change-cancel-confirm" @onclick="() => CancelChange(cid)">Cancel @cid</button>
+                                            <button class="secondary proj-change-cancel-keep" @onclick="() => projCancelChange = null">Keep it</button>
+                                        </div>
+                                    }
                                 }
                                 @if (c.Status == ChangeStatus.NeedsPerson)
                                 {

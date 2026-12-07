@@ -259,7 +259,7 @@ public sealed class DashboardModel
             if (origin != id && !r.Includes.Contains(origin)) r.Includes.Add(origin);
             rows[id] = r;
         }
-        foreach (var t in tasks) if (t.Cost is { } c) Put(t.Id, 1, c, true, 0, t.Id);
+        foreach (var t in board.SpentTasks) if (t.Cost is { } c) Put(t.Id, 1, c, true, 0, t.Id);   // (also what cancelled tasks spent)
 
         var list = rows.Select(kv => new CostRow(kv.Key, byId.TryGetValue(kv.Key, out var t) ? Cut(t.Title, 120) : kv.Key, nodes.Any(n => n.Id == kv.Key && n.Standing == Standing.Verified),
                 kv.Value.Credits, (long)Math.Round(kv.Value.Input), (long)Math.Round(kv.Value.Cached), (long)Math.Round(kv.Value.Output), kv.Value.Runs, kv.Value.Unpriced, [.. kv.Value.Includes]))

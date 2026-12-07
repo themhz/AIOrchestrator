@@ -329,6 +329,7 @@ public partial class Home
     private string projChgHints = "", projChgReqId = "", projChgReqText = "";   // a bug report / change request in the making (Phase 6)
     private bool projChgFinal;
     private readonly Dictionary<string, string> projChangeHints = [];            // per change: the hints for "Analyse again"
+    private string? projCancelChange;                                            // the change whose cancellation is shown for confirmation
     // The chat of a project is kept (last 200 messages, redacted) in ChatStore.cs: it survives a reload of the page and a restart of the app. It is shown, never sent to an agent.
     private static readonly Dictionary<string, List<ChatMessage>> chats = [];   // per workflow and workspace: the loaded copy
     private string? projChatProblem;
@@ -468,6 +469,16 @@ public partial class Home
         var error = NewDirector().DismissChange(id);
         if (error is not null) (projNotice, projNoticeIsError) = (error, true);
         LoadProjectMemory();
+    }
+
+    // Cancels an approved change. Nothing is started afterwards: the person presses Continue when ready.
+    private void CancelChange(string id)
+    {
+        if (ProjectActive || board is null) return;
+        projCancelChange = null;
+        var error = NewDirector().CancelChange(id);
+        (projNotice, projNoticeIsError) = error is not null ? (error, true) : (ChangeFlow.Find(board, id)?.Note, false);
+        LoadProjectMemory(); LoadEvidence();
     }
 
     private async Task ReanalyseChangeAsync(string id)

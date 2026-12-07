@@ -36,6 +36,7 @@ public sealed class ProjectSnapshot
     public IReadOnlyList<string> Requests { get; init; } = [];            // the person's queued and recent requests
     public IReadOnlyList<string> Authorizations { get; init; } = [];
     public IReadOnlyList<SnapshotChange> Changes { get; init; } = [];
+    public IReadOnlyList<TaskCost> CancelledCosts { get; init; } = [];    // what tasks of cancelled changes spent
 
     public static ProjectSnapshot Build(TaskBoard board, ProjectMemory? memory, IReadOnlyList<Checkpoint> checkpoints, IReadOnlyList<string>? live)
     {
@@ -51,6 +52,7 @@ public sealed class ProjectSnapshot
             Checkpoints = [.. checkpoints.TakeLast(5).Select(c => $"{c.Id} {c.TaskId} {c.Summary} ({c.At.ToLocalTime():g})")],
             Live = [.. live ?? []],
             PhaseCosts = new Dictionary<string, TaskCost>(p.PhaseCosts),
+            CancelledCosts = [.. p.CancelledTasks.Select(x => x.Task.Cost).OfType<TaskCost>()],
             Requests = [.. p.Interventions.TakeLast(10).Select(i => $"{i.Id} {i.Kind} {i.Status}: {Short(i.Text, 80)}{(i.Result is null ? "" : " → " + Short(i.Result, 120))}")],
             Authorizations = [.. p.Authorizations.Select(a => $"{a.TaskId}: {ExternalActions.Name(a.Action)}")],
             Changes = [.. p.Changes.TakeLast(20).Select(c => new SnapshotChange(c.Id, c.Kind == ChangeKind.Bug ? "Bug report" : "Change request", c.Status.ToString(), c.Text, c.Note, [.. c.Direct], [.. c.Open],
@@ -160,7 +162,7 @@ public static partial class ProjectChat
     private static string CostAnswer(ProjectSnapshot s)
     {
         var verified = s.Tasks.Count(t => t.ReviewApproved && t.State == "Completed");
-        var all = s.Tasks.Where(t => t.Cost is not null).Select(t => t.Cost!).ToList();
+        var all = s.Tasks.Where(t => t.Cost is not null).Select(t => t.Cost!).Concat(s.CancelledCosts).ToList();
         if (all.Count == 0) return "No cost has been recorded yet.";
         long input = all.Sum(c => c.Input), output = all.Sum(c => c.Output), estimated = all.Sum(c => c.EstimatedPrompt);
         return $"Tokens reported by Codex across the tasks: {input:N0} input, {output:N0} output (the app's estimate of the prompts it sent: {estimated:N0}). {verified} task(s) are verified by the Reviewer" +

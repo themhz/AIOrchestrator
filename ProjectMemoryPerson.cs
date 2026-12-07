@@ -72,6 +72,29 @@ public sealed partial class ProjectMemory
         }
     }
 
+    // After a cancelled change: the completion entry it had made Outdated is Verified again - only when it still holds (the Reviewer's approval, the same files byte for byte).
+    public bool RestoreAfterCancel(TaskItem t, IReadOnlySet<string> cancelled)
+    {
+        lock (gate)
+        {
+            if (!t.ReviewApproved || Workspace is not { } ws || CompletionOf(t) is not { Status: MemoryStatus.Outdated, Hashes.Count: > 0 } e) return false;
+            if (!cancelled.Any(id => e.OutdatedBecause?.StartsWith($"Change {id} (", StringComparison.Ordinal) == true)) return false;
+            if (e.Hashes!.Any(kv => HashOf(ws, kv.Key) != kv.Value) || SetStatus(e.Id, MemoryStatus.Verified, "app") is not null) return false;
+            e.OutdatedBecause = null;
+            return true;
+        }
+    }
+
+    // Do these requirements read now as they did at <at>? (A rewrite since then means that what was verified then is not verified now.)
+    public bool RequirementsReadAsAt(IEnumerable<string> ids, DateTime at)
+    {
+        lock (gate)
+        {
+            string? Text(string id, DateTime until) => revisions.Where(r => r.At <= until).SelectMany(r => r.Changes).LastOrDefault(c => c.Id == id) is { Op: not ChangeOp.Remove } last ? last.Text : null;
+            return ids.All(id => Text(id, at) == Text(id, DateTime.MaxValue));
+        }
+    }
+
     // The completion entries of these tasks become Outdated (the requirement they built was changed after their verification). Returns how many did.
     public int MarkTasksOutdated(IEnumerable<TaskItem> tasks, string reason)
     {

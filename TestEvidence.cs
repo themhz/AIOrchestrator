@@ -275,6 +275,27 @@ public sealed partial class TestEvidence(string path, string workspace, IReadOnl
         }
     }
 
+    // A cancelled change's invalidation is lifted only where the caller allows it AND the record is still true as it stands (every part of its fingerprint unchanged).
+    public int Restore(IReadOnlySet<string> changes, Func<EvidenceRecord, bool> allowed)
+    {
+        lock (Gate)
+        {
+            var index = Read();
+            if (Damaged) return 0;
+            var restored = 0;
+            foreach (var r in index.Items.Where(r => r.InvalidatedBy is { } by && changes.Contains(by) && allowed(r)))
+            {
+                var by = r.InvalidatedBy;
+                r.InvalidatedBy = null;
+                if (Check(r).Valid) restored++; else r.InvalidatedBy = by;
+            }
+            if (restored == 0) return 0;
+            try { AtomicFile.WriteAllText(path, JsonSerializer.Serialize(index)); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
+            return restored;
+        }
+    }
+
     // For the panel: every record with whether it still holds, and why not.
     public IReadOnlyList<(EvidenceRecord Record, bool Valid, string? Why)> Status() => [.. Load().Select(r => { var (valid, why) = Check(r); return (r, valid, why); })];
 }

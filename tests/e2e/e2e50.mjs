@@ -171,5 +171,49 @@ console.log("-- 4: Autonomous: a reliable impact is approved by the app and the 
   check("only the corrective task and its review ran", names().length === before + 2 && count("DEVB") === 1, `${names().length - before}`);
 }
 
+console.log("-- 5: the same report twice: refused from now on; a duplicate stored by an earlier version is cancelled in the panel");
+{
+  await setup("chgdup", twoTasks, "Supervised");
+  await click(".proj-start");
+  await waitFor(async () => (await disabled(".proj-approve-plan")) === false, 90);
+  await click(".proj-approve-plan");
+  await waitIdle("the project is built");
+  // from here on DevA cannot finish, so the corrective task of CH1 stays unfinished
+  const file = path.join(WDIR, "chgdup.json"), flow = JSON.parse(fs.readFileSync(file, "utf8"));
+  flow.nodes.find(n => n.id === "agent-2").instructions = "DEVA\nSTUBFINAL " + J({ ...report("cannot do it", [], [], ""), status: "blocked" });
+  fs.writeFileSync(file, J(flow));
+  await fresh(); await loadFile("chgdup"); await click(".proj-open"); await sleep(1200);
+  const text = "The catalog page shows no prices";
+  await report2("Bug", text, "R1");
+  await waitFor(async () => await exists('.proj-change[data-id="CH1"][data-status="Planned"]'), 30);
+  await report2("Bug", "the catalog page shows  NO prices", "R1");
+  check("an identical report is refused as it is sent: no second change, no second task", /identical to CH1/.test((await txt(".proj-steer-notice")) ?? "") && boardOf("chgdup").project.changes.length === 1 && boardOf("chgdup").tasks.length === 3, await txt(".proj-steer-notice"));
+  await openChanges();
+  await click('.proj-change[data-id="CH1"] .proj-change-approve');
+  await waitFor(async () => boardOf("chgdup").tasks.some(t => t.id === "task-3" && t.state === "Blocked"), 180);
+  await waitIdle("the project waits with the corrective task unfinished");
+  await report2("Bug", text + " at all", "R1");
+  await waitFor(async () => await exists('.proj-change[data-id="CH2"][data-status="Planned"]'), 30);
+  // what an earlier version left behind: CH2 with the very same text, approved, its task waiting next to CH1's
+  const boardDir = path.join(TDIR, "chgdup"), boardFile = path.join(boardDir, fs.readdirSync(boardDir).find(f => f.endsWith(".json")));
+  const stored = JSON.parse(fs.readFileSync(boardFile, "utf8"));
+  Object.assign(stored.project.changes[1], { text: stored.project.changes[0].text, status: "Fixing", approvedBy: "you" });
+  stored.tasks.find(t => t.id === "task-4").state = "Pending";
+  fs.writeFileSync(boardFile, J(stored));
+  await fresh(); await loadFile("chgdup"); await click(".proj-open"); await sleep(1200);
+  await openChanges();
+  const calledBefore = names().length;
+  check("the panel says which request CH2 duplicates", /Identical to CH1 \(task-3 Blocked\)/.test((await txt('.proj-change[data-id="CH2"] .proj-change-duplicate')) ?? ""), await txt(".proj-changes"));
+  await click('.proj-change[data-id="CH2"] .proj-change-cancel');
+  check("cancelling first shows what will happen and changes nothing", /task-4 has not started/.test((await txt('.proj-change[data-id="CH2"] .proj-change-preview')) ?? "") && boardOf("chgdup").tasks.length === 4);
+  await click('.proj-change[data-id="CH2"] .proj-change-cancel-confirm');
+  check("CH2 is cancelled", await waitFor(async () => await exists('.proj-change[data-id="CH2"][data-status="Cancelled"]'), 20), await txt(".proj-changes"));
+  const after = boardOf("chgdup");
+  check("task-4 is off the plan and kept in the history", after.tasks.length === 3 && !after.tasks.some(t => t.id === "task-4") && after.project.cancelledTasks.some(x => x.changeId === "CH2" && x.task.id === "task-4") && await exists('.proj-change-removed[data-task="task-4"]'), J(after.tasks.map(t => t.id)));
+  check("CH1 and its task stay, without CH2's instruction", after.project.changes[0].status === "Fixing" && after.tasks.find(t => t.id === "task-3").state === "Blocked" && (after.tasks.find(t => t.id === "task-3").personFeedback ?? []).length === 0, J(after.tasks.find(t => t.id === "task-3").personFeedback));
+  check("nothing was run or resumed by the cancellation", names().length === calledBefore && (await status()) === "Stopped" && (await disabled(".proj-stop")) === true, await status());
+  check("no duplicate is left", !(await exists(".proj-change-duplicate")));
+}
+
 ws.close();
 process.exit(process.exitCode ?? 0);

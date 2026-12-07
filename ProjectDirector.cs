@@ -162,6 +162,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
 
     public string? ApproveChange(string id) => WithMemory((m, e) => ChangeFlow.Approve(board, m, e, id, "you"));
     public string? DismissChange(string id) => WithMemory((_, _) => ChangeFlow.Dismiss(board, id));
+    public string? CancelChange(string id) => WithMemory((m, e) => ChangeFlow.Cancel(board, m, e, id));
     public string? ReanalyseChange(string id, string? hints) => WithMemory((m, e) => ChangeFlow.Reanalyse(board, m, e, id, hints));
     public string? AcceptChange(string id) => WithMemory((_, _) => ChangeFlow.AcceptUnverified(board, id));
     public string? SetAtRisk(string id, string taskId, bool recheck) => WithMemory((_, _) => ChangeFlow.SetAtRisk(board, id, taskId, recheck));

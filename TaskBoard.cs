@@ -76,6 +76,14 @@ public sealed class ProjectInfo
     internal List<Authorization> AuthorizationList => authorizations;
     public List<Change> Changes { get { lock (extrasGate) return [.. changes]; } set { lock (extrasGate) changes = value ?? []; } }   // bug reports and change requests (Phase 6, Changes.cs)
     internal List<Change> ChangeList => changes;
+    public List<CancelledTask> CancelledTasks { get; set; } = [];  // unfinished tasks of cancelled changes: off the plan, kept whole for the history and what they spent
+}
+
+public sealed class CancelledTask
+{
+    public string ChangeId { get; set; } = "";
+    public DateTime At { get; set; }
+    public TaskItem Task { get; set; } = new();
 }
 
 // A mandatory requirement the plan does not build, and why (the person sees it before approving the plan).
@@ -633,6 +641,7 @@ public sealed class TaskBoard
         if (clean.Length > MaxInterventionText) return (null, $"At most {MaxInterventionText} characters.");
         var (parsed, hintError) = ChangeHints.Parse(hints);
         if (hintError is not null) return (null, hintError);
+        var changeKind = kind == InterventionKind.Bug ? ChangeKind.Bug : ChangeKind.Change;
         string? reqId = null, reqText = null;
         if (kind == InterventionKind.Change && (!string.IsNullOrWhiteSpace(requirementId) || !string.IsNullOrWhiteSpace(requirementText)))
         {
@@ -641,9 +650,14 @@ public sealed class TaskBoard
             if (string.IsNullOrWhiteSpace(reqText)) return (null, "Write what the requirement should say now.");
             if (reqText.Length > MaxInterventionText) return (null, $"At most {MaxInterventionText} characters for the requirement.");
         }
+        // the same request is not taken twice: not while an identical one has an effect, and not while one waits in the queue
+        var print = ChangeFlow.Fingerprint(changeKind, clean, parsed, reqId, reqText);
+        if (ChangeFlow.Identical(this, print, null) is { } twin) return (null, ChangeFlow.DuplicateMessage(twin));
         lock (Project.ExtrasGate)
         {
             var list = Project.InterventionList;
+            if (list.Find(i => i.Status == InterventionStatus.Queued && i.Kind == kind && ChangeFlow.Fingerprint(changeKind, i.Text, ChangeHints.Parse(i.Hints).Hints, i.RequirementId, i.RequirementText) == print) is { } waiting)
+                return (null, $"The same request is already waiting to be analysed ({waiting.Id}).");
             if (list.Count(i => i.Status == InterventionStatus.Queued) >= 50) return (null, "There are 50 requests waiting: wait for them to be applied.");
             var next = list.Select(i => int.Parse(i.Id.AsSpan(1))).DefaultIfEmpty(0).Max() + 1;
             var request = new Intervention { Id = "I" + next, Kind = kind, Text = clean, Hints = parsed.Count == 0 ? null : string.Join(", ", parsed), RequirementId = reqId, RequirementText = reqText, FinalReview = finalReview,
@@ -652,6 +666,26 @@ public sealed class TaskBoard
             while (list.Count > MaxInterventions && list.FindIndex(i => i.Status != InterventionStatus.Queued) is var old and >= 0) list.RemoveAt(old);
             return (request, null);
         }
+    }
+
+    // A task of a cancelled change leaves the plan; everything about it (report, result, cost) is kept, and its number is never used again.
+    public void CancelTask(string id, string changeId)
+    {
+        if (Get(id) is not { } task) return;
+        Delete(id, out _);
+        Project.CancelledTasks.Add(new CancelledTask { ChangeId = changeId, At = DateTime.UtcNow, Task = task });
+        if (Project.CancelledTasks.Count > MaxTasks) Project.CancelledTasks.RemoveAt(0);
+    }
+
+    // Every task something was spent on: the board's, and the ones a cancellation took off the plan.
+    public IEnumerable<TaskItem> SpentTasks => tasks.Concat(Project.CancelledTasks.Select(x => x.Task));
+
+    // After a cancellation the project waits for Continue (what it waited for may have been the cancelled work). It is never started here.
+    public void StopAfterCancel(string changeId)
+    {
+        if (Project.Phase is not (ProjectPhase.Execution or ProjectPhase.FinalReview)) return;
+        if (Project.Status is ProjectStatus.Stopped or ProjectStatus.Failed or ProjectStatus.NeedsAttention || Project.Status == ProjectStatus.AwaitingApproval && !tasks.Any(t => t.AwaitingAcceptance))
+            (Project.Status, Project.Message) = (ProjectStatus.Stopped, $"{changeId} was cancelled. Continue goes on with what remains.");
     }
 
     // A project that is Completed, or at its final review (rejected or interrupted), goes back to Execution for the corrective work of an approved change: it stops there (Continue runs
@@ -918,11 +952,12 @@ public sealed class TaskBoard
         var old = Parse(json, Workflow, Workspace);
         lock (usageGate)
         {
-            var spent = tasks.Where(t => t.Cost is not null).ToDictionary(t => t.Id, t => t.Cost!);
+            var spent = SpentTasks.Where(t => t.Cost is not null).ToDictionary(t => t.Id, t => t.Cost!);
             foreach (var t in old.tasks) if (spent.TryGetValue(t.Id, out var cost)) t.Cost = cost;
             var (now, restored) = (Project, old.Project);
             (restored.ArchitectId, restored.DeveloperIds, restored.Profile, restored.Approval, restored.Interventions, restored.Authorizations, restored.ContextTokens, restored.CheckpointKeep, restored.StallRounds, restored.CheckpointExcludes, restored.PhaseCosts, restored.ExecutionId, restored.Browser) =
                 (now.ArchitectId, now.DeveloperIds, now.Profile, now.Approval, now.Interventions, now.Authorizations, now.ContextTokens, now.CheckpointKeep, now.StallRounds, now.CheckpointExcludes, now.PhaseCosts, now.ExecutionId, now.Browser);
+            restored.CancelledTasks = [.. now.CancelledTasks.Where(x => old.tasks.All(t => t.Id != x.Task.Id))];   // (one the restore brings back is on the board again)
             restored.Status = ProjectStatus.Stopped;
             restored.Message = ExecutionStore.Clean(message);
             tasks.Clear();
@@ -1015,7 +1050,7 @@ public sealed class TaskBoard
     {
         var verified = tasks.Count(t => t.State == TaskState.Completed && t.ReviewApproved);
         if (verified == 0) return null;
-        var costs = tasks.Select(t => t.Cost).OfType<TaskCost>().ToList();
+        var costs = SpentTasks.Select(t => t.Cost).OfType<TaskCost>().ToList();
         double Per(Func<TaskCost, double> f) => costs.Sum(f) / verified;
         return new(verified, Per(c => c.EstimatedPrompt), Per(c => c.Input), Per(c => c.Cached), Per(c => c.Output), Per(c => c.Runs), Per(c => c.Credits));
     }
@@ -1181,6 +1216,10 @@ public sealed class TaskBoard
             throw Bad("the project's deferred or final-review requirements are invalid.");
         project.DeveloperIds ??= [];
         project.PhaseCosts ??= [];
+        project.CancelledTasks ??= [];
+        if (project.CancelledTasks.Count > MaxTasks || project.CancelledTasks.Any(x => x?.Task is not { Id: not null, Title: not null } t || x.ChangeId is null || !System.Text.RegularExpressions.Regex.IsMatch(x.ChangeId, @"\ACH[1-9]\d{0,5}\z")
+                || !TaskIdPattern.IsMatch(t.Id) || !ids.Add(t.Id) || int.Parse(t.Id[5..]) >= file.NextNumber || (t.Cost is not null && !t.Cost.Valid) || (t.Description?.Length ?? 0) > MaxDescription + 20 || (t.Result?.Length ?? 0) > MaxResult + 20))
+            throw Bad("the cancelled tasks are invalid.");
         project.CheckpointExcludes ??= [];
         if (project.ExternalNotice is { } notice && (notice.Length > 2000 || notice.Any(c => char.IsControl(c) && c != '\n'))) throw Bad("the notice about outside changes is invalid.");
         if (!Enum.IsDefined(project.Approval) || (project.PlanApprovedBy?.Length ?? 0) > 100 || (project.ArchitectureRequest?.Length ?? 0) > MaxInterventionText + 20 || (project.PreviousArchitecture?.Length ?? 0) > MaxPlanText + 20)

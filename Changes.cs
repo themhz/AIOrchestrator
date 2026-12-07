@@ -7,10 +7,12 @@
 //   4. Verification: a touched task is Verified again only after the corrective task passed the Reviewer and its copy of that task's required tests passed.
 //   5. The project returns to Completed. The final review is repeated only for a significant cross-component change, or when the person asked for it.
 // Completed work that is not touched keeps its state, memory, evidence and checkpoints. Cycles can repeat: a Completed project is reopened for each approved change.
+// The same request is not taken twice, and an approved one can be cancelled: its unfinished tasks leave the plan (kept in the history), completed work and files stay as they are,
+// and what it had re-opened is given back only with proof (see Restore).
 using System.Text.RegularExpressions;
 
 public enum ChangeKind { Bug, Change }
-public enum ChangeStatus { NeedsPerson, Planned, Fixing, Verified, Dismissed, Feedback, Accepted }
+public enum ChangeStatus { NeedsPerson, Planned, Fixing, Verified, Dismissed, Feedback, Accepted, Cancelled }
 public enum ChangeArea { Interface, Database, Configuration, Dependency }
 
 public sealed class AtRiskTask
@@ -57,6 +59,7 @@ public sealed class Change
     public bool Significant { get; set; }                                  // a cross-component change: the final review runs again
     public List<string> ReVerified { get; set; } = [];
     public List<string> NotReVerified { get; set; } = [];
+    public bool WorkRan { get; set; }                                      // (Cancelled) some of its work had started: what it may have left in the files is never assumed away
 }
 
 // What the person named and what the text names exactly. Hints are comma, semicolon or line separated: R3, C2, task-4, a file path, or a component's name.
@@ -322,11 +325,39 @@ public static class ChangeFlow
 
     // ---- the report: analysis, corrective tasks, and (Autonomous) approval ----
 
+    // ---- the same request twice ----
+
+    private static string Same(string? s) => Regex.Replace((s ?? "").Trim(), @"\s+", " ").ToLowerInvariant();
+
+    // What makes two requests identical: the kind, the text, the hints and the rewritten requirement (case and spacing aside). Words are never interpreted: a differently worded report is another report.
+    public static string Fingerprint(ChangeKind kind, string? text, IEnumerable<string> hints, string? requirementId, string? requirementText) =>
+        string.Join("\u0001", kind, Same(text), string.Join(",", hints.Select(Same).Distinct().Order(StringComparer.Ordinal)), Same(requirementId), Same(requirementText));
+
+    private static string Fingerprint(Change c) => Fingerprint(c.Kind, c.Text, c.Hints, c.RequirementId, c.RequirementText);
+
+    // A request that still has an effect: it waits for the person, is being fixed, or is an instruction of a task that is not done.
+    public static bool InEffect(TaskBoard board, Change c) =>
+        c.Status is ChangeStatus.NeedsPerson or ChangeStatus.Planned or ChangeStatus.Fixing || c.Status == ChangeStatus.Accepted && !c.Settled
+        || c.Status == ChangeStatus.Feedback && c.Open.Any(id => board.Get(id) is { State: not TaskState.Completed });
+
+    public static Change? Identical(TaskBoard board, string fingerprint, string? except) =>
+        board.Project.Changes.FirstOrDefault(c => c.Id != except && InEffect(board, c) && Fingerprint(c) == fingerprint);
+
+    public static Change? IdenticalTo(TaskBoard board, Change c) => InEffect(board, c) ? Identical(board, Fingerprint(c), c.Id) : null;
+
+    public static string DuplicateMessage(Change other) =>
+        $"This is identical to {other.Id} ({other.Status}{(other.Corrective.Count > 0 ? ", " + string.Join(", ", other.Corrective) : "")}): nothing new was made. Change the text or the hints if you mean something else.";
+
     // A queued report is analysed. Returns the change, or why it could not be taken at all.
     public static (Change? Change, string? Error) Analyse(TaskBoard board, ProjectMemory? memory, TestEvidence? evidence, Intervention request)
     {
         if (board.Project.Phase is not (ProjectPhase.Execution or ProjectPhase.FinalReview or ProjectPhase.Done))
             return (null, "Change management starts once the plan is approved: until then, send the plan back with your feedback.");
+        var kind = request.Kind == InterventionKind.Bug ? ChangeKind.Bug : ChangeKind.Change;
+        var text = ExecutionStore.Clean(request.Text) ?? "";
+        var hints = ChangeHints.Parse(request.Hints).Hints;
+        var requirementText = ExecutionStore.Clean(request.RequirementText);
+        if (Identical(board, Fingerprint(kind, text, hints, request.RequirementId, requirementText), null) is { } twin) return (null, DuplicateMessage(twin));
         Change change;
         lock (board.Project.ExtrasGate)
         {
@@ -334,12 +365,12 @@ public static class ChangeFlow
             var next = list.Select(c => int.Parse(c.Id.AsSpan(2))).DefaultIfEmpty(0).Max() + 1;
             change = new Change
             {
-                Id = "CH" + next, Kind = request.Kind == InterventionKind.Bug ? ChangeKind.Bug : ChangeKind.Change, Text = ExecutionStore.Clean(request.Text) ?? "", Hints = ChangeHints.Parse(request.Hints).Hints,
-                RequirementId = request.RequirementId, RequirementText = ExecutionStore.Clean(request.RequirementText), BasedOnRevision = request.BasedOnRevision, FinalReview = request.FinalReview,
+                Id = "CH" + next, Kind = kind, Text = text, Hints = hints,
+                RequirementId = request.RequirementId, RequirementText = requirementText, BasedOnRevision = request.BasedOnRevision, FinalReview = request.FinalReview,
                 ReportedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
             };
             list.Add(change);
-            while (list.Count > MaxChanges && list.FindIndex(c => c.Status is ChangeStatus.Verified or ChangeStatus.Dismissed or ChangeStatus.Feedback) is var old and >= 0) list.RemoveAt(old);
+            while (list.Count > MaxChanges && list.FindIndex(c => c.Status is ChangeStatus.Verified or ChangeStatus.Dismissed or ChangeStatus.Feedback or ChangeStatus.Cancelled) is var old and >= 0) list.RemoveAt(old);
         }
         Run(board, memory, evidence, change, firstTime: true);
         return (change, null);
@@ -352,7 +383,9 @@ public static class ChangeFlow
         if (c.Status != ChangeStatus.NeedsPerson || c.Corrective.Count > 0) return $"{id} is not waiting for your help.";
         var (hints, error) = ChangeHints.Parse(hintsText);
         if (error is not null) return error;
-        c.Hints = [.. c.Hints.Concat(hints).Distinct(StringComparer.OrdinalIgnoreCase)];
+        List<string> all = [.. c.Hints.Concat(hints).Distinct(StringComparer.OrdinalIgnoreCase)];
+        if (Identical(board, Fingerprint(c.Kind, c.Text, all, c.RequirementId, c.RequirementText), c.Id) is { } twin) return $"{DuplicateMessage(twin)} Dismiss {id}.";
+        c.Hints = all;
         Run(board, memory, evidence, c, firstTime: false);
         return null;
     }
@@ -366,7 +399,7 @@ public static class ChangeFlow
         c.UpdatedAt = DateTime.UtcNow;
         // unfinished tasks the report concerns carry it into their next prompt (they are corrected in their own run)
         foreach (var id in impact.Open.Except(c.Open))
-            board.AddPersonFeedback(id, $"{(c.Kind == ChangeKind.Bug ? "Bug report" : "Change request")} {c.Id} from the person: {c.Text}");
+            board.AddPersonFeedback(id, Instruction(c) + c.Text);
         c.Open = [.. impact.Open];
         if (!impact.Reliable)
         {
@@ -413,6 +446,7 @@ public static class ChangeFlow
         if (c.Status != ChangeStatus.Planned) return $"{id} is not waiting for approval.";
         var tasks = c.Corrective.Select(board.Get).Where(t => t is { State: TaskState.Proposed }).Select(t => t!).ToList();
         if (tasks.Count == 0) return $"{id} has no proposed task: the report cannot be approved.";
+        if (Fixing(board).FirstOrDefault(o => o.Id != c.Id && Fingerprint(o) == Fingerprint(c)) is { } twin) return $"{id} is identical to {twin.Id}, which is already being fixed: dismiss {id}.";
         if (ReopenBlocker(board) is { } blocked) return blocked;
         if (c.RequirementId is not null && c.RequirementText is not null)
         {
@@ -437,8 +471,116 @@ public static class ChangeFlow
         if (Find(board, id) is not { } c) return $"{id} does not exist.";
         if (c.Status is not (ChangeStatus.NeedsPerson or ChangeStatus.Planned)) return $"{id} is {c.Status}: it can no longer be dismissed (the work has started or is done).";
         foreach (var t in c.Corrective.Select(board.Get).Where(t => t is { State: TaskState.Proposed })) board.Delete(t!.Id, out _);
+        TakeBackInstructions(board, c);
         (c.Status, c.UpdatedAt, c.Note) = (ChangeStatus.Dismissed, DateTime.UtcNow, "Dismissed by you: nothing was changed.");
         return null;
+    }
+
+    private static string Instruction(Change c) => $"{(c.Kind == ChangeKind.Bug ? "Bug report" : "Change request")} {c.Id} from the person: ";
+
+    // The report was added to unfinished tasks as an instruction: taken back from those that are still unfinished (a finished task keeps what it was told, as history).
+    private static void TakeBackInstructions(TaskBoard board, Change c)
+    {
+        foreach (var t in board.Tasks.Where(t => t.State != TaskState.Completed))
+            if (t.PersonFeedback.RemoveAll(f => f.StartsWith(Instruction(c), StringComparison.Ordinal)) > 0) t.UpdatedAt = DateTime.UtcNow;
+    }
+
+    // ---- cancelling an approved change ----
+
+    public static bool Cancellable(TaskBoard board, Change c) => c.Status == ChangeStatus.Fixing || c.Status == ChangeStatus.Feedback && InEffect(board, c);
+
+    private static List<TaskItem> WorkOf(TaskBoard board, Change c) =>
+        [.. c.Corrective.Concat(c.Rechecks.Select(x => x.Split('=').Last())).Distinct().Select(board.Get).Where(t => t is not null).Select(t => t!)];
+
+    private static bool HasRun(TaskItem t) =>
+        t.State is TaskState.InProgress or TaskState.InReview or TaskState.Completed || t.Rounds > 0 || t.Result is not null || t.Report is not null || t.Evidence.Count > 0 || t.Cost is { Runs: > 0 };
+
+    // What cancelling would do, shown before the person confirms. Changes nothing.
+    public static IReadOnlyList<string> CancelPreview(TaskBoard board, string id)
+    {
+        if (Find(board, id) is not { } c || !Cancellable(board, c)) return [];
+        List<string> lines = [.. WorkOf(board, c).Select(t => t.State == TaskState.Completed ? $"{t.Id} is completed: it stays, and so do its changes in the workspace."
+            : HasRun(t) ? $"{t.Id} has started and is not finished: it is taken off the plan; the files it changed stay in the workspace (nothing is reverted)."
+            : $"{t.Id} has not started: it is taken off the plan.")];
+        foreach (var o in Fixing(board).Where(o => o.Id != c.Id && o.Direct.Intersect(c.Direct).Any()))
+            lines.Add($"{o.Id} stays, and what it re-opened ({string.Join(", ", o.Direct.Intersect(c.Direct))}) stays re-opened.");
+        if (c.RequirementId is not null && c.ApprovedBy is not null) lines.Add($"{c.RequirementId} gets its earlier text back, unless it was changed again since.");
+        lines.Add("Memory and test evidence are restored only for tasks nothing else holds, when none of this work ran and their files are exactly as they were verified.");
+        lines.Add("Checkpoints, the run history and what was spent are kept.");
+        return lines;
+    }
+
+    // The person withdraws an approved change. Returns why not, or null. No agent runs and no file is touched.
+    public static string? Cancel(TaskBoard board, ProjectMemory? memory, TestEvidence? evidence, string id)
+    {
+        if (Find(board, id) is not { } c) return $"{id} does not exist.";
+        if (board.Project.Status == ProjectStatus.Running) return "The project is running: stop it first.";
+        if (!Cancellable(board, c)) return c.Status is ChangeStatus.NeedsPerson or ChangeStatus.Planned ? $"{id} was not approved yet: dismiss it instead." : $"{id} is {c.Status}: there is nothing to cancel.";
+        if (c.RequirementId is not null && c.ApprovedBy is not null && memory is null) return "The project memory is not available, so the requirement cannot be restored: nothing was cancelled.";
+        var work = WorkOf(board, c);
+        var ran = work.Where(HasRun).ToList();
+        var removed = work.Where(t => t.State != TaskState.Completed).Select(t => t.Id).ToList();
+        foreach (var taskId in removed) board.CancelTask(taskId, c.Id);
+        foreach (var o in board.Project.Changes)
+        {
+            o.Open.RemoveAll(removed.Contains);
+            o.Direct.RemoveAll(removed.Contains);
+            o.AtRisk.RemoveAll(r => removed.Contains(r.TaskId));
+        }
+        TakeBackInstructions(board, c);
+        var requirement = memory is null ? "" : RestoreRequirement(board, memory, c);
+        (c.Status, c.WorkRan, c.UpdatedAt) = (ChangeStatus.Cancelled, ran.Count > 0, DateTime.UtcNow);
+        if (ran.Count > 0)
+        {
+            if (memory is not null) MarkLeftovers(board, memory, c, ran);
+            foreach (var o in Fixing(board)) o.FinalReview = true;   // (work that no change vouches for is in the application: the final review looks at it)
+        }
+        var (entries, records) = Restore(board, memory, evidence);
+        c.Note = "Cancelled by you." + (removed.Count > 0 ? $" Taken off the plan (kept in the history): {string.Join(", ", removed)}." : "")
+            + (ran.Count > 0 ? " Work had started: what it changed stays in the workspace (nothing is reverted), and nothing it may have touched is restored." : "")
+            + (entries + records > 0 ? $" Restored: {entries} memory entries, {records} test records." : " Nothing was restored.") + requirement;
+        board.StopAfterCancel(c.Id);
+        return null;
+    }
+
+    // The requirement the cancelled change rewrote gets its earlier text back (a new revision), unless someone changed it again.
+    private static string RestoreRequirement(TaskBoard board, ProjectMemory memory, Change c)
+    {
+        if (c.RequirementId is not { } requirement || c.RequirementText is not { } text || c.ApprovedBy is null) return "";
+        if (Fixing(board).Any(o => o.Id != c.Id && o.RequirementId == requirement)) return $" {requirement} keeps its text: another active change rewrites it.";
+        var applied = Redaction.Redact(text).Trim();
+        if (memory.Blueprint.FirstOrDefault(i => i.Id == requirement)?.Text != applied) return $" {requirement} was changed again since: it keeps its current text.";
+        if (memory.Revisions.SelectMany(r => r.Changes).LastOrDefault(x => x.Id == requirement && x.Text is not null && x.Text != applied)?.Text is not { } earlier) return $" The earlier text of {requirement} is not known: it keeps its current text.";
+        var (error, _) = memory.ChangeRequirement("modify", requirement, earlier, null);
+        return error is null ? $" {requirement} has its earlier text back." : $" {requirement} could not be restored: {error}";
+    }
+
+    // Work of the cancelled change had started: memory about the files it changed is Outdated, and a dependent it can reach (as in Establish) is not claimed as verified.
+    private static void MarkLeftovers(TaskBoard board, ProjectMemory memory, Change c, List<TaskItem> ran)
+    {
+        memory.Refresh();
+        memory.MarkOutdatedForFiles(ran.Where(t => t.State != TaskState.Completed).SelectMany(t => t.Report?.FilesChanged ?? []), $"changed by unfinished work of the cancelled {c.Id}");
+        var changed = ran.SelectMany(t => t.Report?.FilesChanged ?? []).Select(ChangeHints.NormalizePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var unknown = ran.Any(t => t.Report is not { FilesChanged.Count: > 0 }) || changed.Any(f => ChangeAreas.Of(f).Count > 0);
+        var reached = c.AtRisk.Select(r => board.Get(r.TaskId)).Where(t => t is not null && (unknown || ImpactAnalysis.FilesOf(t).Any(changed.Contains))).Select(t => t!).ToList();
+        memory.MarkTasksOutdated(reached, $"work of the cancelled {c.Id} is in the workspace and its effect on this task was never established");
+    }
+
+    // What cancelled changes had re-opened is given back only with proof: none of their work ran, nothing else holds the task, the Reviewer had approved it, the requirements it builds
+    // read as they did then, and its files are exactly as they were verified. Everything else stays Outdated / invalid.
+    private static (int Entries, int Records) Restore(TaskBoard board, ProjectMemory? memory, TestEvidence? evidence)
+    {
+        if (memory is null) return (0, 0);
+        var all = board.Project.Changes;
+        var cancelled = all.Where(c => c.Status == ChangeStatus.Cancelled).ToList();
+        var ids = cancelled.Select(c => c.Id).ToHashSet();
+        bool Free(string taskId, DateTime since) =>
+            board.Get(taskId) is { State: TaskState.Completed, ReviewApproved: true } t
+            && !cancelled.Any(c => c.WorkRan && (c.Direct.Contains(taskId) || c.AtRisk.Any(r => r.TaskId == taskId)))
+            && !all.Any(o => o.Direct.Contains(taskId) && (o.Status == ChangeStatus.Fixing || o.Status == ChangeStatus.Accepted && !o.Settled || o.Status is ChangeStatus.Verified or ChangeStatus.Accepted && o.UpdatedAt >= since))
+            && memory.RequirementsReadAsAt(t.Requirements, since);
+        var entries = cancelled.SelectMany(c => c.Direct).Distinct().Count(id => board.Get(id) is { } t && memory.CompletionOf(t) is { } e && Free(id, e.CreatedAt) && memory.RestoreAfterCancel(t, ids));
+        return (entries, evidence?.Restore(ids, r => Free(r.TaskId, r.At)) ?? 0);
     }
 
     // ---- after the corrective work: what the fix really changed, the re-checks, the verification ----

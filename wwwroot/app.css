@@ -497,6 +497,9 @@ button.wf-delete, button.task-delete { color: #ff8d86; }
 .proj-change { border: 1px solid var(--border, #ccc); border-radius: 6px; padding: .5rem .7rem; margin: .4rem 0; }
 .proj-change[data-status="Planned"], .proj-change[data-status="NeedsPerson"] { border-color: #b7791f; }
 .proj-change[data-status="Verified"] { border-color: #2f855a; }
+.proj-change[data-status="Cancelled"], .proj-change[data-status="Dismissed"] { opacity: .75; }
+.proj-change-duplicate { color: #b7791f; font-weight: 600; margin: .25rem 0; }
+.proj-change-preview { margin: .3rem 0; padding-left: 1.2rem; font-size: .9em; }
 .proj-atrisk { margin-left: 1rem; font-size: .9em; }
 .proj-atrisk[data-state="Cleared"] { opacity: .7; }
 .proj-chg-hints, .proj-change-hints { min-width: 20rem; flex: 1; }

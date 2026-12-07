@@ -38,7 +38,8 @@ public sealed partial class CheckpointService
         // the work the app itself did and has not checkpointed yet is expected: tasks not finished, and finished ones that still lack their checkpoint
         var expected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var covered = store.List(Workflow, Key).Select(c => c.TaskId).ToHashSet();
-        foreach (var t in board.Tasks.Where(t => t.State != TaskState.Completed || !covered.Contains(t.Id)))
+        // (a task a cancellation took off the plan since that checkpoint still accounts for what it changed)
+        foreach (var t in board.Tasks.Where(t => t.State != TaskState.Completed || !covered.Contains(t.Id)).Concat(board.Project.CancelledTasks.Where(x => x.At > last.At).Select(x => x.Task)))
             foreach (var f in t.Files.Concat(t.Report?.FilesChanged ?? []))
                 if (CheckpointPolicy.Listed(f) is { } rel) expected.Add(rel);
         return (null, all, [.. all.Where(f => !expected.Contains(f.Path))]);

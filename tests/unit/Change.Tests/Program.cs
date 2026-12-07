@@ -8,7 +8,7 @@ Directory.CreateDirectory(temp);
 string Fresh(string name) { var d = Path.Combine(temp, name + Guid.NewGuid().ToString("N")[..4]); Directory.CreateDirectory(d); return d; }
 
 // A finished project: catalog <- cart <- checkout (a chain), and unrelated docs. Every task is Completed and approved by the Reviewer.
-(TaskBoard Board, ProjectMemory Memory, string Folder) Finished()
+(TaskBoard Board, ProjectMemory Memory, string Folder) Finished(bool onDisk = false)
 {
     var folder = Fresh("ws");
     var b = new TaskBoard("wf", folder);
@@ -29,11 +29,13 @@ string Fresh(string name) { var d = Path.Combine(temp, name + Guid.NewGuid().ToS
         t.Report = new DeveloperReport("done", "built", s.Files, [], [], [], [], "");
     }
     (b.Project.Status, b.Project.Phase, b.Project.Plan) = (ProjectStatus.Completed, ProjectPhase.Done, "plan");
+    if (onDisk) foreach (var f in spec.SelectMany(x => x.Files)) Write(folder, f, "v1");   // (the memory then keeps their hashes)
     var m = new ProjectMemory("wf", folder);
     m.SyncRequirements("- Users browse the catalog\n- Users add to the cart\n- Users pay at checkout\n- Docs exist", "user");
     m.Observe(b);
     return (b, m, folder);
 }
+void Write(string root, string rel, string text) { var f = Path.Combine(root, rel); Directory.CreateDirectory(Path.GetDirectoryName(f)!); File.WriteAllText(f, text); }
 Intervention Report(string text, string? hints = null, ChangeKind kind = ChangeKind.Bug, string? reqId = null, string? reqText = null, bool finalReview = false) =>
     new() { Id = "I1", Kind = kind == ChangeKind.Bug ? InterventionKind.Bug : InterventionKind.Change, Text = text, Hints = hints, RequirementId = reqId, RequirementText = reqText, FinalReview = finalReview };
 
@@ -327,6 +329,154 @@ Console.WriteLine("8. the report is never cut; a decision taken before the fix d
     ChangeFlow.Approve(b3, m3, null, c3!.Id, "you");
     Check(b3.Project is { Phase: ProjectPhase.Execution, Status: ProjectStatus.Stopped, FinalFeedback: "- R2: wrong total" } && c3.FinalReview && ChangeFlow.NeedsFinalReview(b3) && ChangeFlow.PendingBeforeFinalReview(b3),
           "approved after a rejected final review: back to Execution, the review is owed, and it cannot run while the fix is open");
+}
+
+Console.WriteLine("9. the same report twice (CH3 / CH4): refused from now on, and an approved duplicate can be cancelled");
+{
+    // A built project on disk with real test evidence for task-2 (Cart) and task-3 (Checkout, which depends on it), in Autonomous mode.
+    (TaskBoard B, ProjectMemory M, TestEvidence E, string Folder) Built()
+    {
+        var (b, m, folder) = Finished(onDisk: true);
+        b.Project.Approval = ApprovalMode.Autonomous;
+        var e = new TestEvidence(Path.Combine(Fresh("evidence"), "e.json"), folder);
+        foreach (var id in new[] { "task-2", "task-3" })
+            e.Capture(b.Get(id)!, new TaskCheck { Id = "T1", Text = "git --version" }, new CommandEvidence { Command = "git --version", ExitCode = 0, Role = "review", At = DateTime.UtcNow });
+        return (b, m, e, folder);
+    }
+    const string Text = "cart totals are wrong (R2)";
+    bool Holds(TestEvidence e, string taskId) => e.Status().Single(x => x.Record.TaskId == taskId).Valid;
+    MemoryStatus Memory(ProjectMemory m, TaskBoard b, string taskId) => m.CompletionOf(b.Get(taskId)!)!.Status;
+    // what an earlier version stored: a second, identical report with its own corrective task, made while the first fix was under way
+    (Change First, Change Second) Twice(TaskBoard b, ProjectMemory m, TestEvidence e)
+    {
+        var first = ChangeFlow.Analyse(b, m, e, Report(Text, "R2")).Change!;
+        b.Get(first.Corrective[0])!.State = TaskState.InProgress;
+        var second = ChangeFlow.Analyse(b, m, e, Report(Text + " again", "R2")).Change!;
+        second.Text = first.Text;
+        return (first, second);
+    }
+    void Complete(TaskBoard b, string id, params string[] changed)
+    {
+        var f = b.Get(id)!;
+        (f.State, f.ReviewApproved, f.CompletedAt, f.Report) = (TaskState.Completed, true, DateTime.UtcNow, new DeveloperReport("done", "x", changed, [], [], [], [], ""));
+        f.TestResults = [.. f.Tests.Select(t => new TaskTestResult { Id = t.Id, Text = t.Text, Reported = "passed", ObservedExit = 0 })];
+    }
+
+    {
+        var (b, m, e, _) = Built();
+        var first = ChangeFlow.Analyse(b, m, e, Report(Text, "R2")).Change!;
+        var tasks = b.Tasks.Count;
+        var (again, why) = ChangeFlow.Analyse(b, m, e, Report("Cart  totals are WRONG (R2)\n", "R2"));
+        Check(again is null && why!.Contains("identical to CH1") && b.Tasks.Count == tasks && b.Project.Changes.Count == 1, "an identical report (case and spacing aside) creates no change and no corrective task: " + why);
+        Check(b.QueueChange(InterventionKind.Bug, Text, "R2", null, null, false, null).Error?.Contains("identical to CH1") == true && b.QueuedInterventions.Count == 0, "and it is refused as soon as it is sent");
+        Check(b.QueueChange(InterventionKind.Bug, Text, "R2, R3", null, null, false, null).Error is null, "other hints are another request");
+        Check(b.QueueChange(InterventionKind.Bug, "checkout is slow (R3)", null, null, null, false, null).Error is null
+              && b.QueueChange(InterventionKind.Bug, "checkout is slow (R3)", null, null, null, false, null).Error?.Contains("already waiting") == true, "the same request twice in the queue is refused too");
+    }
+    {
+        var (b, m, e, _) = Built();
+        var (first, second) = Twice(b, m, e);
+        var (fix1, fix2) = (first.Corrective[0], second.Corrective[0]);
+        Check(first.Status == ChangeStatus.Fixing && second.Status == ChangeStatus.Fixing && second.Open.SequenceEqual([fix1]) && second.Entries.Count == 0 && second.Evidence.Count == 0 && b.Get(fix1)!.PersonFeedback.Count == 1,
+              "the reproduced state: both approved; the second one's report was also added to the first one's task");
+        Check(ChangeFlow.IdenticalTo(b, second)?.Id == "CH1" && ChangeFlow.IdenticalTo(b, first)?.Id == "CH2", "the duplicate is recognised on both");
+        var preview = string.Join(" ", ChangeFlow.CancelPreview(b, "CH2"));
+        Check(preview.Contains(fix2) && preview.Contains("has not started") && preview.Contains("CH1") && b.Get(fix2) is not null && second.Status == ChangeStatus.Fixing, "the preview says what would happen and changes nothing: " + preview);
+        Check(ChangeFlow.Cancel(b, m, e, "CH2") is null && second.Status == ChangeStatus.Cancelled, "CH2 is cancelled");
+        Check(b.Get(fix2) is null && b.Project.CancelledTasks.Single() is { ChangeId: "CH2" } gone && gone.Task.Id == fix2 && gone.Task.Title.StartsWith("Fix CH2"), "its task is off the plan and kept in the history");
+        Check(first.Status == ChangeStatus.Fixing && first.Corrective.SequenceEqual([fix1]) && b.Get(fix1) is { State: TaskState.InProgress, PersonFeedback.Count: 0 }, "CH1 and its started task stay; the cancelled report is no longer an instruction of it");
+        Check(Memory(m, b, "task-2") == MemoryStatus.Outdated && !Holds(e, "task-2") && Memory(m, b, "task-3") == MemoryStatus.Verified && Holds(e, "task-3"), "CH1 still holds what it re-opened; nothing else changed");
+        Check(ChangeFlow.IdenticalTo(b, first) is null && b.Project.Status == ProjectStatus.Stopped && b.ResumeBlocker is null && !second.WorkRan, "no duplicate is left; the project waits for Continue");
+        Check(ChangeFlow.Cancel(b, m, e, "CH2") is not null && ChangeFlow.Cancel(b, m, e, "CH9") is not null, "it cannot be cancelled twice");
+        var json = b.ToJson();
+        var back = TaskBoard.Parse(json, "wf", b.Workspace);
+        Check(back.ToJson() == json && back.Project.Changes[1].Status == ChangeStatus.Cancelled && back.Project.CancelledTasks.Single().Task.Id == fix2 && back.NextNumber == b.NextNumber, "it survives a restart; the task number is not used again");
+        Complete(b, fix1, "src/cart.cs"); b.Project.Status = ProjectStatus.Running; m.Observe(b);
+        ChangeFlow.Establish(b);
+        Check(ChangeFlow.Blockers(b) is null && ChangeFlow.Finish(b, m) is null && first.Status == ChangeStatus.Verified && second.Status == ChangeStatus.Cancelled && Memory(m, b, "task-2") == MemoryStatus.Verified, "CH1 alone is verified and the project can be Completed");
+    }
+    {
+        var (b, m, e, _) = Built();
+        var (first, second) = Twice(b, m, e);
+        Complete(b, first.Corrective[0], "src/cart.cs");
+        Check(ChangeFlow.Cancel(b, m, e, "CH2") is null && b.Get(first.Corrective[0]) is { State: TaskState.Completed, PersonFeedback.Count: 1 } && b.Project.CancelledTasks.Count == 1,
+              "when the first fix is already done it stays as it was, with what it was told");
+    }
+    {
+        var (b, m, e, _) = Built();
+        var only = ChangeFlow.Analyse(b, m, e, Report(Text, "R2")).Change!;
+        Check(Memory(m, b, "task-2") == MemoryStatus.Outdated && !Holds(e, "task-2"), "approval re-opened task-2");
+        Check(ChangeFlow.Cancel(b, m, e, only.Id) is null && Memory(m, b, "task-2") == MemoryStatus.Verified && Holds(e, "task-2"),
+              "nothing ran, nothing else holds it and its files are unchanged: memory and evidence are restored: " + only.Note);
+        Check(ChangeFlow.Analyse(b, m, e, Report(Text, "R2")).Change is { Id: "CH2" }, "a cancelled report can be sent again");
+    }
+    {
+        var (b, m, e, folder) = Built();
+        var only = ChangeFlow.Analyse(b, m, e, Report(Text, "R2")).Change!;
+        Write(folder, "src/cart.cs", "v2");
+        Check(ChangeFlow.Cancel(b, m, e, only.Id) is null && Memory(m, b, "task-2") == MemoryStatus.Outdated && !Holds(e, "task-2"), "a file changed meanwhile: nothing is restored without proof");
+        Check(e.Load().Single(r => r.TaskId == "task-2").InvalidatedBy == only.Id, "the record stays marked in the history");
+    }
+    {
+        var (b, m, e, _) = Built();
+        var only = ChangeFlow.Analyse(b, m, e, Report(Text, "R2")).Change!;
+        var fix = b.Get(only.Corrective[0])!;
+        (fix.State, fix.Cost) = (TaskState.InProgress, new TaskCost { Runs = 1, Credits = 8, Input = 100 });
+        Check(string.Join(" ", ChangeFlow.CancelPreview(b, only.Id)).Contains("stay in the workspace"), "the preview warns that started work is not reverted");
+        Check(ChangeFlow.Cancel(b, m, e, only.Id) is null && only.WorkRan && b.Get(fix.Id) is null && only.Note!.Contains("workspace"), "a started task is taken off the plan: " + only.Note);
+        Check(Memory(m, b, "task-2") == MemoryStatus.Outdated && !Holds(e, "task-2"), "its work may be in the files: nothing is restored");
+        Check(Memory(m, b, "task-3") == MemoryStatus.Outdated, "it never reported what it changed, so the dependent is not claimed as verified either");
+        Check(b.Project.CancelledTasks.Single().Task.Cost is { Runs: 1, Credits: 8 } && b.PerVerifiedTask() is { Credits: > 0 } && DashboardModel.Build(b, m, null, null, null).Cost.TotalCredits >= 8, "what it spent is still counted");
+    }
+    {
+        var (b, m, e, _) = Built();
+        var (first, second) = Twice(b, m, e);
+        b.Get(second.Corrective[0])!.State = TaskState.InProgress;
+        first.FinalReview = false;
+        Check(ChangeFlow.Cancel(b, m, e, "CH2") is null && first.FinalReview, "cancelled work that had started: the change that remains owes a final review");
+    }
+    {
+        var (b, m, e, _) = Built();
+        var (first, second) = Twice(b, m, e);
+        b.Get(first.Corrective[0])!.State = TaskState.Pending;
+        Check(ChangeFlow.Cancel(b, m, e, "CH1") is null && Memory(m, b, "task-2") == MemoryStatus.Outdated && !Holds(e, "task-2") && second.Status == ChangeStatus.Fixing, "cancelling the older one instead: the other one still holds task-2");
+        Check(ChangeFlow.Cancel(b, m, e, "CH2") is null && Memory(m, b, "task-2") == MemoryStatus.Verified && Holds(e, "task-2") && b.Tasks.Count == 4, "and cancelling both, with nothing run, gives the project back");
+    }
+    {
+        var (b, m, e, _) = Built();
+        var checkout = ChangeFlow.Analyse(b, m, e, Report("checkout is wrong (R3)", "R3")).Change!;
+        var cart = ChangeFlow.Analyse(b, m, e, Report(Text, "R2")).Change!;     // task-3 depends on task-2: at risk
+        b.Get(cart.Corrective[0])!.State = TaskState.InProgress;
+        Check(ChangeFlow.Cancel(b, m, e, cart.Id) is null && ChangeFlow.Cancel(b, m, e, checkout.Id) is null && Memory(m, b, "task-3") == MemoryStatus.Outdated && !Holds(e, "task-3"),
+              "a dependent that cancelled, started work may have reached is not restored by a later cancellation either");
+    }
+    {
+        var (b, m, e, _) = Built();
+        var before = m.Blueprint.First(i => i.Id == "R2").Text;
+        var c = ChangeFlow.Analyse(b, m, e, Report("Free shipping", reqId: "R2", reqText: "Users add to the cart; shipping is free", kind: ChangeKind.Change)).Change!;
+        var revisions = m.Revisions.Count;
+        Check(ChangeFlow.Cancel(b, m, e, c.Id) is null && m.Blueprint.First(i => i.Id == "R2").Text == before && m.Revisions.Count == revisions + 1 && Memory(m, b, "task-2") == MemoryStatus.Verified && Holds(e, "task-2"),
+              "a rewritten requirement gets its earlier text back as a new revision");
+        var (b2, m2, e2, _) = Built();
+        var c2 = ChangeFlow.Analyse(b2, m2, e2, Report("Free shipping", reqId: "R2", reqText: "Users add to the cart; shipping is free", kind: ChangeKind.Change)).Change!;
+        m2.ChangeRequirement("modify", "R2", "Users add to the cart and save it", null);
+        Check(ChangeFlow.Cancel(b2, m2, e2, c2.Id) is null && m2.Blueprint.First(i => i.Id == "R2").Text == "Users add to the cart and save it" && Memory(m2, b2, "task-2") == MemoryStatus.Outdated && !Holds(e2, "task-2"),
+              "a later edit of the requirement is kept, and nothing verified against the old text is restored");
+    }
+    {
+        var (b, m, e, _) = Built();
+        b.Project.Approval = ApprovalMode.Supervised;
+        var planned = ChangeFlow.Analyse(b, m, e, Report(Text, "R2")).Change!;
+        Check(ChangeFlow.Cancel(b, m, e, planned.Id) is not null, "a report that waits for approval is dismissed, not cancelled");
+        ChangeFlow.Approve(b, m, e, planned.Id, "you");
+        var waiting = ChangeFlow.Analyse(b, m, e, Report(Text + " too", "R2")).Change!;
+        waiting.Text = planned.Text;
+        Check(ChangeFlow.Approve(b, m, e, waiting.Id, "you")?.Contains("identical to CH1") == true && waiting.Status == ChangeStatus.Planned, "a stored duplicate that was not approved yet cannot be approved");
+        Check(ChangeFlow.Dismiss(b, waiting.Id) is null && b.Get(planned.Corrective[0])!.PersonFeedback.Count == 0, "dismissing it also takes its instruction back from the unfinished task");
+        Complete(b, planned.Corrective[0], "src/cart.cs"); b.Project.Status = ProjectStatus.Running; m.Observe(b);
+        ChangeFlow.Establish(b); ChangeFlow.Finish(b, m);
+        Check(planned.Status == ChangeStatus.Verified && ChangeFlow.Cancel(b, m, e, planned.Id) is not null && ChangeFlow.Analyse(b, m, e, Report(Text, "R2")).Change is not null, "a verified change cannot be cancelled, and the same problem can be reported again");
+    }
 }
 
 bool ThrowsInvalid(Action a) { try { a(); return false; } catch (InvalidDataException) { return true; } }
