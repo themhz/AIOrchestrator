@@ -358,7 +358,8 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         {
             var reviewerId = board.ReviewerAgentId!;
             var ids = Known().Blueprint.Where(i => i.Kind == BlueprintKind.Requirement).Select(i => i.Id).ToHashSet();
-            var spec = new ContractSpec<FinalReport>(ContractKind.FinalReview, (answer, _) => Contracts.ParseFinal(answer, ids));
+            var issueIds = board.Project.Issues is { Count: > 0 } registry ? registry.Select(i => i.Id).ToHashSet() : null;
+            var spec = new ContractSpec<FinalReport>(ContractKind.FinalReview, (answer, _) => Contracts.ParseFinal(answer, ids, issueIds));
             var info = new StepInfo(null, "final-review", null, output => (ReviewDecision.TryParse(output, out var d, out _) ? (d!.Approved ? "final review: approved" : doneText) : "final review: no valid decision", null));
             var run = await ContractStep.RunAsync(steps, reviewerId, ExecutionProfiles.ForRole(agents[reviewerId].AsReadOnly(), profile, "final-review", models), spec, prompt, info, where, reviewerId + "/final", ct, Schemas);
             if (run.Cancelled) return (await End(ProjectStatus.Stopped, "Stopped by the user."), null);
@@ -381,6 +382,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             VerifiedState verified;
             try { verified = await FinalVerification.RunAsync(service, gate, board, workspace, ct); }
             catch (OperationCanceledException) { return await End(ProjectStatus.Stopped, "Stopped by the user."); }
+            IssueRegistry.Observe(board, verified);   // a failing check is an issue, a passing one closes its issue: no agent
             if (verified.Infra is { } environment)
                 return await End(ProjectStatus.NeedsAttention, Cut($"Verification could not run (a problem of the environment, not of the application, so nothing is sent back to a Developer): {environment}", 900));
             if (!verified.Passed)
@@ -388,11 +390,15 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
 
             var listed = Listed();
             var key = verified.Key(listed);
-            if (p.FinalKey == key && p.FinalVerdict == "approved") return await End(ProjectStatus.Completed, null);
+            // Completed only with nothing open in the registry
+            async Task<ProjectResult> Passed() => IssueRegistry.Blocking(board) is { Count: > 0 } still
+                ? await End(ProjectStatus.NeedsAttention, Cut("The application was approved, but these issues are still open: " + string.Join("; ", still.Select(i => $"{i.Id} {i.Title}")), 900))
+                : await End(ProjectStatus.Completed, null);
+            if (p.FinalKey == key && p.FinalVerdict == "approved") return await Passed();
             if (p.FinalKey == key)
                 return await End(ProjectStatus.NeedsAttention, $"The final review was not repeated: neither the code nor the verification evidence changed since it. Its findings: {Cut(p.FinalFeedback, 600)}");
 
-            var (ended, final) = await FinalReviewAsync(FinalPrompt(listed, board.Tasks, limits, contract: true) + FinalVerification.Note(verified, board, p.FinalAt), workspace, "final review: problems found");
+            var (ended, final) = await FinalReviewAsync(FinalPrompt(listed, board.Tasks, limits, contract: true) + FinalVerification.Note(verified, board, p.FinalAt) + IssueRegistry.PromptNote(board, verified: true), workspace, "final review: problems found");
             if (ended is not null) return ended;
             p.FinalAt = DateTime.UtcNow;
             var (after, _) = WorkspacePrint.Of(workspace, p.CheckpointExcludes);
@@ -401,8 +407,17 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 (p.FinalKey, p.FinalVerdict) = (null, null);
                 return await End(ProjectStatus.NeedsAttention, "Files changed while the final review ran, so its answer is not about the code that is there now: continue to verify and review again.");
             }
-            (p.FinalKey, p.FinalVerdict) = (key, final!.Approved ? "approved" : "rejected");
-            if (final.Approved) return await End(ProjectStatus.Completed, null);
+            var seen = IssueRegistry.Ingest(board, final!.Problems, verified.Print.Meaning, new HashSet<string>());
+            if (final.Approved) IssueRegistry.ResolveAll(board);
+            else if (final.Problems.Count > 0) IssueRegistry.ResolveUnreported(board, seen);
+            // a rejection that names only known issues (low, violating nothing) does not keep the project from completing
+            var accepted = final.Approved || (final.Problems.Count > 0 && IssueRegistry.Blocking(board).Count == 0);
+            (p.FinalKey, p.FinalVerdict) = (key, accepted ? "approved" : "rejected");
+            if (accepted)
+            {
+                (p.FinalFeedback, p.FinalRequirements) = (null, []);
+                return await Passed();
+            }
             // only a defect of the application names a requirement to rebuild
             p.FinalRequirements = [.. final.Problems.Where(x => x.Category == RequirementProblem.Defect).Select(x => x.Requirement).Where(r => r.Length > 0).Distinct().Take(Contracts.MaxList)];
             var what = final.Problems.Count == 0 || final.Problems.Any(x => x.Category == RequirementProblem.Defect) ? "The final review found problems: "
@@ -613,9 +628,11 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 case ProjectPhase.FinalReview when board.EffectiveMode == ProjectMode.Waterfall:
                 {
                     // the work is in the folder itself: the Reviewer looks at it read-only; problems need a person (a waterfall adds no tasks after the approval)
-                    var (ended, final) = await FinalReviewAsync(FinalPrompt(Listed(), board.Tasks, limits, contract: true), workspace, "final review: problems found");
+                    var (ended, final) = await FinalReviewAsync(FinalPrompt(Listed(), board.Tasks, limits, contract: true) + IssueRegistry.PromptNote(board, verified: false), workspace, "final review: problems found");
                     if (ended is not null) return ended;
-                    if (final!.Approved) return await End(ProjectStatus.Completed, null);
+                    // the findings are recorded; without the app's own verification nothing is closed by a rejection
+                    IssueRegistry.Ingest(board, final!.Problems, WorkspacePrint.Of(workspace, p.CheckpointExcludes).Print?.Meaning ?? "", new HashSet<string>());
+                    if (final.Approved) { IssueRegistry.ResolveAll(board); return await End(ProjectStatus.Completed, null); }
                     return await End(ProjectStatus.NeedsAttention, $"The final review found problems: {Cut(p.FinalFeedback, 600)}");
                 }
                 case ProjectPhase.FinalReview:

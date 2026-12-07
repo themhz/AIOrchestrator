@@ -94,7 +94,7 @@ public sealed class BrowserGate(BrowserSettings settings, string workspace, Brow
     };
 
     // Every step held and the only thing wrong is that opened pages answered 4xx.
-    private static bool OnlyStatuses(BrowserRecord record) => record.Viewports.Where(v => !v.Passed).All(v => v.StepsDone == v.StepsTotal && v.Findings.Count > 0
+    internal static bool OnlyStatuses(BrowserRecord record) => record.Viewports.Where(v => !v.Passed).All(v => v.StepsDone == v.StepsTotal && v.Findings.Count > 0
         && v.Findings.All(f => f.Kind == "status" && BrowserStatus.Code(f.Text) is >= 400 and <= 499));
 
     // The covered criteria of the task's valid specs that no Passed record (still holding) verifies. Empty: nothing is left unverified.

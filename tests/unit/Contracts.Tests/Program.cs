@@ -201,6 +201,9 @@ Console.WriteLine("7. the final review");
     var schema = JsonNode.Parse(Contracts.Schema(ContractKind.FinalReview))!["properties"]!["problems"]!["items"]!["properties"]!.AsObject();
     Check(schema["severity"]!["enum"]![0]!.GetValue<string>() == "high" && schema["category"]!["enum"]![0]!.GetValue<string>() == "defect" && schema["violates"]!["enum"]![0]!.GetValue<string>() == "requirement"
           && new[] { "title", "files", "issue", "pattern" }.All(schema.ContainsKey), "the schema asks for them, the most cautious value first");
+    var named = J(new { approved = false, feedback = "", problems = new[] { new { requirement = "R1", problem = "again", issue = "IS9" } } });
+    Check(Contracts.ParseFinal(named, reqs, new HashSet<string> { "IS1" }).Error is { } e5 && e5.Contains("IS9"), "an issue id the registry does not have is refused");
+    Check(Contracts.ParseFinal(named, reqs, new HashSet<string> { "IS9" }).Error is null && Contracts.ParseFinal(named, reqs).Error is null, "a known one is accepted (and without a registry the field is ignored)");
 }
 
 Console.WriteLine("8. renderings");

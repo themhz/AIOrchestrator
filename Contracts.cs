@@ -520,7 +520,8 @@ public static partial class Contracts
 
     // ---- the final review ------------------------------------------------------------------------------------------------------------------
 
-    public static (FinalReport? Value, string? Error) ParseFinal(string answer, IReadOnlySet<string> requirementIds)
+    // issueIds: the ids of the issue registry the reviewer was shown (null: no registry, the "issue" field is not checked).
+    public static (FinalReport? Value, string? Error) ParseFinal(string answer, IReadOnlySet<string> requirementIds, IReadOnlySet<string>? issueIds = null)
     {
         if (!Read(ContractKind.FinalReview, answer, out var doc, out var error)) return (null, error);
         using (doc)
@@ -539,6 +540,7 @@ public static partial class Contracts
                 var p = report.Problems[i];
                 if (p.Requirement.Length > 0 && !requirementIds.Contains(p.Requirement)) errors.Add($"problems[{i}].requirement: unknown requirement {Short(p.Requirement)} (\"\" for a general problem).");
                 NotEmpty(p.Problem, $"problems[{i}].problem", errors);
+                if (issueIds is not null && p.Issue.Length > 0 && !issueIds.Contains(p.Issue)) errors.Add($"problems[{i}].issue: unknown issue {Short(p.Issue)} (\"\" for a new problem).");
             }
             if (report.Approved && report.Problems.Count > 0) errors.Add("the assessment contradicts itself: an approval lists problems.");
             if (!report.Approved && report.Problems.Count == 0 && report.Feedback.Length == 0) errors.Add("the assessment contradicts itself: a rejection must say what to fix (feedback or problems).");

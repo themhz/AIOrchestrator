@@ -75,6 +75,7 @@ public sealed class ProjectInfo
     private List<Intervention> interventions = [];
     private List<Authorization> authorizations = [];
     private List<Change> changes = [];
+    private List<Issue> issues = [];
     public List<Intervention> Interventions { get { lock (extrasGate) return [.. interventions]; } set { lock (extrasGate) interventions = value ?? []; } }
     public List<Authorization> Authorizations { get { lock (extrasGate) return [.. authorizations]; } set { lock (extrasGate) authorizations = value ?? []; } }
     internal object ExtrasGate => extrasGate;
@@ -82,6 +83,8 @@ public sealed class ProjectInfo
     internal List<Authorization> AuthorizationList => authorizations;
     public List<Change> Changes { get { lock (extrasGate) return [.. changes]; } set { lock (extrasGate) changes = value ?? []; } }   // bug reports and change requests (Phase 6, Changes.cs)
     internal List<Change> ChangeList => changes;
+    public List<Issue> Issues { get { lock (extrasGate) return [.. issues]; } set { lock (extrasGate) issues = value ?? []; } }     // the issue registry (Issues.cs)
+    internal List<Issue> IssueList => issues;
     public List<CancelledTask> CancelledTasks { get; set; } = [];  // unfinished tasks of cancelled changes: off the plan, kept whole for the history and what they spent
 }
 
@@ -1262,6 +1265,10 @@ public sealed class TaskBoard
         if (project.CheckpointKeep is { } keep && (keep < CheckpointStore.MinKeep || keep > CheckpointStore.MaxKeep)) throw Bad("the number of checkpoints kept is invalid.");
         if (project.StallRounds is { } stall && stall != 0 && (stall < 2 || stall > 5)) throw Bad("the no-progress limit is invalid.");
         if (project.Browser is { } browser && browser.Validate() is { } browserProblem) throw Bad("the browser testing settings are invalid: " + browserProblem);
+        {
+            var registry = project.Issues;
+            if (registry.Count > IssueRegistry.MaxIssues || registry.Any(i => !IssueRegistry.Valid(i)) || registry.Select(i => i.Id).Distinct().Count() != registry.Count) throw Bad("the issue registry is invalid.");
+        }
         project.VerifyCommands ??= [];
         if (project.VerifyCommands.Count > global::VerifyCommands.MaxCommands || project.VerifyCommands.Any(c => global::VerifyCommands.Problem(c) is not null)
             || (project.FinalKey?.Length ?? 0) > 200 || (project.FinalVerdict?.Length ?? 0) > 20) throw Bad("the verification settings are invalid.");

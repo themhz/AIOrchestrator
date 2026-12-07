@@ -1497,6 +1497,34 @@ try
             var (dir, board, _, _) = await Setup(driver: driver);
             var r = await Run(dir);
             Check(r.Status == ProjectStatus.NeedsAttention && Finals() == 0 && r.Message!.Contains("wider than the viewport"), "a page that broke since its task is found before any review: " + r.Message);
+            Check(board.Project.Issues is [{ Source: Issue.Browser, Status: IssueStatus.Open }], "and it is an issue of the registry");
+        }
+        {
+            var verdict = Found(("R1", "the stock goes stale", "defect"));
+            var (dir, board, folder, sandbox) = await Setup(final: _ => verdict);
+            await Run(dir);
+            Check(board.Project.Issues is [{ Id: "IS1", Status: IssueStatus.Open, Title: "the stock goes stale" }], "a finding of the final review is an issue of the registry");
+            File.AppendAllText(Path.Combine(folder, "task-1.txt"), "locked");
+            verdict = FinalJson(true);
+            var r = await Continue(dir, board);
+            Check(LastFinal().Contains("issue registry") && LastFinal().Contains("IS1"), "the next review is told what is open, by id");
+            Check(r.Status == ProjectStatus.Completed && board.Project.Issues[0].Status == IssueStatus.Resolved, "an approval of the verified application resolves it: " + r.Message);
+        }
+        {
+            var (dir, board, folder, sandbox) = await Setup();
+            sandbox.Answer = c => c.Contains("test") ? new SandboxRun(1, "Tests: 1 failed", null, 5) : new SandboxRun(0, "ok", null, 5);
+            await Run(dir);
+            Check(board.Project.Issues is [{ Source: Issue.Verification, Status: IssueStatus.Open }], "a failing command is an issue");
+            sandbox.Answer = _ => new SandboxRun(0, "ok", null, 5);
+            File.AppendAllText(Path.Combine(folder, "task-1.txt"), "fixed");
+            var r = await Continue(dir, board);
+            Check(r.Status == ProjectStatus.Completed && board.Project.Issues[0].Status == IssueStatus.Resolved, "which is resolved when the command passes: " + r.Message);
+        }
+        {
+            var cosmetic = JsonSerializer.Serialize(new { approved = false, feedback = "", problems = new[] { new { requirement = "R1", problem = "a label is a pixel off", title = "Label off", severity = "low", category = "defect", violates = "none", files = Array.Empty<string>(), issue = "", pattern = "" } } });
+            var (dir, board, _, _) = await Setup(final: _ => cosmetic);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && board.Project.Issues is [{ Status: IssueStatus.Known }], "only low findings that violate nothing: recorded as known issues, and the project completes: " + r.Message);
         }
         site.Stop();
     }
