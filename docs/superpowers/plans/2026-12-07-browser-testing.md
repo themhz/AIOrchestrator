@@ -108,3 +108,9 @@ MCP browser server, Firefox/WebKit, visual diffing, auth/cart/checkout recipes (
 ## Verification still needed after implementation
 
 One real run: install Chromium, a real web project, defect cycle and an induced infrastructure failure (rename the browser folder); security review of origin blocking and the start-command setting.
+
+## Implementation notes (2026-12-07)
+
+All tasks are implemented on `feature/browser-testing`. Tests run: `Browser.Tests` (incl. real Chromium), `Alerts.Tests`, `Waterfall.Tests`, `Dashboard.Tests`, and the directly affected suites `Approval`, `Change`, `TaskBoard`, `ContextBuilder`, `Contracts`, `Checkpoints`, `ProjectMemory`, `TaskRunner`, `UsageBudget`; e2e `e2e52` (new) and `e2e51` (dashboard). The full ~40 min e2e regression was deliberately not run. Not merged, not pushed.
+
+Manual checks still open: Notifications "Send a test" (Windows toast, ntfy), "Install browser" and "Check now" in a real project, one real run where a Developer writes a spec.

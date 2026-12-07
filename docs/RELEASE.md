@@ -34,6 +34,8 @@ Status: all seven phases of the Part 2 roadmap are implemented and merged locall
 - **Accepted** is a person's decision, not a verification: such tasks stay Outdated / At risk and are shown that way.
 - **Not built in Phase 6/7 (kept simple):** AI wording of corrective tasks, a known-issue memory note for bugs, reopening a Parallel project already merged into your branch, charts, per-iteration cost history, a separate dashboard route, polling (the dashboard updates when the page renders, like the rest of the project panel).
 - **Dashboard:** a very deep dependency chain makes the graph wide (it scrolls); the ring and layout were checked at 1500 and 760 px wide only; elapsed times refresh only on render.
+- **Browser Testing (Part 3):** Waterfall projects only (Parallel / worktree runs do not use it). Chromium (~170 MB) is downloaded only when you press "Install browser" and lives in `%LOCALAPPDATA%\AIOrchestratorrowsers`. The optional start command is run by the Orchestrator through `cmd.exe` in the workspace and is trusted like any command you type: only you can set it. Agents ask for a check with a spec file `.aio/browser/<task>.json`; the real Chromium run is covered by `Browser.Tests` and `e2e52`, the pipeline by `Waterfall.Tests` with a fake browser; no real Codex run has produced a spec yet.
+- **Notifications:** the Windows toast (PowerShell) and the ntfy.sh phone message are tested with fakes only; use "Send a test" in the Notifications panel to check them on your machine.
 - **Platform:** developed and tested on Windows with Edge / Chrome (headless); other platforms and browsers are untested.
 - **Parallel mode** (worktrees, merges, integration approval) is covered by tests with the fake Codex and real Git, not by a real long run.
 
