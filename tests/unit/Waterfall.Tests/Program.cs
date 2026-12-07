@@ -1018,6 +1018,114 @@ try
             Check(r2.Status == ProjectStatus.Completed && ch.Status == ChangeStatus.Accepted && ch.Settled && ch.Note!.Contains("without full re-verification") && !Names().Any(n => n.EndsWith(":task-1")), "and the project is then Completed, the change recorded as Accepted (never Verified): " + r2.Status + " " + r2.Message);
         }
     }
+    Console.WriteLine("Part 3. Browser Testing in the pipeline: evidence for the Reviewer, defects vs infrastructure, waiting without looping the Developer");
+    {
+        var sitePort = 21000 + Random.Shared.Next(900);
+        var site = new System.Net.HttpListener(); site.Prefixes.Add($"http://127.0.0.1:{sitePort}/"); site.Start();
+        _ = Task.Run(async () => { while (site.IsListening) { try { var c = await site.GetContextAsync(); c.Response.StatusCode = 200; c.Response.Close(); } catch (Exception) { } } });
+        string DevFor(string p) { var id = System.Text.RegularExpressions.Regex.Match(p, @"[Tt]ask (task-\d+)").Groups[1].Value; return JsonSerializer.Serialize(new { status = "done", summary = "built " + id, filesChanged = new[] { id + ".txt" }, commands = Array.Empty<object>(), decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" }); }
+        var oneTask = PlanT(("a", "Shop page", ["works"], [], "normal"));
+        var twoIndependent = PlanT(("a", "Shop page", ["works"], [], "normal"), ("b", "Docs", ["works"], [], "normal"));
+        const string SpecJson = """{"version":1,"covers":["AC1"],"steps":[{"op":"goto","url":"/"},{"op":"expect","kind":"visible","selector":"h1"}]}""";
+        BrowserRunResult Pass() => new(BrowserOutcome.Passed, [new ViewportResult(1440, [], 2, 2), new ViewportResult(390, [], 2, 2)], [], null, null, 7);
+        BrowserRunResult Defect() => new(BrowserOutcome.Failed, [new ViewportResult(390, [new BrowserFinding("overflow", "The page is wider than the viewport (900 px of content in 390 px)")], 2, 2)], [], null, null, 7);
+        BrowserRunResult Infra() => BrowserRunResult.Infrastructure(InfraKind.NotInstalled, "Chromium is not installed.");
+        async Task<(ProjectDirector Dir, TaskBoard Board, string Folder, BrowserEvidence Ev, CheckpointStore Store)> Setup(string plan, FakeBrowser driver, Func<string, string>? review = null, bool spec = true, bool enabled = true, string specJson = SpecJson)
+        {
+            Reset();
+            var store = new CheckpointStore(Path.Combine(temp, "cpb" + ++folderNo)); var folder = NewFolder();
+            if (spec) { Directory.CreateDirectory(Path.Combine(folder, ".aio", "browser")); File.WriteAllText(Path.Combine(folder, ".aio", "browser", "task-1.json"), specJson); }
+            var (dir, board, f) = await Approved(Team(pm: _ => plan, dev: DevFor, review: review ?? (p => ReviewJson(p)), final: _ => FinalJson(true), strict: true, checkpoints: store, folder: folder));
+            if (enabled) board.Project.Browser = new BrowserSettings { Enabled = true, BaseUrl = $"http://127.0.0.1:{sitePort}" };
+            dir.BrowserDriver = driver;
+            return (dir, board, f, new BrowserEvidence(store.BrowserPath("flow", f), store.BrowserFolder("flow", f), f), store);
+        }
+        int Ran(string agent, string task) { lock (calls) return calls.Count(c => c.Agent == agent && c.Task == task); }
+
+        // a passing check: the Developer is told how to ask, the Reviewer gets the evidence, the task is Verified and the memory says how
+        {
+            var driver = new FakeBrowser(_ => Pass());
+            var (dir, board, folder, ev, _) = await Setup(oneTask, driver);
+            var r = await Run(dir);
+            var t = board.Get("task-1")!;
+            var devPrompt = calls.First(c => c.Agent == "DevOne").Prompt; var revPrompt = calls.First(c => c.Agent == "Reviewer" && c.Task == "task-1").Prompt;
+            Check(r.Status == ProjectStatus.Completed && t.ReviewApproved && t.BrowserNote!.Contains("AC1") && t.BrowserNote.Contains("BE1") && driver.Calls == 1, "a passing browser check: the project completes, the task is Verified and says what the browser verified: " + r.Message);
+            Check(devPrompt.Contains(".aio/browser/task-1.json") && devPrompt.Contains("you cannot open a browser"), "the Developer is told how to request a check (and not to start a browser)");
+            Check(revPrompt.Contains("Browser evidence") && revPrompt.Contains("BE1 task-1.json: Passed at 1440, 390 px, covers AC1") && revPrompt.Contains("untrusted"), "the Reviewer gets the evidence, marked as untrusted data");
+            Check(ev.Passing("task-1", "AC1")?.Id == "BE1", "the evidence verifies AC1");
+        }
+        // a defect of the application goes back to the Developer once; the Reviewer is not paid until the browser agrees
+        {
+            var driver = new FakeBrowser(n => n == 1 ? Defect() : Pass());
+            var (dir, board, _, ev, _) = await Setup(oneTask, driver);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && Ran("DevOne", "task-1") == 2 && Ran("Reviewer", "task-1") == 1 && driver.Calls == 2, "a defect: the Developer corrects it once, the browser re-checks, the Reviewer reviews once (dev 2, review 1, browser 2): " + r.Message);
+            Check(calls.Where(c => c.Agent == "DevOne" && c.Task == "task-1").Last().Prompt.Contains("wider than the viewport"), "the Developer's correction prompt carries the finding");
+        }
+        // the test environment fails: the Developer is NOT asked again, nothing is verified, an independent task goes on, the project says what to do
+        {
+            var driver = new FakeBrowser(_ => Infra());
+            var (dir, board, folder, ev, _) = await Setup(twoIndependent, driver);
+            var r = await Run(dir);
+            var t1 = board.Get("task-1")!; var t2 = board.Get("task-2")!;
+            Check(r.Status == ProjectStatus.NeedsAttention && t1.State == TaskState.InReview && t1.BrowserHold is not null && !t1.ReviewApproved, "infrastructure failure: task-1 waits (not Blocked, not Rejected, not Verified)");
+            Check(Ran("DevOne", "task-1") == 1 && Ran("Reviewer", "task-1") == 0 && driver.Calls == 1 && t1.Rounds == 0, "the Developer ran once and is not asked again; no review was paid; the browser was tried once");
+            Check(t2.State == TaskState.Completed && t2.ReviewApproved, "the independent task-2 went on and completed");
+            Check(r.Message!.Contains("Install browser") && r.Message.Contains("not asked again") && board.BrowserHeld.Count == 1, "one specific message says what to do: " + r.Message);
+            Check(ev.Passing("task-1", "AC1") is null && ev.Load() is [{ Outcome: "Infrastructure", Infra: "NotInstalled" }], "no acceptance criterion is verified; the failure is recorded as evidence of the environment");
+            // Retry: only the browser step runs again
+            driver.Next = _ => Pass();
+            Check(board.RetryBrowser("task-1") is null && board.Get("task-1")!.BrowserHold is null, "(Retry clears the wait)");
+            board.ResumeProject(); Reset();
+            var r2 = await Run(dir);
+            Check(r2.Status == ProjectStatus.Completed && Ran("DevOne", "task-1") == 0 && Ran("Reviewer", "task-1") == 1 && board.Get("task-1")!.ReviewApproved && driver.Calls == 2, "after Retry: the browser passes, the Reviewer reviews, the Developer never ran again: " + r2.Message);
+        }
+        // the person goes on without browser evidence: reviewed, completed, never Verified, and the memory says so
+        {
+            var store = new ProjectMemoryStore(Path.Combine(temp, "memb" + folderNo));
+            var driver = new FakeBrowser(_ => Infra());
+            var (dir, board, folder, _, _) = await Setup(oneTask, driver);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.WaiveBrowser("task-1") is null && board.Get("task-1")!.BrowserWaived, "(the person waives the browser evidence)");
+            board.ResumeProject(); Reset();
+            var r2 = await Run(dir);
+            var t = board.Get("task-1")!;
+            Check(r2.Status == ProjectStatus.Completed && t.State == TaskState.Completed && !t.ReviewApproved && driver.Calls == 1, "it completes after the review, but is NOT Verified (the browser never ran again): " + r2.Message);
+            Check(calls.First(c => c.Agent == "Reviewer" && c.Task == "task-1").Prompt.Contains("WITHOUT browser evidence"), "the Reviewer is told the browser evidence was waived");
+            var m = new ProjectMemory("flow", folder); m.Observe(board);
+            Check(m.Entries.Any(e => e.Key.StartsWith("done:") && e.Status == MemoryStatus.Assumed && e.Text.Contains("waived")) && !m.Entries.Any(e => e.Key.StartsWith("done:") && e.Status == MemoryStatus.Verified), "the memory keeps it Assumed and says why, never Verified");
+        }
+        // safety net: an approval of a criterion the browser covers, with no passing run that still holds, is not accepted
+        {
+            var driver = new FakeBrowser(_ => Pass());
+            BrowserEvidence? ev0 = null; var reviews = 0;
+            var (dir, board, _, ev, _) = await Setup(oneTask, driver, review: p => { if (++reviews == 1) ev0!.Invalidate(["task-1"], "CH9"); return ReviewJson(p); });
+            ev0 = ev;
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && reviews == 2 && Ran("DevOne", "task-1") == 2 && driver.Calls == 2, "an approval whose browser evidence was invalidated meanwhile is not accepted: the task goes back and is re-checked (reviews " + reviews + ", dev " + Ran("DevOne", "task-1") + ", browser " + driver.Calls + "): " + r.Message);
+            Check(board.Get("task-1")!.Rounds == 1, "(it counted as one round)");
+        }
+        // no spec file, or browser testing off: today's behaviour byte for byte
+        {
+            var driver = new FakeBrowser(_ => Pass());
+            var (dir, board, _, _, _) = await Setup(oneTask, driver, spec: false);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && driver.Calls == 0 && !calls.First(c => c.Agent == "Reviewer" && c.Task == "task-1").Prompt.Contains("Browser evidence") && board.Get("task-1")!.BrowserNote is null, "browser testing on but no spec: no browser, no evidence block, the task is reviewed as before");
+            var driver2 = new FakeBrowser(_ => Pass());
+            var (dir2, board2, _, _, _) = await Setup(oneTask, driver2, enabled: false);
+            var r2 = await Run(dir2);
+            Check(r2.Status == ProjectStatus.Completed && driver2.Calls == 0 && !calls.First(c => c.Agent == "DevOne").Prompt.Contains("Browser checks") && board2.Project.Browser is null, "browser testing off (every existing project): no instruction, no browser");
+        }
+        // an invalid request is a defect of the request: the Developer is told, the browser never starts
+        {
+            var driver = new FakeBrowser(_ => Pass());
+            var (dir, board, _, _, _) = await Setup(oneTask, driver, specJson: """{"version":1,"steps":[{"op":"goto","url":"https://evil.example/"}]}""");
+            var r = await Run(dir);
+            Check(driver.Calls == 0 && calls.Where(c => c.Agent == "DevOne").Skip(1).FirstOrDefault()?.Prompt.Contains("is not valid") == true && calls.Where(c => c.Agent == "DevOne").Skip(1).First().Prompt.Contains("not an authorized address"), "an invalid or unauthorized request never starts a browser; the Developer is told exactly what is wrong");
+        }
+        site.Stop();
+    }
+
 }
 finally
 {
@@ -1105,4 +1213,11 @@ sealed class PmFake(Func<string, string> answer, List<Call> calls) : Agent("Proj
         await Task.Delay(20, ct);
         return StructuredOutput.Fit(OutputSchema, answer(prompt), prompt, Strict);
     }
+}
+
+sealed class FakeBrowser(Func<int, BrowserRunResult> run) : IBrowserDriver
+{
+    public int Calls { get; private set; }
+    public Func<int, BrowserRunResult> Next { get; set; } = run;
+    public Task<BrowserRunResult> RunAsync(BrowserSpec spec, BrowserSettings settings, Action<BrowserProgress>? progress, CancellationToken ct) => Task.FromResult(Next(++Calls));
 }

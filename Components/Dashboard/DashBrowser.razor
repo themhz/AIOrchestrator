@@ -1,0 +1,62 @@
+@* Browser Testing: what the browser is doing now, what waits because the test ENVIRONMENT failed, and every run with its verdict per viewport, findings and screenshots. Display of stored data only; a screenshot is read when asked for. *@
+<div class="dash-browser" data-browser-tab="true">
+    @if (Model.BrowserLive is { } live)
+    {
+        <p class="dash-chip dash-st-active dash-browser-live" data-browser-live="true">▶ Browser: @live.TaskId · @live.Spec · @live.Width px · @live.Step</p>
+    }
+    @foreach (var w in Model.BrowserWaits)
+    {
+        <p class="hint dash-browser-wait" data-task="@w.TaskId"><span class="alert-mark" aria-hidden="true">!</span> <b>@w.TaskId</b> waits for you: the browser check could not run (the test environment failed, not the application). @w.Reason</p>
+    }
+    @if (Model.Browser.Count == 0)
+    {
+        <p class="dash-empty">@(Model.BrowserEnabled ? "No browser run yet. A task gets one when its Developer writes .aio/browser/task-N.json." : "Browser Testing is off for this project (see Browser Testing in the project panel).")</p>
+    }
+    @foreach (var r in Model.Browser)
+    {
+        <article class="dash-brow" data-id="@r.Id" data-task="@r.TaskId" data-outcome="@r.Outcome">
+            <h4>
+                <b>@r.Id</b>
+                <button class="secondary dash-chipbtn" @onclick="() => SelectTask(r.TaskId)">@r.TaskId</button>
+                <span class="dash-muted">@r.Spec</span>
+                <span class="dash-chip dash-bo-@r.Outcome.ToLowerInvariant()">@OutcomeLabel(r)</span>
+                @if (r.Outcome == "Passed" && !r.Holds) { <span class="dash-chip dash-st-outdated" title="@r.Why">no longer holds</span> }
+            </h4>
+            @if (r.Covers.Count > 0) { <p class="dash-muted">Evidence for @string.Join(", ", r.Covers)@(r.Outcome == "Passed" && r.Holds ? "" : " - not verified by this run")</p> }
+            @if (r.Detail is not null) { <p class="hint">@r.Infra: @r.Detail</p> }
+            <ul class="dash-facts">
+                @foreach (var v in r.Viewports)
+                {
+                    <li data-width="@v.Width" data-passed="@v.Passed"><b>@v.Width px</b> @(v.Passed ? "✔ passed" : "✗ " + v.StepsDone + " of " + v.StepsTotal + " steps")
+                        @foreach (var f in v.Findings) { <div class="dash-finding">@f</div> }
+                    </li>
+                }
+            </ul>
+            @if (r.Shots.Count > 0)
+            {
+                <div class="dash-chips">
+                    @foreach (var s in r.Shots)
+                    {
+                        var key = r.Id + "/" + s.File; var rid = r.Id; var file = s.File;
+                        <button class="secondary dash-chipbtn" data-shot="@file" aria-pressed="@(shown == key)" @onclick="() => Toggle(key)">@s.Width px · @s.Name</button>
+                    }
+                </div>
+                @if (shown is not null && shown.StartsWith(r.Id + "/", StringComparison.Ordinal))
+                {
+                    var uri = Screenshot?.Invoke(r.Id, shown[(r.Id.Length + 1)..]);
+                    if (uri is not null) { <img class="dash-shot" src="@uri" alt="Screenshot @shown" /> } else { <p class="dash-muted">The screenshot is no longer stored.</p> }
+                }
+            }
+        </article>
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public DashboardModel Model { get; set; } = null!;
+    [Parameter] public Func<string, string, string?>? Screenshot { get; set; }
+    [Parameter] public EventCallback<DashSel> OnSelect { get; set; }
+    private string? shown;
+    private Task SelectTask(string id) => OnSelect.InvokeAsync(new DashSel("task", id));
+    private void Toggle(string key) => shown = shown == key ? null : key;
+    private static string OutcomeLabel(BrowserRow r) => r.Outcome switch { "Passed" => "✔ Passed", "Failed" => "✗ Application defect", "Infrastructure" => "! Environment: " + r.Infra, _ => r.Outcome };
+}

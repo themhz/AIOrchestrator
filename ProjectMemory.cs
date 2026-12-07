@@ -451,7 +451,8 @@ public sealed partial class ProjectMemory(string workflow, string? workspace)
                         // a completion is Verified only with the Reviewer's approval; completed by hand, or with its review left to the final
                         // review, it is Assumed and says so
                         var (status, text) = state != TaskState.Completed ? (MemoryStatus.Verified, $"{t.Id} is Blocked: {t.Note ?? "no reason given."}")
-                            : t.ReviewApproved ? (MemoryStatus.Verified, $"{t.Id} completed (approved by the Reviewer): {t.Title}")
+                            : t.ReviewApproved ? (MemoryStatus.Verified, $"{t.Id} completed (approved by the Reviewer{(t.BrowserNote is null ? "" : "; " + t.BrowserNote)}): {t.Title}")
+                            : t.BrowserWaived ? (MemoryStatus.Assumed, $"{t.Id} completed (browser verification was waived by the person: not verified in a browser): {t.Title}")
                             : t.ReviewDeferred ? (MemoryStatus.Assumed, $"{t.Id} completed (its review is left to the final review): {t.Title}")
                             : (MemoryStatus.Assumed, $"{t.Id} completed (no Reviewer approval recorded): {t.Title}");
                         // a completion names the files of the Developer's validated report (those inside the project); a Verified one keeps their hashes

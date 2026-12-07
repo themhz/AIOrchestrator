@@ -163,6 +163,32 @@ Console.WriteLine("5. empty, damaged and large projects");
     Check(dbig.Total == 200 && dbig.Tasks[199].Layer == 199 && sw.ElapsedMilliseconds < 2000 && Math.Abs(dbig.Cost.TaskCredits - 20) < 1e-6, $"200 tasks: layered, built in {sw.ElapsedMilliseconds} ms");
 }
 
+Console.WriteLine("Browser Testing");
+{
+    var (b, m, folder) = Finished();
+    var rec = new BrowserRecord { Id = "BE1", TaskId = "task-2", Spec = "task-2.json", Covers = ["AC1"], Outcome = "Passed", At = DateTime.UtcNow, Viewports = [new BrowserViewportRecord { Width = 1440, Passed = true, StepsDone = 2, StepsTotal = 2 }, new BrowserViewportRecord { Width = 390, Passed = true, StepsDone = 2, StepsTotal = 2 }],
+        Shots = [new BrowserShotRecord { Width = 390, Name = "home", File = "BE1-390-home.png" }] };
+    var bad = new BrowserRecord { Id = "BE2", TaskId = "task-3", Spec = "task-3.json", Outcome = "Failed", At = DateTime.UtcNow.AddMinutes(1), Viewports = [new BrowserViewportRecord { Width = 390, Passed = false, StepsDone = 1, StepsTotal = 2, Findings = [new BrowserFinding("overflow", "wider than the viewport")] }] };
+    var infra = new BrowserRecord { Id = "BE3", TaskId = "task-4", Spec = "task-4.json", Outcome = "Infrastructure", Infra = "NotInstalled", InfraDetail = "Chromium is not installed.", At = DateTime.UtcNow.AddMinutes(2) };
+    b.Project.Browser = new BrowserSettings { Enabled = true };
+    var d0 = DashboardModel.Build(b, m, [], [], []);
+    Check(d0.BrowserEnabled && d0.Browser.Count == 0 && d0.BrowserLive is null && d0.BrowserWaits.Count == 0, "no run yet: enabled, nothing to show");
+    var d1 = DashboardModel.Build(b, m, [], [], [], [(rec, true, null), (bad, true, null), (infra, false, "freshness cannot be established")], new BrowserLive("task-2", "task-2.json", 390, "click a.nav", DateTime.UtcNow));
+    Check(d1.Browser.Select(r => r.Id).SequenceEqual(["BE3", "BE2", "BE1"]), "runs are listed newest first");
+    Check(d1.Browser.Single(r => r.Id == "BE2").Viewports[0].Findings.Single() == "overflow: wider than the viewport" && d1.Browser.Single(r => r.Id == "BE2").Outcome == "Failed", "an application defect shows its findings");
+    Check(d1.Browser.Single(r => r.Id == "BE3").Infra == "NotInstalled" && d1.Browser.Single(r => r.Id == "BE3").Detail == "Chromium is not installed.", "an environment failure is labelled as such and keeps its detail (it is not an application defect)");
+    Check(d1.Browser.Single(r => r.Id == "BE1").Shots.Single().File == "BE1-390-home.png" && d1.Browser.Single(r => r.Id == "BE1").Holds, "a passed run lists its screenshots and says it still holds");
+    Check(d1.BrowserLive is { TaskId: "task-2", Width: 390 } && d1.BrowserLive.Step == "click a.nav", "the live browser activity is shown");
+    b.Get("task-3")!.State = TaskState.InReview; b.Get("task-3")!.Result = "r"; b.HoldForBrowser("task-3", "Browser verification of task-3 could not run (NotInstalled). Install browser.");
+    var d2 = DashboardModel.Build(b, m, [], [], []);
+    Check(d2.BrowserWaits is [{ TaskId: "task-3" }] && d2.Task("task-3")!.Why.Contains("test environment failed") && d2.Task("task-3")!.Standing == Standing.InReview, "a task waiting for the browser says the environment failed, and is not Verified");
+    b.WaiveBrowser("task-3"); b.Get("task-3")!.State = TaskState.Completed; b.Get("task-3")!.ReviewApproved = false;
+    var d3 = DashboardModel.Build(b, m, [], [], []);
+    Check(d3.Task("task-3")!.Standing == Standing.Completed && d3.Task("task-3")!.Why.Contains("without browser evidence"), "a task accepted without browser evidence is Completed, never Verified, and says why");
+    var old = new TaskBoard("wf", Fresh("old"));
+    Check(DashboardModel.Build(old, null, [], [], []) is { BrowserEnabled: false, Browser.Count: 0 }, "a project without browser settings (every existing project) shows nothing");
+}
+
 try { Directory.Delete(temp, true); } catch (IOException) { }
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;

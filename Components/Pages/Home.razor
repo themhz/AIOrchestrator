@@ -39,6 +39,7 @@
         <button class="secondary mem-open" @onclick="ToggleMemory" @onclick:stopPropagation>Shared Memory</button>
         <button class="secondary hist-open" @onclick="OpenHistory" @onclick:stopPropagation>Execution History</button>
         <button class="secondary lim-open" @onclick="OpenLimits" @onclick:stopPropagation>Usage Limits</button>
+        <button class="secondary alerts-open" @onclick="OpenAlerts" @onclick:stopPropagation title="Windows and phone notifications when a project stops or is blocked">Notifications</button>
         <button class="secondary" @onclick="OpenMcp" @onclick:stopPropagation>MCP Servers</button>
         <button class="secondary" @onclick="AddIf" @onclick:stopPropagation disabled="@running">+ Add IF</button>
         <button class="secondary" @onclick="AddLoop" @onclick:stopPropagation disabled="@(running || loopSlot is not null)"
@@ -700,7 +701,7 @@
                 {
                     <p class="mcp-meta proj-hint">@blocker</p>
                 }
-                <p class="proj-status">Status: <b class="proj-status-text proj-status-@pj.Status.ToString().ToLowerInvariant()">@StatusLabel(pj.Status)</b>@if (pj.Status != ProjectStatus.Idle) { <span class="mcp-meta"> · phase: @pj.Phase</span> }@if (pj.Message is not null) { <span class="mcp-meta proj-message"> — @pj.Message</span> }</p>
+                <p class="proj-status">Status: <b class="proj-status-text proj-status-@pj.Status.ToString().ToLowerInvariant()">@StatusLabel(pj.Status)</b>@if (pj.Status != ProjectStatus.Idle) { <span class="mcp-meta"> · phase: @pj.Phase</span> }@if (pj.Message is not null) { <span class="mcp-meta proj-message">@if (NeedsPerson(pj.Status)) { <span class="alert-mark" aria-hidden="true">!</span> } — @pj.Message</span> }</p>
                 <ol class="proj-phases">
                     @foreach (var (phase, label) in ProjectPhases)
                     {
@@ -945,6 +946,7 @@
                         }
                     </details>
                 }
+                @BrowserWaitPanel
                 @SteerPanel
                 @ChangesPanel
                 @ChatPanel
@@ -953,6 +955,7 @@
                     <p class="hint proj-external">@outside <button class="secondary proj-external-dismiss" @onclick="DismissExternalNotice">Dismiss</button></p>
                 }
                 @CheckpointsPanel
+                @BrowserSettingsPanel
                 <p class="mcp-meta">History, usage and cost: one Execution History record per project. The Task Board shows every task with its branch, worktree and integration status.</p>
             }
         </div>
@@ -980,6 +983,8 @@
             </header>
             <div class="dash-body">
                 <DashStrip Model="dm" />
+                @if (BudgetPauseText is { } pausedFor) { <p class="dash-strip-message is-alert dash-paused"><span class="alert-mark" aria-hidden="true">!</span> @pausedFor</p> }
+                @if (alertLastProblem is not null) { <p class="hint dash-alert-problem">@alertLastProblem</p> }
                 @if (projNotice is not null) { <p class="@(projNoticeIsError ? "hint" : "mcp-meta") dash-notice">@projNotice</p> }
                 @if (dblocker is not null && !running) { <p class="mcp-meta dash-blocker">@dblocker</p> }
                 @if (dm.Agents.Count > 0)
@@ -995,6 +1000,7 @@
                         }
                     </div>
                 }
+                @if (dm.BrowserLive is { } liveBrowser) { <p class="dash-chip dash-st-active dash-browser-live" data-browser-live="true">▶ Browser: @liveBrowser.TaskId · @liveBrowser.Width px · @liveBrowser.Step</p> }
                 <div class="dash-grid">
                     <section class="dash-col dash-col-ring" aria-label="Lifecycle and inspector">
                         <DashRing Model="dm" Selected="dashSel" OnSelect="DashSelect" />
@@ -1025,10 +1031,12 @@
                                 @if (projCheckpoints.Count == 0 && projEvidence.Count == 0 && projCheckpointError is null) { <p class="dash-empty">No checkpoint or test evidence yet: the first checkpoint is taken before the first task.</p> }
                                 @CheckpointsPanel
                             }
+                            else if (dashTab == "browser") { <DashBrowser Model="dm" Screenshot="BrowserShotUri" OnSelect="DashSelect" /> }
                             else { <DashCost Model="dm" Budget="BudgetView" OnSelect="DashSelect" /> }
                         </div>
                     </section>
                     <aside class="dash-col dash-col-dock" aria-label="Chat and requests">
+                        @BrowserWaitPanel
                         @ChatPanel
                         @SteerPanel
                     </aside>
@@ -1253,6 +1261,30 @@
                 </div>
                 <p class="mcp-meta wf-folder">Stored in @TaskStore.Directory (not in the workspace). Nothing is assigned or run automatically.</p>
             }
+        </div>
+    }
+
+    @if (alertsOpen)
+    {
+        @* Notifications: a Windows toast and an optional phone message (ntfy) when a project stops, is blocked or fails. The ntfy topic is the only thing that leaves this computer, and only when it is set. *@
+        <div class="backdrop" @onclick="CloseAlerts" @onclick:stopPropagation></div>
+        <div class="form-panel alerts-panel" @onclick:stopPropagation>
+            <h2>Notifications</h2>
+            <p class="mcp-meta">Sent when a project fails, is blocked, needs your attention or approval, or pauses because of the budget. Never for a project that completes or that you stop yourself.</p>
+            <label class="alerts-row"><input type="checkbox" class="alerts-windows" @bind="alertEdit.Windows" /> Windows notification</label>
+            <label for="alerts-topic">Phone (ntfy) topic - empty: no phone notification</label>
+            <input id="alerts-topic" class="alerts-topic" @bind="alertEdit.NtfyTopic" @bind:event="oninput" autocomplete="off" spellcheck="false" placeholder="e.g. aiorch-3f9c1a7d52b04e68a1c9" />
+            <label for="alerts-server">ntfy server</label>
+            <input id="alerts-server" class="alerts-server" @bind="alertEdit.NtfyServer" autocomplete="off" spellcheck="false" />
+            <p class="mcp-meta">On your phone: install the free ntfy app and subscribe to the same topic. The reason text (secrets removed) is sent to the server; the topic works like a password, so keep it long and private.</p>
+            @if (alertError is not null) { <p class="hint alerts-error">@alertError</p> }
+            @if (alertNotice is not null) { <p class="mcp-meta alerts-notice">@alertNotice</p> }
+            <div class="form-actions">
+                <button class="alerts-save" @onclick="SaveAlerts">Save</button>
+                <button class="secondary alerts-test" @onclick="TestAlerts" disabled="@alertBusy">Send a test</button>
+                <button class="secondary alerts-newtopic" @onclick="NewAlertTopic">New random topic</button>
+                <button class="secondary alerts-close" @onclick="CloseAlerts">Close</button>
+            </div>
         </div>
     }
 
@@ -2006,6 +2038,57 @@
     </div>;
 
     // The usage budget: its field, the progress bar and the numbers. Everything here is an estimate, and the note says so.
+    private RenderFragment BrowserWaitPanel => @<div class="proj-frag">
+        @if (board is { } bwBoard && bwBoard.BrowserHeld is { Count: > 0 } heldTasks)
+        {
+            <div class="proj-browser-wait" role="alert">
+                <p><span class="alert-mark" aria-hidden="true">!</span> <b>Browser verification could not run</b> - the test environment failed, not the application. The Developer is not asked again and nothing is marked verified.</p>
+                @foreach (var held in heldTasks)
+                {
+                    var heldId = held.Id;
+                    <div class="proj-browser-wait-row" data-task="@heldId">
+                        <p><b>@heldId</b> <span class="mcp-meta">@held.BrowserHold</span></p>
+                        <div class="form-actions">
+                            @if (BrowserInstall.Status() != BrowserInstallState.Installed) { <button class="bw-install" @onclick="() => InstallAndRetryAsync(heldId)" disabled="@(ProjectActive || bwBusy)">@(bwBusy ? "Installing..." : "Install browser, then retry")</button> }
+                            <button class="secondary bw-retry" @onclick="() => RetryBrowserAsync(heldId)" disabled="@(ProjectActive || bwBusy)">Retry the browser check</button>
+                            <button class="secondary bw-waive" @onclick="() => WaiveBrowserAsync(heldId)" disabled="@(ProjectActive || bwBusy)" title="The Reviewer still reviews; the task is never marked Verified">Continue without browser evidence</button>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+    </div>;
+
+    private RenderFragment BrowserSettingsPanel => @<div class="proj-frag">
+        @{ EnsureBrowserForm(); }
+        <details class="proj-browser">
+            <summary>Browser Testing - headless Chromium run by the Orchestrator (@(board!.Project.Browser is { Enabled: true } ? "on" : "off"))</summary>
+            <p class="mcp-meta">Agents never open a browser. A Developer asks for a check by writing <code>.aio/browser/task-N.json</code>; the Orchestrator starts the app, runs it at each viewport, and gives the result to the Reviewer. Waterfall projects only. Only the addresses below can be opened.</p>
+            <p class="mcp-meta bw-status">Chromium: <b>@(BrowserInstall.Status() == BrowserInstallState.Installed ? "installed" : "not installed")</b> <span class="mcp-meta">(@BrowserInstall.Folder)</span></p>
+            <label class="alerts-row"><input type="checkbox" class="bw-enabled" @bind="bwEdit.Enabled" disabled="@ProjectSettingsLocked" /> Browser Testing on for this project</label>
+            <label for="bw-base">App address (base URL)</label>
+            <input id="bw-base" class="bw-base" @bind="bwEdit.BaseUrl" disabled="@ProjectSettingsLocked" autocomplete="off" spellcheck="false" />
+            <label for="bw-start">Start command (run by the Orchestrator in the workspace when the app does not answer; empty: you start it yourself)</label>
+            <input id="bw-start" class="bw-start" @bind="bwEdit.StartCommand" disabled="@ProjectSettingsLocked" autocomplete="off" spellcheck="false" placeholder="e.g. php artisan serve --port 8123" />
+            <label for="bw-ready">Ready path</label>
+            <input id="bw-ready" class="bw-ready" @bind="bwEdit.ReadyPath" disabled="@ProjectSettingsLocked" autocomplete="off" spellcheck="false" />
+            <label for="bw-viewports">Viewport widths in px (1 to 3; default desktop, tablet, mobile)</label>
+            <input id="bw-viewports" class="bw-viewports" @bind="bwViewports" disabled="@ProjectSettingsLocked" autocomplete="off" />
+            <label for="bw-origins">Further authorized origins (comma separated, e.g. http://127.0.0.1:9000)</label>
+            <input id="bw-origins" class="bw-origins" @bind="bwOrigins" disabled="@ProjectSettingsLocked" autocomplete="off" spellcheck="false" />
+            <label for="bw-timeout">Time limit of one run (seconds)</label>
+            <input id="bw-timeout" class="bw-timeout" type="number" @bind="bwEdit.TimeoutSeconds" disabled="@ProjectSettingsLocked" />
+            @if (bwError is not null) { <p class="hint bw-error">@bwError</p> }
+            @if (bwNotice is not null) { <p class="mcp-meta bw-notice">@bwNotice</p> }
+            @if (bwCheck is not null) { <p class="mcp-meta bw-check">@bwCheck</p> }
+            <div class="form-actions">
+                <button class="bw-save" @onclick="SaveBrowser" disabled="@ProjectSettingsLocked">Save</button>
+                <button class="secondary bw-install-btn" @onclick="InstallBrowserAsync" disabled="@(bwBusy || BrowserInstall.Status() == BrowserInstallState.Installed)">@(bwBusy ? "Working..." : "Install browser")</button>
+                <button class="secondary bw-check-btn" @onclick="CheckBrowserNowAsync" disabled="@(bwBusy || BrowserInstall.Status() != BrowserInstallState.Installed)">Check now</button>
+            </div>
+        </details>
+    </div>;
+
     private RenderFragment SteerPanel => @<div class="proj-frag">
         @{ var pj = board!.Project; }
                 <details class="proj-steer" open>

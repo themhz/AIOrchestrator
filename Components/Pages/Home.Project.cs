@@ -74,6 +74,7 @@ public partial class Home
     private IReadOnlyList<Checkpoint> projCheckpoints = [];
     private string? projCheckpointError;
     private IReadOnlyList<(EvidenceRecord Record, bool Valid, string? Why)> projEvidence = [];
+    private IReadOnlyList<(BrowserRecord Record, bool Holds, string? Why)> projBrowser = [];   // Browser Testing evidence (BrowserEvidence.cs)
     private string projRestoreId = "", projRestoreTyped = "", projExcludesText = "";
     private RestoreOutcome? projRestoreOutcome;
 
@@ -92,9 +93,11 @@ public partial class Home
     // The evidence is checked against the files now (it hashes them): when the project is opened and after a run or a restore, not at every save
     private void LoadEvidence()
     {
-        if (board is null || wfName is null || workspace is null) { projEvidence = []; return; }
+        if (board is null || wfName is null || workspace is null) { (projEvidence, projBrowser) = ([], []); return; }
         try { projEvidence = new TestEvidence(CheckpointStore.Default.EvidencePath(wfName, board.Workspace), workspace, board.Project.CheckpointExcludes).Status(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projEvidence = []; }
+        try { projBrowser = BrowserEvidenceNow()?.Status() ?? []; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projBrowser = []; }
     }
 
     private bool ProjectSettingsLocked => running || board is null || board.Project.Status == ProjectStatus.Running;
@@ -301,8 +304,10 @@ public partial class Home
             {
                 (board.Project.Status, board.Project.Message) = (ProjectStatus.Failed, ex.Message); // never left "Running" when nothing runs
                 TaskStore.Save(board);
+                RaiseProjectAlert(ProjectStatus.Failed, ex.Message);
                 throw;
             }
+            RaiseProjectAlert(board?.Project.Status ?? result.Status, board?.Project.Message ?? result.Message);   // what the Director left on the board (it may have ended Completed -> NeedsAttention)
             var report = new List<string> { $"Project {result.Status}." + (result.Message is null ? "" : " " + result.Message) };
             if (director.MemoryProblem is { } memoryProblem) report.Add(memoryProblem);   // the work went on; the memory catches up at the next save or run
             return new ExecutionOutcome(report, result.Status is ProjectStatus.Failed or ProjectStatus.NeedsAttention ? result.Message : null);

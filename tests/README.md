@@ -22,7 +22,7 @@ tests/
 ├── e2e/                   browser end-to-end suites (Node.js) + runners
 │   ├── run-e2e.ps1             run ONE suite
 │   ├── run-all.ps1             FULL REGRESSION (all suites, one after the other)
-│   ├── e2e.mjs, e2e2.mjs … e2e51.mjs   (there is no e2e8: it was a diagnostic and is now diagnostics/mcp-panel.mjs)
+│   ├── e2e.mjs, e2e2.mjs … e2e52.mjs   (there is no e2e8: it was a diagnostic and is now diagnostics/mcp-panel.mjs)
 │   ├── diagnostics/            scripts that only print or capture something for a person to look at: NOT tests, never part of a regression
 │   ├── mock/                   mock MCP servers (stdio and HTTP) used by the MCP suites
 │   ├── CATALOG.md              what every suite covers (generated: node tests/e2e/make-catalog.mjs)
@@ -102,6 +102,7 @@ suite covers; for example:
 | `e2e35` | Task Board: create / edit / assign / move / delete, circular dependencies, persistence, isolation per workflow and workspace, storage outside the workspace |
 | `e2e49` | Approval modes and interventions (fake Codex): Manual mode (Accept / Send back with feedback, a mode switch at the next gate), Autonomous plan approval recorded as the app's, the Project Chat from stored data with no agent call and one read-only *Ask with AI*, a requirement added / changed as blueprint revisions, an external action (deployment) blocked until authorized |
 | `e2e51` | Live Dashboard (fake Codex): the ring with the Blueprint at its centre and the active stage, inspecting a stage / task / agent / memory entry, no agent call while browsing, cost, Chat and requests docked, a bug cycle seen live (iteration 2), accepting an unverified change from the dashboard, a narrow screen |
+| `e2e52` | Browser Testing (fake Codex, real headless Chromium for the unreachable target): the per-project settings (validation, nothing invalid saved), a browser check that cannot reach its target is an environment failure (Developer not run again, the independent task continues, wait panel), Continue without browser evidence (task done, never Verified, memory Assumed), the dashboard Browser tab. No AI requests. |
 | `e2e50` | Bug reports and change requests (fake Codex): a bug on a finished project is analysed with no agent call and its impact (touched task, At-risk dependent) is shown first; approving runs only the corrective task and its review; the touched task's memory is Outdated then Verified again by the app, the dependent is Cleared, nothing unaffected runs again, no repeated final review; a second cycle with a rewritten requirement (blueprint revision) and the final review requested; an impact that cannot be determined asks the person; Autonomous goes on by itself |
 | `e2e48` | Checkpoints and restore (fake Codex, Git): the initial checkpoint and one per approved task listed in the panel, `.env` in none; a file edited outside the app needs a second confirmation; Restore with the typed id brings back the files and board, Undo returns to the later state |
 | `e2e43` | Runs outlive the browser: a project and a workflow run go on when the page is closed; a new tab / a refresh shows the live progress and controls (Pause, Resume, Stop act on that run); a second start runs nothing twice; the sign-in still applies |

@@ -32,7 +32,7 @@ using System.Text.Json;
 // action (push, deploy, publish, ...) does not start, and one that ran such a command is blocked, until the person authorizes that action for that task.
 public sealed record TaskRunOptions(ExecutionProfile Profile, IReadOnlyList<ModelOption>? Models, bool Waterfall = false, bool Contracts = false, Func<ContractKind, string?>? Schemas = null,
                                     ProjectMemory? Memory = null, Func<TaskItem, string?, CancellationToken, Task<string?>>? Checkpoint = null, TestEvidence? Evidence = null,
-                                    Func<TaskItem, CancellationToken, Task>? BeforeTask = null, Func<CancellationToken, Task<string?>>? Boundary = null)
+                                    Func<TaskItem, CancellationToken, Task>? BeforeTask = null, Func<CancellationToken, Task<string?>>? Boundary = null, BrowserGate? Browser = null)
 {
     public PromptLimits Limits => ExecutionProfiles.Limits(Profile);
 }
@@ -47,6 +47,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
 
     private bool Waterfall => options?.Waterfall == true;
     private bool UseContracts => options?.Contracts == true;
+    private bool BrowserOn => Waterfall && UseContracts && options?.Browser is not null;   // Browser Testing runs in a Waterfall contract run only (the app is served from the Project Workspace)
     // a project contract run with a memory builds its prompts from the approved blueprint and the memory, within the project's budget (ContextBuilder)
     private PromptContext? Context => UseContracts && options?.Memory is { } memory ? new(memory, ContextBudget.For(options.Profile, board.Project.ContextTokens)) : null;
     private static string Refused(ContextRefusedException e) => char.ToUpperInvariant(e.Message[0]) + e.Message[1..];
@@ -79,7 +80,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     private Phase PhaseOf(TaskItem t) => t.State == TaskState.InReview && !string.IsNullOrEmpty(t.Result) ? Phase.Review : Phase.Implement; // an In Review task without a result still has to be done
 
     private bool Ready(TaskItem t) =>
-        t.State is TaskState.Pending or TaskState.InProgress or TaskState.InReview && !t.AwaitingAcceptance
+        t.State is TaskState.Pending or TaskState.InProgress or TaskState.InReview && !t.AwaitingAcceptance && t.BrowserHold is null   // (a task whose browser check could not run waits for the person)
         && t.Dependencies.All(d => board.Get(d) is { State: TaskState.Completed })
         && (PhaseOf(t) == Phase.Review ? board.ReviewerAgentId is { } r && agents.ContainsKey(r) : t.AssignedAgentId is { } a && agents.ContainsKey(a));
 
@@ -173,7 +174,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                 if (UseContracts)
                 {
                     string prompt;
-                    try { prompt = TaskPrompts.Implement(requirements, task, board, options?.Limits, contract: true, context: Context); }
+                    try { prompt = TaskPrompts.Implement(requirements, task, board, options?.Limits, contract: true, context: Context, browser: BrowserOn ? options!.Browser!.DeveloperNote(task) : null); }
                     catch (ContextRefusedException refused)
                     {
                         board.Block(task.Id, Refused(refused));   // before any agent run: the essentials are never cut
@@ -227,9 +228,26 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                 var reviewerId = board.ReviewerAgentId!;
                 if (UseContracts)
                 {
+                    if (BrowserOn && !task.BrowserWaived)
+                    {
+                        // Browser Testing (BrowserGate.cs): the application is checked in a browser BEFORE the Reviewer is paid; an environment failure never goes back to the Developer
+                        BrowserGateResult browsed;
+                        try { browsed = await options!.Browser!.CheckAsync(task, ct); }
+                        catch (OperationCanceledException) { stopped = "Stopped by the user."; break; }
+                        if (browsed.Kind == BrowserGateKind.Infrastructure) { board.HoldForBrowser(task.Id, browsed.Text!); await Changed(); continue; }
+                        if (browsed.Kind == BrowserGateKind.Defect)
+                        {
+                            var (bProgress, bStall) = JudgeProgress(task, null, browsed.Text!, workspace);
+                            var bBlocked = board.Reject(task.Id, browsed.Text!, bProgress, bStall);
+                            await Changed();
+                            if (bBlocked) { halted = task.Id; break; }
+                            continue;
+                        }
+                        if (browsed.Kind == BrowserGateKind.Passed) task.BrowserNote = browsed.Note;
+                    }
                     string prompt;
                     var reused = options?.Evidence?.Reusable(task);   // required tests whose stored evidence still holds (TestEvidence.cs): the Reviewer is told not to run them again
-                    try { prompt = TaskPrompts.Review(requirements, task, ImplementerName(task), limits: options?.Limits, contract: true, context: Context, reused: reused); }
+                    try { prompt = TaskPrompts.Review(requirements, task, ImplementerName(task), limits: options?.Limits, contract: true, context: Context, reused: reused, browser: BrowserOn ? options!.Browser!.ReviewerNote(task) : null); }
                     catch (ContextRefusedException refused)
                     {
                         board.Block(task.Id, Refused(refused));
@@ -240,6 +258,9 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                     var reviewed = await ReviewAsync(reviewerId, task, prompt, null, null, noGate, ct);
                     if (reviewed.Cancelled) { stopped = "Stopped by the user."; break; } // the task stays In Review
                     var verdict = reviewed.Error is not null ? new Verdict(false, null, $"The review failed: {FirstLine(reviewed.Error)}") : Judge(task, reviewed);
+                    // a criterion a browser check covers is verified only by a Passed run that still holds: an approval without one is not accepted
+                    if (verdict.Approve && BrowserOn && !task.BrowserWaived && options!.Browser!.Unverified(task) is { Count: > 0 } notBrowsed)
+                        verdict = new Verdict(false, $"The review's approval was not accepted: {string.Join(", ", notBrowsed)} {(notBrowsed.Count == 1 ? "is" : "are")} covered by a browser check without a passing run that still holds.", null);
                     if (verdict.Invalid is { } noAssessment)
                     {
                         board.Block(task.Id, noAssessment);
@@ -693,7 +714,7 @@ public static class TaskPrompts
     // context (a project contract run with a memory, see ContextBuilder): the built context replaces the requirements excerpt and the dependency
     // results; the rest of the prompt is unchanged and counts against the budget. ContextRefusedException when the essentials do not fit.
     // branch (worktree mode): the WorktreeNote ends the prompt, and counts against the budget
-    public static string Implement(string requirements, TaskItem task, TaskBoard board, PromptLimits? limits = null, bool contract = false, PromptContext? context = null, string? branch = null)
+    public static string Implement(string requirements, TaskItem task, TaskBoard board, PromptLimits? limits = null, bool contract = false, PromptContext? context = null, string? branch = null, string? browser = null)
     {
         var items = contract && context is not null ? ContextBuilder.Select("implement", task, board, context.Memory) : null;
         var sb = new StringBuilder();
@@ -708,6 +729,7 @@ public static class TaskPrompts
                 sb.Append($"- {d!.Id}: {d.Title}\n  Result: {(limits is null ? Cut(d.Result is { Length: > 0 } ? d.Result.Replace("\n", "\n  ") : "(no result recorded)", 1500) : ExecutionProfiles.Summary(d.Result, limits.Dependency).Replace("\n", "\n  "))}\n");
         }
         sb.Append(PersonNote(task));
+        if (browser is not null) sb.Append(browser);
         if (task.Rounds > 0 && !string.IsNullOrWhiteSpace(task.ReviewFeedback))
         {
             sb.Append($"\nThe reviewer sent this task back (correction {task.Rounds} of at most {board.MaxReviewRounds - 1}). Reviewer feedback:\n{task.ReviewFeedback}\n");
@@ -740,7 +762,7 @@ public static class TaskPrompts
 
     // contract: the criteria and tests with their IDs, the commands the app observed that run a required test, and the rule of an approval
     public static string Review(string requirements, TaskItem task, string implementerName, string? changes = null, string? branch = null, PromptLimits? limits = null, bool contract = false,
-                                PromptContext? context = null, IReadOnlyDictionary<string, EvidenceRecord>? reused = null)
+                                PromptContext? context = null, IReadOnlyDictionary<string, EvidenceRecord>? reused = null, string? browser = null)
     {
         var items = contract && context is not null ? ContextBuilder.Select("review", task, null, context.Memory) : null;
         var sb = new StringBuilder();
@@ -750,6 +772,7 @@ public static class TaskPrompts
         sb.Append($"\nImplemented by: {implementerName}\nResult of the implementation:\n{(limits is null ? Cut(task.Result, 12_000) : ExecutionProfiles.Summary(task.Result, limits.ReviewResult))}\n");
         if (branch is not null) sb.Append($"\nYou are in the worktree of this task (branch {branch}); its files are what the agent produced. Changes compared with the integration branch (git diff --stat):\n{changes}\n");
         sb.Append(PersonNote(task));
+        if (contract && browser is not null) sb.Append(browser);
         if (task.Rounds > 0 && !string.IsNullOrWhiteSpace(task.ReviewFeedback)) sb.Append($"\nYour earlier feedback (this is correction {task.Rounds}):\n{task.ReviewFeedback}\n");
         if (contract)
         {

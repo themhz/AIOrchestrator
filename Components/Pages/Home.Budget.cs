@@ -49,7 +49,7 @@ public partial class Home
     {
         var pause = pauseCtl = new PauseControl { Gate = BudgetGate };
         (pauseState, pauseReason) = (PauseState.Running, null);
-        pause.AutoPaused += reason => recorder.NoteBudgetPause(reason);
+        pause.AutoPaused += reason => { recorder.NoteBudgetPause(reason); RaiseAlert(Alert.Budget(board?.Workflow ?? "Run", reason)); };
         pause.Changed += state => { (pauseState, pauseReason) = (state, pause.Reason); _ = Render(); };
         return pause;
     }

@@ -647,3 +647,29 @@ button:focus-visible, .dash-panel [tabindex]:focus-visible { outline: 2px solid 
   .dash-head { padding: 10px 12px; } .dash-body { padding: 10px 12px 14px; } .dash-strip-cost { margin-left: 0; }
 }
 @media (prefers-reduced-motion: reduce) { .dash-panel, .dash-seg path, .dash-dot, .dash-progress-verified, .dash-progress-done, .dash-bar-fill { animation: none !important; transition: none !important; } }
+
+/* alerts: the "!" in front of the reason a project stopped or is blocked; the notification settings */
+.alert-mark { display: inline-flex; align-items: center; justify-content: center; width: 1.25em; height: 1.25em; margin-right: 6px; border-radius: 50%; background: #d23c36; color: #fff; font-weight: 800; font-size: .85em; line-height: 1; vertical-align: middle; }
+.dash-strip-message.is-alert, .proj-message { overflow-wrap: anywhere; }
+.dash-strip-message.is-alert { color: #ffb4ae; }
+.alerts-panel { width: 460px; max-width: 94vw; }
+.alerts-panel label { display: block; margin: 10px 0 4px; font-size: .8rem; color: #9aa4b2; }
+.alerts-panel label.alerts-row { display: flex; align-items: center; gap: 8px; font-size: .9rem; color: #e4e6ea; }
+.alerts-panel input[type="checkbox"] { width: auto; }
+.alerts-panel .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.alerts-panel .form-actions button { margin: 0; }
+
+/* browser testing: a passed run is blue like every verified thing, an application defect is red, a failed environment is amber (it needs you) */
+.dash-bo-passed { --c: #58a6ff; } .dash-bo-failed { --c: #f85149; } .dash-bo-infrastructure { --c: #ffd166; }
+.dash-browser-live { margin: 6px 0; animation: dash-pulse 2s ease-in-out infinite; }
+.dash-brow { background: #1b1f25; border: 1px solid #2a3038; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; }
+.dash-brow h4 { margin: 0 0 6px; font-size: .92rem; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dash-brow .dash-chip { --c: #8b95a3; }
+.dash-finding { color: #ffb4ae; font-size: .8rem; margin: 2px 0 2px 12px; overflow-wrap: anywhere; }
+.dash-shot { display: block; max-width: 100%; max-height: 420px; margin-top: 8px; border: 1px solid #343a43; border-radius: 8px; }
+.proj-browser-wait { background: #2b2616; border: 1px solid #ffd166; border-radius: 10px; padding: 10px 12px; margin: 10px 0; }
+.proj-browser-wait .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.proj-browser-wait .form-actions button, .proj-browser .form-actions button { margin: 0; }
+.proj-browser { margin: 10px 0; } .proj-browser label { display: block; margin: 8px 0 3px; font-size: .8rem; color: #9aa4b2; }
+.proj-browser label.alerts-row { display: flex; align-items: center; gap: 8px; font-size: .9rem; color: #e4e6ea; } .proj-browser input[type="checkbox"] { width: auto; }
+.proj-browser .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }

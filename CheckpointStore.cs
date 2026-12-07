@@ -61,6 +61,8 @@ public sealed partial class CheckpointStore(string root)
     private string Stem(string workflow, string? workspace) => Path.Combine(FolderOf(workflow), TaskStore.KeyOf(workspace));
     public string IndexPath(string workflow, string? workspace) => Stem(workflow, workspace) + ".checkpoints.json";
     public string EvidencePath(string workflow, string? workspace) => Stem(workflow, workspace) + ".evidence.json";
+    public string BrowserPath(string workflow, string? workspace) => Stem(workflow, workspace) + ".browser.json";
+    public string BrowserFolder(string workflow, string? workspace) => Stem(workflow, workspace) + ".browser";
     public string CopiesFolder(string workflow, string? workspace) => Stem(workflow, workspace) + ".checkpoints";
     public string ShadowFolder(string workflow, string? workspace) => Stem(workflow, workspace) + ".shadow";
     public string SnapshotsFolder(string workflow, string? workspace) => Stem(workflow, workspace) + ".snapshots";
