@@ -60,6 +60,7 @@ public sealed class Change
     public List<string> ReVerified { get; set; } = [];
     public List<string> NotReVerified { get; set; } = [];
     public bool WorkRan { get; set; }                                      // (Cancelled) some of its work had started: what it may have left in the files is never assumed away
+    public List<string> Issues { get; set; } = [];                         // an autonomous repair: the registry issues it works on (see Repair.cs)
 }
 
 // What the person named and what the text names exactly. Hints are comma, semicolon or line separated: R3, C2, task-4, a file path, or a component's name.
@@ -327,6 +328,7 @@ public static class ChangeFlow
     public static bool Valid(Change c)
     {
         if (c is null || c.Id is null || !Regex.IsMatch(c.Id, @"\ACH[1-9]\d{0,5}\z") || !Enum.IsDefined(c.Kind) || !Enum.IsDefined(c.Status)) return false;
+        c.Issues ??= [];
         (c.Text, c.Hints, c.Requirements, c.Components, c.Files, c.Direct, c.Open, c.AtRisk, c.Entries, c.Evidence, c.Corrective, c.Rechecks, c.Owners, c.Observed, c.Areas, c.ReVerified, c.NotReVerified) =
             (c.Text ?? "", c.Hints ?? [], c.Requirements ?? [], c.Components ?? [], c.Files ?? [], c.Direct ?? [], c.Open ?? [], c.AtRisk ?? [], c.Entries ?? [], c.Evidence ?? [], c.Corrective ?? [], c.Rechecks ?? [], c.Owners ?? [], c.Observed ?? [], c.Areas ?? [], c.ReVerified ?? [], c.NotReVerified ?? []);
         static bool Strings(List<string> l, int max, int length) => l.Count <= max && l.All(x => x is not null && x.Length <= length);
@@ -335,7 +337,7 @@ public static class ChangeFlow
             && (c.RequirementText?.Length ?? 0) <= TaskBoard.MaxInterventionText + 20 && Strings(c.Hints, ChangeHints.MaxHints + 5, 120) && Strings(c.Requirements, 50, 20) && Strings(c.Components, 50, 20) && Strings(c.Files, 50, 300)
             && Tasks(c.Direct) && Tasks(c.Open) && Tasks(c.Corrective) && Strings(c.Rechecks, 200, 40) && Strings(c.Owners, 200, 400) && Strings(c.Entries, 500, 40) && Strings(c.Evidence, 500, 40)
             && Strings(c.Observed, 50, 300) && Strings(c.Areas, 20, 320) && Tasks(c.ReVerified) && Tasks(c.NotReVerified) && c.Generation is >= 0 and <= 10
-            && c.AtRisk.Count <= 500 && c.AtRisk.All(r => r is not null && r.TaskId is not null && Regex.IsMatch(r.TaskId, @"\Atask-[1-9]\d{0,5}\z") && r.State is AtRiskTask.AtRisk or AtRiskTask.Recheck or AtRiskTask.Cleared && (r.Why ??= "").Length <= 500);
+            && Strings(c.Issues, 50, 12) && c.AtRisk.Count <= 500 && c.AtRisk.All(r => r is not null && r.TaskId is not null && Regex.IsMatch(r.TaskId, @"\Atask-[1-9]\d{0,5}\z") && r.State is AtRiskTask.AtRisk or AtRiskTask.Recheck or AtRiskTask.Cleared && (r.Why ??= "").Length <= 500);
     }
 
     // ---- the report: analysis, corrective tasks, and (Autonomous) approval ----
@@ -373,22 +375,27 @@ public static class ChangeFlow
         var hints = ChangeHints.Parse(request.Hints).Hints;
         var requirementText = ExecutionStore.Clean(request.RequirementText);
         if (Identical(board, Fingerprint(kind, text, hints, request.RequirementId, requirementText), null) is { } twin) return (null, DuplicateMessage(twin));
-        Change change;
+        var change = Add(board, new Change
+        {
+            Kind = kind, Text = text, Hints = hints,
+            RequirementId = request.RequirementId, RequirementText = requirementText, BasedOnRevision = request.BasedOnRevision, FinalReview = request.FinalReview,
+        });
+        Run(board, memory, evidence, change, firstTime: true);
+        return (change, null);
+    }
+
+    // Numbers and keeps a new change (the oldest closed ones make room).
+    public static Change Add(TaskBoard board, Change change)
+    {
         lock (board.Project.ExtrasGate)
         {
             var list = board.Project.ChangeList;
-            var next = list.Select(c => int.Parse(c.Id.AsSpan(2))).DefaultIfEmpty(0).Max() + 1;
-            change = new Change
-            {
-                Id = "CH" + next, Kind = kind, Text = text, Hints = hints,
-                RequirementId = request.RequirementId, RequirementText = requirementText, BasedOnRevision = request.BasedOnRevision, FinalReview = request.FinalReview,
-                ReportedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
-            };
+            change.Id = "CH" + (list.Select(c => int.Parse(c.Id.AsSpan(2))).DefaultIfEmpty(0).Max() + 1);
+            change.ReportedAt = change.UpdatedAt = DateTime.UtcNow;
             list.Add(change);
             while (list.Count > MaxChanges && list.FindIndex(c => c.Status is ChangeStatus.Verified or ChangeStatus.Dismissed or ChangeStatus.Feedback or ChangeStatus.Cancelled) is var old and >= 0) list.RemoveAt(old);
         }
-        Run(board, memory, evidence, change, firstTime: true);
-        return (change, null);
+        return change;
     }
 
     // The person added hints to a report that needed them: the analysis is made again.

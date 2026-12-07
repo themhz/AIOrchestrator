@@ -677,6 +677,8 @@ button:focus-visible, .dash-panel [tabindex]:focus-visible { outline: 2px solid 
 .proj-review-failed .form-actions button { margin: 0; }
 .proj-verification { margin: 10px 0; } .proj-verification textarea { width: 100%; font-family: Consolas, monospace; font-size: .82rem; }
 .proj-verification .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; } .proj-verification .form-actions button { margin: 0; }
+.proj-repair label.alerts-row { display: flex; align-items: center; gap: 8px; } .proj-repair input[type="checkbox"] { width: auto; }
+.rp-limits { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; } .rp-limits label { display: flex; flex-direction: column; gap: 3px; font-size: .8rem; color: #9aa4b2; } .rp-limits input { width: 15rem; max-width: 100%; }
 .proj-browser { margin: 10px 0; } .proj-browser label { display: block; margin: 8px 0 3px; font-size: .8rem; color: #9aa4b2; }
 .proj-browser label.alerts-row { display: flex; align-items: center; gap: 8px; font-size: .9rem; color: #e4e6ea; } .proj-browser input[type="checkbox"] { width: auto; }
 .proj-browser .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }

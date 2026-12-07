@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 // What a Waterfall project verifies BEFORE its final review, with no agent (Autonomous Repair, Phase 1): the authorized build and test commands
 // (Verification.cs), then every browser check of the project (BrowserGate.SweepAsync), all on the same code. The final reviewer gets the results; a review
@@ -10,6 +11,17 @@ public sealed record VerifiedState(VerificationReport Commands, BrowserSweep? Br
     public CodePrint? Print => Commands.Print;
     public bool Passed => Infra is null && Commands.Passed && (Browser?.Passed ?? true);
     public string Signature => VerificationSignature.Of(Commands.Records, Browser?.Records ?? []);
+
+    // The same failure gives the same value, whatever numbers differ (times, ids, ports): the repair loop stops on a failure it did not change.
+    public string? FailureSignature
+    {
+        get
+        {
+            if (Infra is not null || Passed) return null;
+            var text = string.Join("\n", Commands.Failures.Select(r => $"{r.Command}|{r.Exit}|{Tail(r.Tail)}")) + "\n" + (Browser?.Defects ?? Browser?.Question);
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Regex.Replace(text, @"\d+", "#")))).ToLowerInvariant();
+        }
+    }
 
     // What failed, in words (the person reads it; the pages' and tools' own text is data).
     public string Failure

@@ -1543,6 +1543,100 @@ try
             var again = await Continue(dir, board);
             Check(again.Status == ProjectStatus.Completed && change.Status == ChangeStatus.Verified && Finals() == finals, "verification passes: the change is Verified and the project Completed, with no further final review: " + again.Status + " " + again.Message);
         }
+
+        Console.WriteLine("Autonomous repair (Phase 5)");
+        Fake.Priced = true;
+        int Devs(string task) { lock (calls) return calls.Count(c => c.Agent == "DevOne" && c.Task == task); }
+        int Reviews(string task) { lock (calls) return calls.Count(c => c.Agent == "Reviewer" && c.Task == task); }
+        void Repair(TaskBoard board, int rounds = 3, double credits = 1000, ApprovalMode mode = ApprovalMode.Autonomous)
+        {
+            board.Project.Approval = mode;
+            var status = board.Project.Status;
+            if (status == ProjectStatus.Running) board.Project.Status = ProjectStatus.Stopped;      // the person saves it while the project is not running
+            if (board.SetRepair(new RepairPolicy { Enabled = true, MaxRounds = rounds, MaxCredits = credits }) is { } no) throw new Exception(no);
+            board.Project.Status = status;
+        }
+        {
+            var finals = 0;
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : FinalJson(true));
+            Repair(board);
+            var r = await Run(dir);
+            var change = board.Project.Changes.SingleOrDefault();
+            Check(r.Status == ProjectStatus.Completed && board.Count == 2 && Devs("task-2") == 1 && Reviews("task-2") == 1 && Finals() == 2, $"a rejected review is repaired, reviewed, verified and reviewed again with nobody's help: {r.Status} {r.Message}");
+            Check(change is { Status: ChangeStatus.Verified } && change.ApprovedBy!.Contains("Autonomous repair") && board.Get("task-2")!.Title.StartsWith("Repair 1"), "as one change approved by the app");
+            Check(board.Project.Issues is [{ Status: IssueStatus.Resolved, Attempts: 1 }] && board.Project.RepairState!.Rounds.Count == 1 && board.Project.RepairState.Rounds[0].Resolved.SequenceEqual(["IS1"]), "the issue is resolved in one round");
+        }
+        {
+            var (dir, board, folder, sandbox) = await Setup();
+            sandbox.Answer = c => c.Contains("test") && !File.Exists(Path.Combine(folder, "task-2.txt")) ? new SandboxRun(1, "Tests: 1 failed", null, 5) : new SandboxRun(0, "ok", null, 5);
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && Devs("task-2") == 1 && Finals() == 1, $"a failing test is repaired before any final review is paid for: {r.Status} {r.Message}");
+            Check(board.Project.Issues is [{ Source: Issue.Verification, Status: IssueStatus.Resolved }], "and its issue is resolved by the passing command");
+        }
+        {
+            var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "the stock goes stale", "defect")));
+            Repair(board, rounds: 1);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Count == 2 && Finals() == 2 && board.Project.RepairState!.Reason == "RoundLimit", $"never more rounds than authorized: {r.Message}");
+            var again = await Continue(dir, board);
+            Check(again.Status == ProjectStatus.NeedsAttention && board.Count == 2 && Finals() == 2, "Continue does not start another round or review by itself: " + again.Message);
+        }
+        {
+            var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "the stock goes stale", "defect")));
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.RepairState!.Reason == "NoProgress" && board.Project.RepairState.Rounds.Count == 2 && r.Message!.Contains("IS1"), $"the same issue after two attempts stops it and names it: {r.Message}");
+        }
+        {
+            var finals = 0;
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : FinalJson(true));
+            Repair(board, credits: 1);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.RepairState!.Reason == "Budget" && Devs("task-2") == 1 && Reviews("task-2") == 0, $"the credit limit stops before the next agent run: {r.Message}");
+            var reloaded = TaskBoard.Parse(board.ToJson(), "flow", board.Workspace);
+            Check(reloaded.Project.RepairState is { Reason: "Budget", Rounds: [{ Open: true, Issues: ["IS1"] }] } && reloaded.Project.Changes.Single().Issues.SequenceEqual(["IS1"]), "the open round survives a restart of the app");
+            Repair(board, credits: 1000);
+            var after = await Continue(dir, board);
+            Check(after.Status == ProjectStatus.Completed && Devs("task-2") == 1 && Reviews("task-2") == 1, $"a new authorization goes on where it stopped, repeating no agent run: {after.Status} {after.Message}");
+        }
+        {
+            var finals = 0;
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect"), ("R1", "should guests order?", "decision")) : Found(("R1", "should guests order?", "decision")));
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Count == 2 && board.Project.RepairState!.Reason == "Decision" && r.Message!.Contains("guests"), $"the defect is fixed by itself; the business decision waits for the person: {r.Message}");
+        }
+        {
+            var finals = 0;
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : FinalJson(true));
+            Repair(board, mode: ApprovalMode.Supervised);
+            var r = await Run(dir);
+            var change = board.Project.Changes.Single();
+            Check(r.Status == ProjectStatus.NeedsAttention && change.Status == ChangeStatus.Planned && Devs("task-2") == 0 && r.Message!.Contains(change.Id), $"Supervised: the repair is only proposed: {r.Message}");
+            ChangeFlow.Approve(board, null, null, change.Id, "you");
+            var done = await Continue(dir, board);
+            Check(done.Status == ProjectStatus.Completed && Devs("task-2") == 1, $"once approved it runs to the end: {done.Status} {done.Message}");
+        }
+        {
+            var (dir, board, _, sandbox) = await Setup();
+            var runs = 0;
+            sandbox.Answer = _ => ++runs == 1 ? new SandboxRun(null, "", "timed out after 600 s", 5) : new SandboxRun(0, "ok", null, 5);
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && board.Count == 1, $"an environment failure is retried once by itself: {r.Status} {r.Message}");
+        }
+        {
+            var finals = 0; var browserRuns = 0;
+            var driver = new FakeBrowser(_ => ++browserRuns == 1 ? new(BrowserOutcome.Passed, [new ViewportResult(1440, [], 2, 2)], [], null, null, 7)
+                : new(BrowserOutcome.Failed, [new ViewportResult(1440, [new BrowserFinding("overflow", "The page is wider than the viewport")], 2, 2)], [], null, null, 7));
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : FinalJson(true), driver: driver);
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.RepairState!.Reason == "NoProgress" && r.Message!.Contains("browser task-1/task-1.json") && board.Project.RepairState.Rounds.Count <= 3,
+                $"a browser check that only fails later gets the guarded rounds and ends with a question naming it: {r.Status} {r.Message}");
+        }
+        Fake.Priced = false;
         site.Stop();
     }
 
@@ -1590,6 +1684,7 @@ sealed class Fake(string name, Func<string, string, string> work, List<Call> cal
     // Agent contracts: Strict = return the answer exactly (contract tests); otherwise it is made to fit the run's schema like a cooperative model
     // (tests/unit/Shared/StructuredOutput.cs). Ran = the commands this run reports executing (observed evidence: command, exit code).
     public bool Strict { get; init; }
+    public static bool Priced;       // report a priced model and usage, like a real run (the repair's credit limit needs a cost)
     public Func<string, IEnumerable<(string Command, int Exit)>>? Ran { get; init; }
     private void Report(string prompt, Action<ActivityEvent>? onActivity)
     {
@@ -1614,6 +1709,7 @@ sealed class Fake(string name, Func<string, string, string> work, List<Call> cal
             await Task.Delay(20, ct);
             var answer = work(workspace ?? "", prompt);
             Report(prompt, onActivity);
+            if (Priced) { onModel?.Invoke(new ModelInfo("gpt-6.2-sol", "medium", "standard")); onUsage?.Invoke(new TokenUsage(100_000, 0, 10_000)); }
             return StructuredOutput.Fit(OutputSchema, answer, prompt, Strict);
         }
         finally { leave(); }

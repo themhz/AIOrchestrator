@@ -157,7 +157,7 @@ for (const m of instr.matchAll(/^STUBTOOL (\S+) (\S+) ([\d.]+)( fail)?\s*$/gm)) 
   }
 }
 
-// Simulates the Codex sandbox that the flags select: STUBWRITE <relative path> <text> writes a file only when --sandbox is
+// Simulates the Codex sandbox that the flags select: STUBWRITE <relative path> <text> ({run}: how often this agent wrote) writes a file only when --sandbox is
 // workspace-write and the path stays inside --cd; otherwise it is denied. Every call is logged (flags included) in STUBWRITELOG.
 const arg = name => argv.includes(name) ? argv[argv.indexOf(name) + 1] : null;
 const wlog = o => process.env.STUBWRITELOG && fs.appendFileSync(process.env.STUBWRITELOG, JSON.stringify(o) + "\n");
@@ -173,7 +173,16 @@ for (const m of instr.matchAll(/^STUBWRITE (\S+) (.*)$/gm)) {
   else {
     const root = path.resolve(cd), target = path.resolve(root, m[1]);
     if (!target.toLowerCase().startsWith(root.toLowerCase() + path.sep)) outcome = "denied-outside";
-    else { fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, m[2].trim()); outcome = "written"; }
+    else {
+      let text = m[2].trim();
+      if (text.includes("{run}") && process.env.STUBFAILFILE) {
+        const file = process.env.STUBFAILFILE, key = stdin.split("\n")[0].trim() + "#write";
+        const counts = (() => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return {}; } })();
+        counts[key] = (counts[key] ?? 0) + 1; fs.writeFileSync(file, JSON.stringify(counts));
+        text = text.replaceAll("{run}", String(counts[key]));
+      }
+      fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, text); outcome = "written";
+    }
   }
   wlog({ write: m[1], outcome });
 }

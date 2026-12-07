@@ -67,6 +67,9 @@ public sealed class ProjectInfo
     public string? FinalVerdict { get; set; }                      // "approved" or "rejected": the answer to FinalKey
     public bool FinalOwed { get; set; }                            // a significant change was closed by verification: the final review still has to run
     public DateTime? FinalAt { get; set; }
+    // Autonomous repair (Repair.cs): what the person authorized (null: nothing) and the rounds it used.
+    public RepairPolicy? Repair { get; set; }
+    public RepairState? RepairState { get; set; }
     // Phase 5 (see Approval.cs): the approval mode, how the current plan was approved, an architecture change the person asked for, interventions and authorizations
     public ApprovalMode Approval { get; set; }                     // Supervised (today's behaviour) when the file has none
     public string? PlanApprovedBy { get; set; }                    // "you" or "automatically (Autonomous mode)"
@@ -432,7 +435,7 @@ public sealed class TaskBoard
         if (mode == ProjectMode.Parallel && (targetBranch is null || targetCommit is null || !BaseBranchPattern.IsMatch(targetBranch) || !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         if (mode == ProjectMode.Waterfall && (targetBranch is not null && !BaseBranchPattern.IsMatch(targetBranch) || targetCommit is not null && !CommitPattern.IsMatch(targetCommit))) return "Invalid branch or commit.";
         var team = (Project.ArchitectId, Project.DeveloperIds);
-        Project = new ProjectInfo { Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Approval = Project.Approval, Interventions = Project.Interventions, Authorizations = Project.Authorizations, Mode = mode, ContextTokens = Project.ContextTokens, ContextCeiling = Project.ContextCeiling, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes, Browser = Project.Browser, VerifyCommands = Project.VerifyCommands };
+        Project = new ProjectInfo { Repair = Project.Repair, Status = ProjectStatus.Running, Phase = ProjectPhase.Architect, StartedAt = DateTime.UtcNow, TargetBranch = targetBranch, TargetCommit = targetCommit, Profile = Project.Profile, Approval = Project.Approval, Interventions = Project.Interventions, Authorizations = Project.Authorizations, Mode = mode, ContextTokens = Project.ContextTokens, ContextCeiling = Project.ContextCeiling, CheckpointKeep = Project.CheckpointKeep, StallRounds = Project.StallRounds, CheckpointExcludes = Project.CheckpointExcludes, Browser = Project.Browser, VerifyCommands = Project.VerifyCommands };
         (Project.ArchitectId, Project.DeveloperIds) = team;
         return null;
     }
@@ -968,8 +971,8 @@ public sealed class TaskBoard
             var spent = SpentTasks.Where(t => t.Cost is not null).ToDictionary(t => t.Id, t => t.Cost!);
             foreach (var t in old.tasks) if (spent.TryGetValue(t.Id, out var cost)) t.Cost = cost;
             var (now, restored) = (Project, old.Project);
-            (restored.ArchitectId, restored.DeveloperIds, restored.Profile, restored.Approval, restored.Interventions, restored.Authorizations, restored.ContextTokens, restored.CheckpointKeep, restored.StallRounds, restored.CheckpointExcludes, restored.PhaseCosts, restored.ExecutionId, restored.Browser, restored.VerifyCommands, restored.ContextCeiling) =
-                (now.ArchitectId, now.DeveloperIds, now.Profile, now.Approval, now.Interventions, now.Authorizations, now.ContextTokens, now.CheckpointKeep, now.StallRounds, now.CheckpointExcludes, now.PhaseCosts, now.ExecutionId, now.Browser, now.VerifyCommands, now.ContextCeiling);
+            (restored.ArchitectId, restored.DeveloperIds, restored.Profile, restored.Approval, restored.Interventions, restored.Authorizations, restored.ContextTokens, restored.CheckpointKeep, restored.StallRounds, restored.CheckpointExcludes, restored.PhaseCosts, restored.ExecutionId, restored.Browser, restored.VerifyCommands, restored.ContextCeiling, restored.Repair, restored.RepairState) =
+                (now.ArchitectId, now.DeveloperIds, now.Profile, now.Approval, now.Interventions, now.Authorizations, now.ContextTokens, now.CheckpointKeep, now.StallRounds, now.CheckpointExcludes, now.PhaseCosts, now.ExecutionId, now.Browser, now.VerifyCommands, now.ContextCeiling, now.Repair, now.RepairState);
             restored.CancelledTasks = [.. now.CancelledTasks.Where(x => old.tasks.All(t => t.Id != x.Task.Id))];   // (one the restore brings back is on the board again)
             restored.Status = ProjectStatus.Stopped;
             restored.Message = ExecutionStore.Clean(message);
@@ -1051,6 +1054,31 @@ public sealed class TaskBoard
                 cost.Add(s);
             }
         }
+    }
+
+    // The project's estimated credits so far and the runs whose cost is not known (every phase).
+    public (double Credits, int Unpriced) CostTotals()
+    {
+        lock (usageGate) return (Project.PhaseCosts.Values.Sum(c => c.Credits), Project.PhaseCosts.Values.Sum(c => c.Unpriced));
+    }
+
+    // Automatic repair: saving it IS the authorization, from now on (rounds and spending are counted again). null or not enabled: off.
+    public string? SetRepair(RepairPolicy? policy)
+    {
+        if (Project.Status == ProjectStatus.Running) return "The project is running: stop it to change the repair settings.";
+        if (policy is { Enabled: true })
+        {
+            if (policy.Problem is { } bad) return bad;
+            if (Project.VerifyCommands.Count == 0) return "Automatic repair needs verification commands: save the project's build and test commands first (Verification).";
+            if (EffectiveMode != ProjectMode.Waterfall) return "Automatic repair is available for Waterfall projects.";
+        }
+        Project.Repair = policy;
+        // a round that is under way goes on and is counted from now
+        var open = Project.RepairState?.Rounds.LastOrDefault(r => r.Open);
+        if (open is not null) (open.CreditsAtStart, open.UnpricedAtStart) = CostTotals();
+        Project.RepairState = open is null ? null : new RepairState { Rounds = [open] };
+        foreach (var issue in Project.Issues.Where(i => i.Blocks)) issue.Attempts = 0;
+        return null;
     }
 
     public static readonly string[] ProjectPhaseNames = ["architect", "plan", "implement", "review", "final-review"];
@@ -1282,6 +1310,8 @@ public sealed class TaskBoard
             if (registry.Count > IssueRegistry.MaxIssues || registry.Any(i => !IssueRegistry.Valid(i)) || registry.Select(i => i.Id).Distinct().Count() != registry.Count) throw Bad("the issue registry is invalid.");
         }
         if (list.Any(t => t.ActualFiles is { } actual && (actual.Count > 200 || actual.Any(f => f is null || f.Length > 260)))) throw Bad("a task's changed files are invalid.");
+        if (project.Repair is { Enabled: true, Problem: not null }) throw Bad("the project's repair settings are invalid.");
+        if (project.RepairState is { } repairState && !RepairState.Valid(repairState)) throw Bad("the project's repair rounds are invalid.");
         project.VerifyCommands ??= [];
         if (project.VerifyCommands.Count > global::VerifyCommands.MaxCommands || project.VerifyCommands.Any(c => global::VerifyCommands.Problem(c) is not null)
             || (project.FinalKey?.Length ?? 0) > 200 || (project.FinalVerdict?.Length ?? 0) > 20) throw Bad("the verification settings are invalid.");

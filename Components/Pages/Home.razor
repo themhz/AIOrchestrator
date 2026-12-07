@@ -2271,6 +2271,29 @@
                     @if (vp.FinalVerdict == "rejected") { <button class="secondary vf-again" @onclick="RepeatFinalReview" disabled="@ProjectSettingsLocked" title="Ask the Reviewer again although the code and the evidence have not changed">Repeat the final review</button> }
                 </div>
             </details>
+            <details class="proj-verification proj-repair">
+                <summary>Automatic repair (@(vp.Repair is { Enabled: true } rpv ? $"on, up to {rpv.MaxRounds} round(s)" : "off"))</summary>
+                <p class="mcp-meta">After a failed verification or a rejected final review the app plans a repair of the open issues, runs it, verifies and reviews again, until the project is complete or you are needed: a limit is reached, a round makes no progress, or something is yours to decide. In Autonomous approval mode it approves its own repair tasks; in the other modes each repair waits for your Approve.</p>
+                <label class="alerts-row"><input type="checkbox" class="rp-on" @bind="rpOn" disabled="@ProjectSettingsLocked" /> Repair automatically</label>
+                @if (rpOn)
+                {
+                    <div class="rp-limits">
+                        <label>Repair rounds, at most<input class="rp-rounds" type="number" min="1" max="@RepairPolicy.MaxRoundsLimit" @bind="rpRounds" disabled="@ProjectSettingsLocked" /></label>
+                        <label>Additional repair budget (estimated credits)<input class="rp-credits" inputmode="decimal" @bind="rpCredits" disabled="@ProjectSettingsLocked" /></label>
+                        <label title="A task whose essential context needs more than the budget may use this much. Empty: it does not grow.">Context may grow up to (estimated tokens)<input class="rp-context" type="number" min="@ContextBudget.MinTokens" max="@ContextBudget.MaxTokens" step="500" @bind="rpContext" disabled="@ProjectSettingsLocked" /></label>
+                    </div>
+                    <p class="mcp-meta">Saving authorizes these limits from now on. The credits are an estimate; at most the one agent run that is already going can exceed them.</p>
+                }
+                @if (rpError is not null) { <p class="hint rp-error">@rpError</p> }
+                @if (rpNotice is not null) { <p class="mcp-meta rp-notice">@rpNotice</p> }
+                <div class="form-actions"><button class="rp-save" @onclick="SaveRepair" disabled="@ProjectSettingsLocked">@(rpOn ? "Save and authorize" : "Save")</button></div>
+                @if (vp.RepairState is { } rs)
+                {
+                    var (rpSpent, _) = RepairSpend.Of(board);
+                    <p class="mcp-meta rp-used">Used: @rs.Rounds.Count round(s), about @rpSpent.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) estimated credits.</p>
+                    @if (rs.Text is not null) { <p class="hint rp-reason">@rs.Text</p> }
+                }
+            </details>
         }
     </div>;
 

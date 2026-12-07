@@ -116,6 +116,102 @@ try
             Check(refused, $"a board with an invalid issue ({from} changed) is refused");
         }
     }
+
+    Console.WriteLine("7. the loop guard: one more round only while it can help and is paid for");
+    {
+        var policy = new RepairPolicy { Enabled = true, MaxRounds = 3, MaxCredits = 120 };
+        RepairRound Round(string print, int resolved, string? failure = null) => new() { Print = print, Failure = failure, Resolved = [.. Enumerable.Range(1, resolved).Select(i => "IS" + i)] };
+        Issue Open(int attempts = 0) => new() { Id = "IS9", Title = "Stale stock", Status = IssueStatus.Open, Attempts = attempts };
+        HumanReason? Check1(IReadOnlyList<RepairRound> rounds, double spent = 0, int unpriced = 0, string print = "now", string? failure = null, int attempts = 0) =>
+            LoopGuard.Check(policy, rounds, [Open(attempts)], spent, unpriced, print, failure);
+        Check(Check1([]) is null && Check1([Round("a", 2)], spent: 40, attempts: 1) is null, "the first round, and steady progress below the limits, go on");
+        Check(Check1([], unpriced: 1) is { Kind: HumanReasonKind.Budget }, "a cost that cannot be estimated stops it");
+        Check(Check1([Round("a", 1)], spent: 120) is { Kind: HumanReasonKind.Budget } b && b.Text.Contains("120"), "the authorized credits are the limit");
+        Check(Check1([Round("a", 1), Round("b", 1), Round("c", 1)]) is { Kind: HumanReasonKind.RoundLimit }, "no more rounds than authorized");
+        Check(Check1([Round("a", 1)], attempts: 2) is { Kind: HumanReasonKind.NoProgress } stuck && stuck.Text.Contains("IS9") && stuck.Text.Contains("Stale stock"), "an issue that survived two attempts is named");
+        Check(Check1([Round("same", 1)], print: "same") is { Kind: HumanReasonKind.NoProgress }, "a round that did not change the code");
+        Check(Check1([Round("a", 0), Round("b", 0)]) is { Kind: HumanReasonKind.NoProgress }, "two rounds that resolved nothing");
+        Check(Check1([Round("a", 1, "F1")], failure: "F1") is { Kind: HumanReasonKind.NoProgress }, "the same verification failure again");
+    }
+
+    Console.WriteLine("8. planning a round");
+    {
+        TaskBoard Board(ApprovalMode mode)
+        {
+            var b = new TaskBoard("flow", Folder());
+            b.Project.DeveloperIds = ["agent-1"];
+            (b.Project.Approval, b.Project.Status, b.Project.Phase) = (mode, ProjectStatus.Running, ProjectPhase.FinalReview);
+            return b;
+        }
+        var board = Board(ApprovalMode.Autonomous);
+        IssueRegistry.Ingest(board,
+        [
+            Problem("R42", "The cart reads the stock before it locks.", ["app/Cart.php"], title: "Cart stock", pattern: "read before lock"),
+            Problem("R32", "The checkout reads the stock before it locks.", ["app/Checkout.php"], title: "Checkout stock", pattern: "read before lock"),
+            Problem("R61", "Totals round twice.", ["app/Price.php"], title: "Rounding"),
+            Problem("R59", "Rounding differs in the invoice.", ["app/Price.php"], title: "Invoice rounding"),
+            Problem("R7", "Nothing shows the admin page is protected.", category: "unverified", title: "Admin protection"),
+            Problem("R8", "Should guests be able to order?", category: "decision", title: "Guest orders"),
+        ], "p", none);
+        var repairable = RepairPlanner.Repairable(IssueRegistry.Blocking(board));
+        Check(repairable.Select(i => i.Id).SequenceEqual(["IS1", "IS2", "IS3", "IS4", "IS5"]), "defects and missing evidence are repaired; a business decision is not: " + string.Join(",", repairable.Select(i => i.Id)));
+        Check(RepairPlanner.Group(repairable).Select(g => string.Join("+", g.Select(i => i.Id))).SequenceEqual(["IS1+IS2", "IS3+IS4", "IS5"]), "issues that share a pattern or a file are one task");
+        var (change, error) = RepairPlanner.Plan(board, null, null, repairable, 1);
+        var tasks = change?.Corrective.Select(id => board.Get(id)!).ToList() ?? [];
+        Check(error is null && tasks.Count == 3 && change!.Status == ChangeStatus.Fixing && change.ApprovedBy!.Contains("Autonomous repair") && tasks.All(t => t.State == TaskState.Pending), "Autonomous: three tasks, approved by the app: " + error);
+        Check(tasks[0].Requirements.SequenceEqual(["R42", "R32"]) && tasks[0].Files.SequenceEqual(["app/Cart.php", "app/Checkout.php"]), "a task carries its issues' requirements and files only");
+        Check(tasks[0].AcceptanceCriteria.Count == 3 && tasks[0].AcceptanceCriteria[0].Contains("IS1") && tasks[0].AcceptanceCriteria[2].Contains("same"), "one criterion per issue, and the same mistake elsewhere");
+        Check(tasks[0].Description.Split("reads the stock before it locks").Length == 3 && tasks[0].Description.Contains("root cause") && tasks[0].Description.Contains("regression") && tasks[0].Description.Contains("unrelated"), "each problem once; root cause, sweep and regression tests are asked for");
+        Check(tasks[2].Description.Contains("test") && tasks[2].Description.Contains("only if"), "missing evidence asks for a test, and changes the application only if it shows a defect");
+        Check(change.Issues.SequenceEqual(["IS1", "IS2", "IS3", "IS4", "IS5"]) && board.Project.FinalOwed, "the change names its issues and the final review is owed");
+        var supervised = Board(ApprovalMode.Supervised);
+        IssueRegistry.Ingest(supervised, [Problem("R1", "broken")], "p", none);
+        var (waiting, _) = RepairPlanner.Plan(supervised, null, null, RepairPlanner.Repairable(IssueRegistry.Blocking(supervised)), 1);
+        Check(waiting!.Status == ChangeStatus.Planned && supervised.Get(waiting.Corrective[0])!.State == TaskState.Proposed, "Supervised: planned, and it waits for the person");
+        var many = Board(ApprovalMode.Autonomous);
+        IssueRegistry.Ingest(many, [.. Enumerable.Range(1, 9).Select(i => Problem("R" + i, "problem number " + i, [$"app/f{i}.php"]))], "p", none);
+        Check(RepairPlanner.Group(IssueRegistry.Blocking(many)).Count == 5 && RepairPlanner.Group(IssueRegistry.Blocking(many)).Sum(g => g.Count) == 9, "never more than five tasks a round");
+    }
+
+    Console.WriteLine("8b. closing a round");
+    {
+        IssueStatus After(string now)
+        {
+            var b = new TaskBoard("flow", Folder());
+            b.Project.DeveloperIds = ["agent-1"];
+            IssueRegistry.Ingest(b, [Problem("R1", "broken")], "p", none);
+            b.Project.Issues[0].Status = IssueStatus.Fixing;
+            b.Project.RepairState = new RepairState { Rounds = [new RepairRound { Number = 1, Print = "before", Issues = ["IS1"] }] };
+            RepairPlanner.Close(b, now);
+            return b.Project.Issues[0].Status;
+        }
+        Check(After("after") == IssueStatus.FixedUnverified, "the code changed and nothing judged the issue yet: fixed, not verified");
+        Check(After("before") == IssueStatus.Open, "a round that did not change the code fixed nothing: the issue stays open");
+    }
+
+    Console.WriteLine("9. the policy is the person's authorization");
+    {
+        var ws = Folder();
+        var board = new TaskBoard("flow", ws);
+        RepairPolicy P(int rounds = 3, double credits = 120) => new() { Enabled = true, MaxRounds = rounds, MaxCredits = credits };
+        Check(board.SetRepair(P())!.Contains("verification"), "refused without authorized verification commands");
+        board.SetVerifyCommands("test: php artisan test");
+        Check(board.SetRepair(P(rounds: 0)) is not null && board.SetRepair(P(rounds: 11)) is not null && board.SetRepair(P(credits: 0)) is not null && board.SetRepair(P(credits: double.NaN)) is not null, "rounds are 1 to 10 and the credits a positive number");
+        Check(board.SetRepair(P()) is null && board.Project.Repair!.MaxRounds == 3, "saved");
+        var back = TaskBoard.Parse(board.ToJson(), "flow", ws);
+        Check(back.Project.Repair is { Enabled: true, MaxRounds: 3, MaxCredits: 120 }, "it survives a restart");
+        board.Project.RepairState = new RepairState { Reason = "RoundLimit" };
+        IssueRegistry.Ingest(board, [Problem("R1", "broken")], "p", none);
+        board.Project.Issues[0].Attempts = 2;
+        Check(board.SetRepair(P(credits: 60)) is null && board.Project.RepairState is null && board.Project.Issues[0].Attempts == 0, "saving again authorizes afresh from now");
+        var next = new TaskBoard("flow", Folder());
+        next.SetVerifyCommands("test: php artisan test");
+        next.SetRepair(P());
+        Check(next.BeginProject() is null && next.Project.Repair is { Enabled: true }, "authorized before Start, it holds for the project that starts");
+        next.Project.Status = ProjectStatus.Stopped;
+        next.ResetProject();
+        Check(next.Project.Status == ProjectStatus.Idle && next.Project.Repair is null, "a reset takes the authorization back: a new project is authorized anew");
+    }
 }
 finally { try { Directory.Delete(temp, true); } catch (Exception) { } }
 
