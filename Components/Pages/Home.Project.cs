@@ -221,6 +221,16 @@ public partial class Home
             (projNotice, projNoticeIsError) = (tokens is { } t ? $"Context budget: {t:N0} estimated tokens." : $"Context budget: the {board.Project.Profile} profile's own ({ContextBudget.For(board.Project.Profile).Tokens:N0} estimated tokens).", false);
     }
 
+    // the most the budget may grow to for one task (empty: it does not grow)
+    private void SetContextCeiling(ChangeEventArgs e)
+    {
+        if (running || board is null || board.Project.Status == ProjectStatus.Running) return;
+        var text = e.Value?.ToString()?.Trim();
+        int? tokens = string.IsNullOrEmpty(text) ? null : int.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : -1;
+        if (board.SetContextCeiling(tokens) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = (tokens is { } t ? $"The context budget may grow up to {t:N0} estimated tokens for a task that needs it." : "The context budget does not grow.", false);
+    }
+
     private static string ProfileText(ExecutionProfile p) => p switch
     {
         ExecutionProfile.Economy => "Least tokens: low reasoning effort for simple work, short prompts and reports; simple tasks are checked by the final review instead of a review of their own.",

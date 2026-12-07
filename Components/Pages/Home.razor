@@ -775,6 +775,9 @@
                         <input class="proj-context" type="number" min="@ContextBudget.MinTokens" max="@ContextBudget.MaxTokens" step="100" placeholder="@ContextBudget.For(pj.Profile).Tokens" value="@pj.ContextTokens" @onchange="SetContextTokens" disabled="@(running || pj.Status == ProjectStatus.Running)" />
                     </label>
                     <span class="mcp-meta">estimated tokens per prompt (empty: the profile's @ContextBudget.For(pj.Profile).Tokens.ToString("N0"))</span>
+                    <label class="task-inline" title="A task whose essential context needs more than the budget runs with what it needs plus a tenth, but never more than this. Larger prompts cost more.">may grow up to
+                        <input class="proj-context-max" type="number" min="@ContextBudget.MinTokens" max="@ContextBudget.MaxTokens" step="500" placeholder="no growth" value="@pj.ContextCeiling" @onchange="SetContextCeiling" disabled="@(running || pj.Status == ProjectStatus.Running)" />
+                    </label>
                 </div>
                 <div class="task-pm-row proj-checkpoint-settings">
                     <label class="task-inline" title="After every approved task the project takes a checkpoint (files, board and memory) that you can restore. This many of the newest are kept.">Checkpoints kept

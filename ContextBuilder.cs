@@ -19,19 +19,31 @@ public sealed record ContextBudget(int Tokens, int Chars)
         var t = tokens ?? profile switch { ExecutionProfile.Economy => 1_500, ExecutionProfile.Quality => 6_000, _ => 3_000 };
         return new(t, t * 4);
     }
+
+    // The adaptive budget: what the task needs and a tenth more, never past the maximum the person approved. null: it does not grow.
+    public static ContextBudget? Expand(ContextBudget current, int needed, int? ceiling)
+    {
+        if (ceiling is not { } max || needed > max) return null;
+        var t = (int)Math.Min(max, (needed * 11L + 9) / 10);
+        return t > current.Tokens ? new(t, t * 4) : null;
+    }
 }
 
 public enum ContextKeep { Essential, Keep, Optional }
 
 // What a project contract run builds its prompts from: the memory (with the approved blueprint) and the budget.
-public sealed record PromptContext(ProjectMemory Memory, ContextBudget Budget);
+// Ceiling: the most the budget may grow to (null: it does not); Expanded is told the budget a task ran with when it grew.
+public sealed record PromptContext(ProjectMemory Memory, ContextBudget Budget, int? Ceiling = null, Action<int>? Expanded = null);
 
 // The essentials of a task do not fit its budget: the step is refused (the task is Blocked with this reason), never cut.
 public sealed class ContextRefusedException(string reason) : Exception(reason);
 
 public sealed record ContextItem(string Id, string Section, string Title, string Body, ContextKeep Keep, int Priority, string? Label = null);
 
-public sealed record BuiltContext(string Text, IReadOnlyList<string> Ids, int Tokens, int Chars, string? Refusal);
+public sealed record BuiltContext(string Text, IReadOnlyList<string> Ids, int Tokens, int Chars, string? Refusal)
+{
+    public int NeededTokens { get; init; }       // when refused: the budget the essentials and the rest of the prompt would need
+}
 
 public static partial class ContextBuilder
 {
@@ -61,7 +73,8 @@ public static partial class ContextBuilder
                 var largest = items.Where(x => x.Keep == ContextKeep.Essential).OrderByDescending(x => x.Body.Length + x.Title.Length).FirstOrDefault();
                 var c = CultureInfo.InvariantCulture;
                 return new("", [], 0, 0, string.Create(c,
-                    $"the task's essential context does not fit: with the rest of the prompt it needs {EstimateTokens(text) + fixedTokens:N0} estimated tokens ({text.Length + fixedChars:N0} characters), and the context budget is {budget.Tokens:N0} estimated tokens ({budget.Chars:N0} characters). Essential items are never cut: shorten {(largest is null ? "the task" : largest.Id)}, or raise the project's context budget."));
+                    $"the task's essential context does not fit: with the rest of the prompt it needs {EstimateTokens(text) + fixedTokens:N0} estimated tokens ({text.Length + fixedChars:N0} characters), and the context budget is {budget.Tokens:N0} estimated tokens ({budget.Chars:N0} characters). Essential items are never cut: shorten {(largest is null ? "the task" : largest.Id)}, or raise the project's context budget."))
+                { NeededTokens = Math.Max(EstimateTokens(text) + fixedTokens, (text.Length + fixedChars + 3) / 4) };
             }
             text = Render(items, shown);
         }
