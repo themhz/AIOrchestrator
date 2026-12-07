@@ -161,20 +161,21 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         if (ct.IsCancellationRequested) return ("Stopped before anything was changed.", null);
 
         var print = WorkspacePrint.Of(workspace, p.CheckpointExcludes).Print?.Meaning ?? "";
-        RepairRecovery.Fill(board, preview, print);
-
         var gate = p.Browser is not { Enabled: true } settings ? null
             : new BrowserGate(settings, workspace, new BrowserEvidence(checkpointStore.BrowserPath(workflow, board.Workspace), checkpointStore.BrowserFolder(workflow, board.Workspace), workspace, p.CheckpointExcludes), BrowserDriver ?? new PlaywrightDriver());
         var service = new VerificationService(Sandbox ?? new CodexSandbox(), new VerificationStore(checkpointStore.VerificationPath(workflow, board.Workspace)), workspace, p.CheckpointExcludes,
             what => VerificationActivity.Set(board.Workspace, what));
-        VerifiedState? verified = null;
+        VerifiedState verified;
         try { verified = await FinalVerification.RunAsync(service, gate, board, workspace, ct); }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) { return ("Stopped. Nothing was changed.", null); }
+        // a recovery that could not look at the code would leave a half-filled list that cannot be made again
+        if (verified.Infra is { } environment) return (Cut("Nothing was changed: verification could not run (a problem of the environment, not of the application). Fix it, then confirm again. " + environment, 900), null);
 
+        RepairRecovery.Fill(board, preview, print);
         var settled = new List<string>();
         var resolved = 0;
-        if (verified is not null) IssueRegistry.Observe(board, verified);
-        if (verified is { Passed: true })
+        IssueRegistry.Observe(board, verified);
+        if (verified.Passed)
         {
             foreach (var issue in IssueRegistry.Blocking(board).Where(i => i.Status == IssueStatus.FixedUnverified && i.ChangeIds.Count > 0))
             {
@@ -187,13 +188,11 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
 
         p.FinalOwed = true;       // the application has not passed its final review
         // then that review is not paid for again (adjustment: no repeated review of the same code) - unless it still has findings only it can judge
-        (p.FinalKey, p.FinalVerdict) = unchanged && verified is { Passed: true } && preview.Unconfirmed.Count == 0 ? (RepairRecovery.Reviewed + verified.Print!.Meaning, "rejected") : (null, null);
+        (p.FinalKey, p.FinalVerdict) = unchanged && verified.Passed && preview.Unconfirmed.Count == 0 ? (RepairRecovery.Reviewed + verified.Print!.Meaning, "rejected") : (null, null);
         var open = IssueRegistry.Blocking(board).Count;
         var unsettled = ChangeFlow.Fixing(board).Select(c => c.Id).ToList();
         var summary = $"Recovered from {preview.Reviews} final review(s): {preview.Open.Count} open finding(s), {resolved} resolved by verification, {preview.Unconfirmed.Count} left for the next final review. "
-            + (verified is null ? "Verification was stopped."
-               : verified.Infra is { } environment ? "Verification could not run: " + environment
-               : verified.Passed ? "Verification passed." + (settled.Count > 0 ? " Closed: " + string.Join(", ", settled) + "." : "")
+            + (verified.Passed ? "Verification passed." + (settled.Count > 0 ? " Closed: " + string.Join(", ", settled) + "." : "")
                : "Verification fails, so nothing was closed: " + Cut(verified.Failure, 300))
             + (unsettled.Count > 0 ? " Still being fixed: " + string.Join(", ", unsettled) + "." : "")
             + $" {open} issue(s) are open. Continue goes on from here; a checkpoint from before the recovery undoes it.";

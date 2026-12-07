@@ -1696,6 +1696,17 @@ try
                 var (error, summary) = await dir.RecoverAsync(record, CancellationToken.None);
                 Check(error is null && summary!.Contains("fail") && board.Project.Issues.Count(i => i.Blocks) >= 2, $"a failing verification is recorded and nothing is closed: {error} {summary}");
             }
+            {
+                var (dir, board, sandbox, record, _) = await OldProject();
+                sandbox.Answer = _ => new SandboxRun(null, "", "timed out after 600 s", 5);
+                var status = board.Project.Status;
+                var (error, summary) = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(error is not null && error.Contains("Nothing was changed") && error.Contains("timed out") && summary is null && board.Project.Issues.Count == 0 && board.Project.Status == status,
+                    $"verification that cannot run changes nothing: {error} {summary}");
+                sandbox.Answer = _ => new SandboxRun(0, "ok", null, 5);
+                var again = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(again.Error is null && board.Project.Issues.Count == 1, "and the recovery can be done once the environment works: " + again.Error);
+            }
         }
         site.Stop();
     }
