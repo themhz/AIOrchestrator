@@ -74,6 +74,7 @@ public partial class Home
     private IReadOnlyList<Checkpoint> projCheckpoints = [];
     private string? projCheckpointError;
     private IReadOnlyList<(EvidenceRecord Record, bool Valid, string? Why)> projEvidence = [];
+    private IReadOnlyList<(BrowserRecord Record, bool Holds, string? Why)> projBrowser = [];   // Browser Testing evidence (BrowserEvidence.cs)
     private string projRestoreId = "", projRestoreTyped = "", projExcludesText = "";
     private RestoreOutcome? projRestoreOutcome;
 
@@ -92,9 +93,11 @@ public partial class Home
     // The evidence is checked against the files now (it hashes them): when the project is opened and after a run or a restore, not at every save
     private void LoadEvidence()
     {
-        if (board is null || wfName is null || workspace is null) { projEvidence = []; return; }
+        if (board is null || wfName is null || workspace is null) { (projEvidence, projBrowser) = ([], []); return; }
         try { projEvidence = new TestEvidence(CheckpointStore.Default.EvidencePath(wfName, board.Workspace), workspace, board.Project.CheckpointExcludes).Status(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projEvidence = []; }
+        try { projBrowser = BrowserEvidenceNow()?.Status() ?? []; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projBrowser = []; }
     }
 
     private bool ProjectSettingsLocked => running || board is null || board.Project.Status == ProjectStatus.Running;

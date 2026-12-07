@@ -24,6 +24,12 @@ public sealed record EvidenceRow(string Id, string TaskId, string TestId, string
 public sealed record AtRiskRow(string TaskId, string State, string Why);
 public sealed record ChangeRow(string Id, ChangeKind Kind, ChangeStatus Status, string Text, string? Note, IReadOnlyList<string> Direct, IReadOnlyList<AtRiskRow> AtRisk, IReadOnlyList<string> Corrective,
     IReadOnlyList<string> ReVerified, IReadOnlyList<string> NotReVerified, string? ApprovedBy, DateTime ReportedAt);
+public sealed record BrowserViewportRow(int Width, bool Passed, int StepsDone, int StepsTotal, IReadOnlyList<string> Findings);
+public sealed record BrowserShotRow(int Width, string Name, string File);
+public sealed record BrowserRow(string Id, string TaskId, string Spec, string Outcome, string? Infra, string? Detail, IReadOnlyList<string> Covers, bool Holds, string? Why, DateTime At,
+    IReadOnlyList<BrowserViewportRow> Viewports, IReadOnlyList<BrowserShotRow> Shots);
+public sealed record BrowserLiveRow(string TaskId, string Spec, int Width, string Step, DateTime Since);
+public sealed record BrowserWaitRow(string TaskId, string Reason);
 public sealed record CheckpointRow(string Id, string TaskId, string Kind, DateTime At, int Files, string Summary);
 public sealed record CostRow(string TaskId, string Title, bool Verified, double Credits, long Input, long Cached, long Output, int Runs, int Unpriced, IReadOnlyList<string> Includes);
 public sealed record CostSummary(IReadOnlyList<CostRow> Rows, double OverheadCredits, long OverheadTokens, double TaskCredits, double TotalCredits, int Unpriced, int Verified, double? PerVerified,
@@ -52,6 +58,10 @@ public sealed class DashboardModel
     public IReadOnlyList<EvidenceRow> Evidence { get; init; } = [];
     public IReadOnlyList<ChangeRow> Changes { get; init; } = [];
     public IReadOnlyList<CheckpointRow> Checkpoints { get; init; } = [];
+    public bool BrowserEnabled { get; init; }
+    public IReadOnlyList<BrowserRow> Browser { get; init; } = [];                  // the browser runs, newest first
+    public BrowserLiveRow? BrowserLive { get; init; }                              // the run that is going on now
+    public IReadOnlyList<BrowserWaitRow> BrowserWaits { get; init; } = [];         // tasks waiting because the test ENVIRONMENT failed (not the application)
     public CostSummary Cost { get; init; } = new([], 0, 0, 0, 0, 0, 0, null, null, 0);
 
     public TaskNode? Task(string id) => Tasks.FirstOrDefault(t => t.Id == id);
@@ -68,12 +78,13 @@ public sealed class DashboardModel
         ProjectStatus.NeedsAttention => "Needs attention", ProjectStatus.Completed => "Completed", ProjectStatus.AwaitingApproval => "Waiting for you", _ => s.ToString(),
     };
 
-    public static DashboardModel Build(TaskBoard board, ProjectMemory? memory, IReadOnlyList<(EvidenceRecord Record, bool Valid, string? Why)>? evidence, IReadOnlyList<Checkpoint>? checkpoints, IReadOnlyList<AgentLive>? agents)
+    public static DashboardModel Build(TaskBoard board, ProjectMemory? memory, IReadOnlyList<(EvidenceRecord Record, bool Valid, string? Why)>? evidence, IReadOnlyList<Checkpoint>? checkpoints, IReadOnlyList<AgentLive>? agents,
+        IReadOnlyList<(BrowserRecord Record, bool Holds, string? Why)>? browser = null, BrowserLive? browserLive = null)
     {
         var pj = board.Project;
         var tasks = board.Tasks;
         var changes = pj.Changes;
-        evidence ??= []; checkpoints ??= []; agents ??= [];
+        evidence ??= []; checkpoints ??= []; agents ??= []; browser ??= [];
         var byId = tasks.ToDictionary(t => t.Id);
 
         // corrective and re-check tasks, and the tasks each re-opens or re-checks
@@ -120,6 +131,12 @@ public sealed class DashboardModel
             Changes = [.. changes.Reverse<Change>().Select(c => new ChangeRow(c.Id, c.Kind, c.Status, Cut(c.Text, 300), Cut(c.Note, 500) is { Length: > 0 } cn ? cn : null, [.. c.Direct],
                 [.. c.AtRisk.Select(r => new AtRiskRow(r.TaskId, r.State, Cut(r.Why, 200)))], [.. c.Corrective], [.. c.ReVerified], [.. c.NotReVerified], c.ApprovedBy, c.ReportedAt))],
             Checkpoints = [.. checkpoints.Reverse().Select(c => new CheckpointRow(c.Id, c.TaskId, c.Kind.ToString(), c.At, c.Files, Cut(c.Summary, 200)))],
+            BrowserEnabled = pj.Browser is { Enabled: true },
+            Browser = [.. browser.OrderByDescending(x => x.Record.At).Take(60).Select(x => new BrowserRow(x.Record.Id, x.Record.TaskId, Cut(x.Record.Spec, 80), x.Record.Outcome, x.Record.Infra, Cut(x.Record.InfraDetail, 300) is { Length: > 0 } d ? d : null, [.. x.Record.Covers], x.Holds, x.Why, x.Record.At,
+                [.. x.Record.Viewports.Select(v => new BrowserViewportRow(v.Width, v.Passed, v.StepsDone, v.StepsTotal, [.. v.Findings.Take(10).Select(f => f.Kind + ": " + Cut(f.Text, 240))]))],
+                [.. x.Record.Shots.Select(s => new BrowserShotRow(s.Width, s.Name, s.File))]))],
+            BrowserLive = browserLive is null ? null : new BrowserLiveRow(browserLive.TaskId, Cut(browserLive.Spec, 80), browserLive.Width, Cut(browserLive.Step, 160), browserLive.Since),
+            BrowserWaits = [.. board.BrowserHeld.Select(t => new BrowserWaitRow(t.Id, Cut(t.BrowserHold, 500)))],
             Cost = Costs(board, nodes),
         };
     }
@@ -132,7 +149,7 @@ public sealed class DashboardModel
         {
             case TaskState.Pending or TaskState.Proposed: return (Standing.Pending, t.State == TaskState.Proposed ? "Proposed: waits for approval." : "Waiting to run.");
             case TaskState.InProgress: return (Standing.Active, "A Developer is working on it.");
-            case TaskState.InReview: return (Standing.InReview, "The Reviewer is checking it.");
+            case TaskState.InReview: return (Standing.InReview, t.BrowserHold is not null ? "Waiting for you: the browser check could not run (the test environment failed, not the application)." : "The Reviewer is checking it.");
             case TaskState.Blocked: return (Standing.Blocked, Cut(t.Note, 200) is { Length: > 0 } b ? b : "Blocked.");
         }
         foreach (var c in changes.Where(c => c.Status is ChangeStatus.Planned or ChangeStatus.Fixing or ChangeStatus.Accepted))
@@ -143,7 +160,7 @@ public sealed class DashboardModel
         var entry = memory?.CompletionOf(t);
         if (entry is { Status: MemoryStatus.Outdated }) return (Standing.Outdated, Cut(entry.OutdatedBecause, 250) is { Length: > 0 } why ? "Outdated: " + why : "Outdated: what it was verified against changed.");
         if (t.ReviewApproved && (memory is null || entry is { Status: MemoryStatus.Verified })) return (Standing.Verified, "Approved by the Reviewer" + (memory is null ? "." : "; its memory entry is Verified."));
-        return (Standing.Completed, t.ReviewDeferred ? "Done; its own review was left to the final review." : !t.ReviewApproved ? "Done, but the Reviewer has not approved it." : "Done, but its memory entry is not Verified.");
+        return (Standing.Completed, t.BrowserWaived ? "Done and reviewed, but you went on without browser evidence: not verified in a browser." : t.ReviewDeferred ? "Done; its own review was left to the final review." : !t.ReviewApproved ? "Done, but the Reviewer has not approved it." : "Done, but its memory entry is not Verified.");
     }
 
     // ---- the lifecycle --------------------------------------------------------------------------------------------------------------------------------------------------------------

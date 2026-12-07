@@ -17,7 +17,7 @@ public partial class Home
     private void SetDashFilter(string f) => dashFilter = f;
 
     private const string AgentKind = "agent";
-    private static readonly (string, string)[] DashTabs = [("tasks", "Tasks"), ("blueprint", "Blueprint"), ("memory", "Memory"), ("changes", "Changes"), ("safety", "Safety"), ("cost", "Cost")];
+    private static readonly (string, string)[] DashTabs = [("tasks", "Tasks"), ("blueprint", "Blueprint"), ("memory", "Memory"), ("changes", "Changes"), ("safety", "Safety"), ("browser", "Browser"), ("cost", "Cost")];
     private string DashTabClass(string key) => dashTab == key ? "dash-tab is-on" : "dash-tab";
     private static string DashAgentClass(AgentRow a, DashSel? sel) => "dash-agent" + (a.Running ? " is-running" : "") + (sel is { Kind: AgentKind } s && s.Id == a.Id ? " is-selected" : "");
     // a small number on a tab: what is open there
@@ -25,6 +25,7 @@ public partial class Home
     {
         "tasks" => m.Total > 0 ? m.Total : null,
         "memory" => m.Memory.Count > 0 ? m.Memory.Count : null,
+        "browser" => m.Browser.Count > 0 ? m.Browser.Count : null,
         "changes" => m.Changes.Count(c => c.Status is ChangeStatus.NeedsPerson or ChangeStatus.Planned or ChangeStatus.Fixing || c.Status == ChangeStatus.Accepted) is > 0 and var n ? n : null,
         _ => null,
     };
@@ -43,7 +44,7 @@ public partial class Home
         return list;
     }
 
-    private DashboardModel DashModel() => DashboardModel.Build(board!, projMemory, projEvidence, projCheckpoints, DashAgents());
+    private DashboardModel DashModel() => DashboardModel.Build(board!, projMemory, projEvidence, projCheckpoints, DashAgents(), projBrowser, BrowserActivity.Get(board!.Workspace));
 
     // "Request a change" on a requirement: the existing Bug / Change request form, pre-filled (the Blueprint changes only through the approved request).
     private void DashRequestChange(string requirementId)
