@@ -104,6 +104,8 @@ check("the finding is an open issue and the project waits for Continue", after.p
 check("no agent ran and the finished task is as it was", count("REV") === 2 && count("DEV") === 1 && J(after.tasks) === tasksBefore, J(names()));
 check("the app ran the command itself", fs.readFileSync(E.STUBWRITELOG, "utf8").includes('"sandbox":"stubtest src/shop.js shop-v1"'));
 check("it is not offered twice", !(await exists(".rc-look")), await txt(".proj-repair"));
+await sleep(2500);
+check("the result stays on the page that ran it", /Recovered from 1 final review/.test((await txt(".rc-notice")) ?? ""), await txt(".proj-repair"));
 
 console.log("-- Continue repairs at once: unchanged code is not reviewed again first");
 const from = names().length;

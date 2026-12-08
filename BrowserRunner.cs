@@ -71,7 +71,7 @@ public sealed class AppHost : IAsyncDisposable
     }
 
     // null = the app answers; otherwise why not.
-    public async Task<string?> StartAsync(BrowserSettings s, string workspace, CancellationToken ct)
+    public async Task<string?> StartAsync(BrowserSettings s, string workspace, CancellationToken ct, Action<string, bool>? shown = null)
     {
         using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(5) };
         if (await AnswersAsync(s, http, ct)) { Note = "The app already answered; its start command was not run."; return null; }
@@ -82,9 +82,9 @@ public sealed class AppHost : IAsyncDisposable
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { return "The start command could not be started: " + Alert.Clean(ex.Message, 200); }
         if (process is null) return "The start command could not be started.";
         var output = new System.Text.StringBuilder();
-        void Keep(string? line) { if (line is not null) lock (output) { if (output.Length < 2000) output.AppendLine(line); } }
-        process.OutputDataReceived += (_, e) => Keep(e.Data);
-        process.ErrorDataReceived += (_, e) => Keep(e.Data);
+        void Keep(string? line, bool error) { if (line is null) return; shown?.Invoke("app: " + line, error); lock (output) { if (output.Length < 2000) output.AppendLine(line); } }
+        process.OutputDataReceived += (_, e) => Keep(e.Data, false);
+        process.ErrorDataReceived += (_, e) => Keep(e.Data, true);
         process.BeginOutputReadLine(); process.BeginErrorReadLine();
         var wait = Math.Min(60, Math.Max(10, s.TimeoutSeconds / 2));
         var until = DateTime.UtcNow.AddSeconds(wait);
@@ -109,13 +109,14 @@ public sealed class AppHost : IAsyncDisposable
 public static class BrowserRunner
 {
     // The whole check: the app is started (or found running), the browser runs the spec, the app is stopped. Never throws except for cancellation.
-    public static async Task<BrowserRunResult> RunAsync(BrowserSpec spec, BrowserSettings settings, string workspace, IBrowserDriver driver, Action<BrowserProgress>? progress, CancellationToken ct)
+    public static async Task<BrowserRunResult> RunAsync(BrowserSpec spec, BrowserSettings settings, string workspace, IBrowserDriver driver, Action<BrowserProgress>? progress, CancellationToken ct, Action<string, bool>? appOutput = null)
     {
         var clock = Stopwatch.StartNew();
         await using var app = new AppHost();
         try
         {
-            if (await app.StartAsync(settings, workspace, ct) is { } why) return BrowserRunResult.Infrastructure(InfraKind.TargetUnreachable, why, clock.ElapsedMilliseconds);
+            if (await app.StartAsync(settings, workspace, ct, appOutput) is { } why) return BrowserRunResult.Infrastructure(InfraKind.TargetUnreachable, why, clock.ElapsedMilliseconds);
+            if (app.Note is { } note) appOutput?.Invoke(note, false);
             return await driver.RunAsync(spec, settings, progress, ct);
         }
         catch (OperationCanceledException) { throw; }

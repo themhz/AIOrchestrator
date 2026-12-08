@@ -119,7 +119,7 @@ console.log("-- 1: a finished project: the ring, the Blueprint at its centre, no
   for (const s of ["Requirements", "Architecture", "Plan", "Execute", "Verify", "Change"]) states.push(await segState(s));
   check("a finished project: every stage Done, Change is available, no stage is active", states.slice(0, 5).every(s => s === "done") && states[5] === "idle" && !(await exists(".dash-seg.is-active")), states.join());
   const strip = (await txt(".dash-strip")) ?? "";
-  check("the strip: Completed, 2 of 2 verified, Iteration 1, the cost so far", /Completed/.test(strip) && /2 of 2 verified/.test(strip) && /Iteration 1/.test(strip) && /credits/.test(strip), strip);
+  check("the strip: Completed, 2 of 2 tasks verified, Iteration 1, the cost so far", /Completed/.test(strip) && /2 of 2 tasks verified/.test(strip) && /Iteration 1/.test(strip) && /credits/.test(strip), strip);
   check("both tasks are Verified in the graph (icon, word and colour)", (await ev(`[...document.querySelectorAll('.dash-node')].every(n => n.dataset.standing === 'verified' && /Verified/.test(n.textContent))`)) && (await ev(`document.querySelectorAll('.dash-node').length`)) === 2);
   check("the dependency of task-2 on task-1 is drawn", (await ev(`document.querySelectorAll('.dash-edge').length`)) === 1);
   check("the dashboard is dark like the rest of the app", (await ev(`getComputedStyle(document.querySelector('.dash-panel')).backgroundImage.includes('rgb(29, 33, 39)') || getComputedStyle(document.querySelector('.dash-panel')).backgroundColor !== 'rgb(255, 255, 255)'`)));
@@ -236,7 +236,8 @@ console.log("-- 5: an unverified change: the project is not Completed; accepting
   await dashOpen();
   const before = names().length;
   const strip = (await txt(".dash-strip")) ?? "";
-  check("the strip says Needs attention (not Completed) and names why", /Needs attention/.test(strip) && /not re-verified|cannot be verified again/.test(strip) && !/Completed/.test(strip), strip.slice(0, 200));
+  const why = (await txt(".dash-situation")) ?? "";
+  check("the strip says Needs attention (not Completed) and the report names why", /Needs attention/.test(strip) && !/Completed/.test(strip) && /cannot be verified again/.test(why) && /Review the unverified change/.test(why), strip.slice(0, 200) + " :: " + why.slice(0, 400));
   check("the dependent shows At risk (not Verified); the other task is Verified", (await ev(`document.querySelector('.dash-node[data-task="task-2"]').dataset.standing`)) === "atrisk" && (await ev(`document.querySelector('.dash-node[data-task="task-1"]').dataset.standing`)) !== "atrisk");
   await tab("changes");
   check("the unverified change offers the person's decision", await exists(".proj-change-accept"), (await txt(".proj-changes")) ?? "");

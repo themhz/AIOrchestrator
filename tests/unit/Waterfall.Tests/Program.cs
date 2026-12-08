@@ -1779,6 +1779,58 @@ try
                 var again = await dir.RecoverAsync(record, CancellationToken.None);
                 Check(again.Error is null && board.Project.Issues.Count == 1, "and the recovery can be done once the environment works: " + again.Error);
             }
+
+            Console.WriteLine("What the app shows of its own work (LiveOperations.cs)");
+            {
+                var (dir, board, sandbox, record, folder) = await OldProject();
+                var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                sandbox.Hold = hold.Task;
+                var first = dir.RecoverAsync(record, CancellationToken.None);
+                await sandbox.Entered.Task.WaitAsync(TimeSpan.FromSeconds(60));
+                var mid = LiveOperations.Latest(folder)!;
+                Check(mid is { Kind: OperationKind.Recovery, Running: true } && mid.Stages.Select(s => s.Id).SequenceEqual(["checkpoint", "sandbox", "build", "test", "browser", "findings", "evidence", "complete"])
+                      && mid.Stages.Single(s => s.Id == "checkpoint").Status == StepStatus.Passed && mid.Stages.Single(s => s.Id == "build").Status == StepStatus.Running && mid.Current!.Command == "npm run build" && mid.Finished == 2,
+                    "while a recovery runs: its eight stages, the checkpoint done, the build running: " + string.Join(", ", mid.Stages.Select(s => s.Id + "=" + s.Status)));
+                var second = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(second.Error is not null && second.Error.Contains("already running") && sandbox.Ran.Count == 1 && board.Project.Issues.Count == 0, "a second recovery of the same project is not started: " + second.Error);
+                hold.SetResult();
+                var (error, _) = await first;
+                var end = LiveOperations.Latest(folder)!;
+                string Of(string id) => end.Stages.Single(s => s.Id == id).Status.ToString();
+                Check(error is null && end is { Outcome: OperationOutcome.Done, Running: false } && end.Finished == 8 && Of("test") == "Passed" && Of("browser") == "Skipped" && Of("findings") == "Passed" && Of("evidence") == "Passed" && Of("complete") == "Passed"
+                      && end.Message!.Contains("Recovered"),
+                    "when it ends every stage says how it ended, with the summary: " + string.Join(", ", end.Stages.Select(s => s.Id + "=" + s.Status)));
+            }
+            {
+                var (dir, _, sandbox, record, folder) = await OldProject();
+                sandbox.Probe = "outgoing connections are not blocked";
+                await dir.RecoverAsync(record, CancellationToken.None);
+                var end = LiveOperations.Latest(folder)!;
+                string Of(string id) => end.Stages.Single(s => s.Id == id).Status.ToString();
+                Check(end.Outcome == OperationOutcome.Failed && Of("sandbox") == "Failed" && Of("findings") == "Skipped" && Of("complete") == "Skipped" && end.Message!.Contains("Nothing was changed") && end.Message.Contains("not blocked"),
+                    "a recovery that cannot verify fails at that stage, skips the rest and says why: " + end.Message);
+            }
+            {
+                Fake.Priced = true;
+                OperationView? during = null;
+                var folderNow = "";
+                var (dir, board, folder, sandbox) = await Setup(dev: p => { if (LiveOperations.Latest(folderNow) is { Kind: OperationKind.Repair } v) during ??= v; return Done(p); });
+                folderNow = folder;
+                sandbox.Answer = c => c.Contains("test") && !File.Exists(Path.Combine(folder, "task-2.txt")) ? new SandboxRun(1, "Tests: 1 failed", null, 5) : new SandboxRun(0, "ok", null, 5);
+                var verifying = new List<string>();
+                var answer = sandbox.Answer;
+                sandbox.Answer = c => { var v = LiveOperations.Latest(folderNow); verifying.Add($"{v?.Kind}:{v?.Running}"); return answer(c); };
+                Repair(board);
+                var r = await Run(dir);
+                var end = LiveOperations.Latest(folder)!;
+                Check(verifying.FirstOrDefault() == "Verification:True", "the first verification of a run is an operation of its own: " + string.Join(",", verifying));
+                Check(during is { Running: true } && during.Title.Contains("round 1") && during.Stages.Single(s => s.Id == "plan").Status == StepStatus.Passed && during.Stages.Single(s => s.Id == "tasks").Status == StepStatus.Running,
+                    "while a repair round builds, it shows the plan done and the tasks running: " + (during is null ? "nothing" : string.Join(", ", during.Stages.Select(s => s.Id + "=" + s.Status))));
+                Check(r.Status == ProjectStatus.Completed && end is { Kind: OperationKind.Repair, Outcome: OperationOutcome.Done } && end.Stages.All(s => s.Status is StepStatus.Passed or StepStatus.Skipped)
+                      && end.Stages.Single(s => s.Id == "tasks").Status == StepStatus.Passed && end.Stages.Single(s => s.Id == "test").Status == StepStatus.Passed && end.Stages.Single(s => s.Id == "review").Status == StepStatus.Passed,
+                    $"and at the end its verification and final review passed: {r.Status} " + string.Join(", ", end.Stages.Select(s => s.Id + "=" + s.Status)));
+                Fake.Priced = false;
+            }
         }
         site.Stop();
     }
@@ -1880,7 +1932,9 @@ sealed class FakeSandbox : ICommandSandbox
     public string? Probe { get; set; }
     public Func<string, SandboxRun> Answer { get; set; } = _ => new SandboxRun(0, "ok", null, 5);
     public Task<string?> ProbeAsync(string workspace, CancellationToken ct) => Task.FromResult(Probe);
-    public Task<SandboxRun> RunAsync(string command, string workspace, TimeSpan timeout, CancellationToken ct) { Ran.Add(command); return Task.FromResult(Answer(command)); }
+    public Task? Hold { get; set; }                                        // a command does not finish until this does
+    public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public async Task<SandboxRun> RunAsync(string command, string workspace, TimeSpan timeout, CancellationToken ct) { Ran.Add(command); Entered.TrySetResult(); if (Hold is not null) await Hold; return Answer(command); }
 }
 
 sealed class FakeBrowser(Func<int, BrowserRunResult> run) : IBrowserDriver

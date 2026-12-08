@@ -35,16 +35,10 @@ public sealed record CostRow(string TaskId, string Title, bool Verified, double 
 public sealed record CostSummary(IReadOnlyList<CostRow> Rows, double OverheadCredits, long OverheadTokens, double TaskCredits, double TotalCredits, int Unpriced, int Verified, double? PerVerified,
     double? PerVerifiedWithOverhead, double UnverifiedCredits);
 
-// Verification and automatic repair as a person reads them: titles first, the reason when they are needed.
-public sealed record IssueRow(string Id, string Title, string Why, string Detail, string Severity, string State, bool CanConfirm, bool CanDismiss);
-public sealed record FeatureRow(string Id, string Text, string State, string Detail);          // State: Verified, Not verified, Problem
-public sealed record RepairView(bool Enabled, int Rounds, int MaxRounds, string Spent, string Total, string Now,
-    IReadOnlyList<IssueRow> Fixing, IReadOnlyList<IssueRow> Remaining, IReadOnlyList<IssueRow> Resolved, IReadOnlyList<IssueRow> Known,
-    IReadOnlyList<FeatureRow> Features, string? Waiting, string? WaitingKind, string? PlannedChange);
-
 public sealed class DashboardModel
 {
-    public RepairView? Repair { get; init; }
+    public ProjectReport? Report { get; init; }             // what a person reads first (ProjectReport.cs); null: the project has not started
+    public string Now { get; init; } = "";
     public ProjectStatus Status { get; init; }
     public ProjectPhase Phase { get; init; }
     public string StatusText { get; init; } = "";
@@ -74,71 +68,15 @@ public sealed class DashboardModel
 
     public TaskNode? Task(string id) => Tasks.FirstOrDefault(t => t.Id == id);
 
-    private static string Money(double credits, int unpriced) =>
-        unpriced > 0 && credits <= 0 ? "not known"
-        : (credits is > 0 and < 0.1 ? "less than 0.1 estimated credits" : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"about {credits:0.#} estimated credits"))
-          + (unpriced > 0 ? $" (+ {unpriced} run(s) not known)" : "");
-
-    // null: the project has no verification commands, no issues and no repair - nothing to show.
-    private static RepairView? RepairOf(TaskBoard board, ProjectMemory? memory, IReadOnlyList<TaskNode> nodes, IReadOnlyList<AgentRow> agents, bool? verifiedNow, string? verifying, BrowserLive? browserLive)
+    // What the app itself is doing right now, in words.
+    private static string NowText(TaskBoard board, IReadOnlyList<TaskNode> nodes, IReadOnlyList<AgentRow> agents, string? verifying, BrowserLive? browserLive)
     {
-        var pj = board.Project;
-        var issues = pj.Issues;
-        if (pj.VerifyCommands.Count == 0 && issues.Count == 0 && pj.Repair is not { Enabled: true }) return null;
-        var requirements = memory?.Blueprint.Where(i => i.Kind == BlueprintKind.Requirement).ToList() ?? [];
-        var text = requirements.ToDictionary(i => i.Id, i => i.Text);
-        var running = pj.Status == ProjectStatus.Running;
-
-        IssueRow Row(Issue i)
-        {
-            var yours = i.Status == IssueStatus.NeedsPerson || i.Category is RequirementProblem.Decision or RequirementProblem.Architecture;
-            var state = i.Status switch
-            {
-                IssueStatus.Resolved => "Resolved", IssueStatus.Dismissed => "Dismissed", IssueStatus.Known => "Known issue",
-                _ when yours => "Needs your decision",
-                IssueStatus.Fixing => running ? "Being fixed" : "Repair planned",
-                IssueStatus.FixedUnverified => i.ChangeIds.Count > 0 ? "Fixed, not verified yet" : "Not confirmed yet",
-                IssueStatus.Reopened => "Back again",
-                IssueStatus.Disputed => "Reported again, not confirmed",
-                _ => i.Category == RequirementProblem.Unverified ? "Not verified yet" : "Open",
-            };
-            var why = i.Requirements.Where(text.ContainsKey).Select(r => text[r]).FirstOrDefault();
-            return new IssueRow(i.Id, Cut(i.Title, 200), why is null ? "" : "Required: " + Cut(why, 160), Cut(i.Status == IssueStatus.Resolved ? i.Resolution : i.Problem, 300), i.Severity, state,
-                i.Blocks && !running && (yours || i.Status == IssueStatus.FixedUnverified), i.Blocks && !running && (i.Source is Issue.Review or Issue.Person || i.CheckGone));
-        }
-
-        var features = requirements.Select(r =>
-        {
-            var open = issues.Where(i => i.Blocks && i.Requirements.Contains(r.Id)).ToList();
-            var built = nodes.Where(n => n.Requirements.Contains(r.Id)).ToList();
-            var (state, detail) = open.Count > 0 ? ("Problem", string.Join("; ", open.Take(3).Select(i => i.Title)))
-                : built.Count == 0 ? ("Not verified", "no task builds it")
-                : built.Any(n => n.State != TaskState.Completed) ? ("Not verified", "its work is not finished")
-                : verifiedNow == true ? ("Verified", "")
-                : ("Not verified", verifiedNow is null ? "no verification commands are authorized" : "the code was not verified as it is now");
-            return new FeatureRow(r.Id, Cut(r.Text, 200), state, Cut(detail, 200));
-        }).ToList();
-
-        var (spent, unpriced) = RepairSpend.Of(board);
-        var (total, totalUnpriced) = board.CostTotals();
+        var running = board.Project.Status == ProjectStatus.Running;
         var working = agents.FirstOrDefault(a => a.Running);
-        var now = verifying is not null ? "Verifying: running " + Cut(verifying, 160)
-            : browserLive is not null ? $"Verifying in the browser: {browserLive.TaskId}, {browserLive.Width} px"
+        return verifying is not null ? "Verifying: running " + Cut(verifying, 160)
+            : browserLive is not null ? $"Verifying in the browser at {browserLive.Width} px"
             : running && working is not null ? $"{working.Name}: {(working.TaskId is { } id && nodes.FirstOrDefault(n => n.Id == id) is { } t ? t.Title : working.Activity ?? "working")}"
-            : running ? "Working"
-            : pj.Status == ProjectStatus.Completed ? "Finished" : "Nothing is running";
-        var state = pj.RepairState;
-        var waiting = running || pj.Status == ProjectStatus.Completed ? null : state?.Text ?? (pj.Status == ProjectStatus.NeedsAttention ? pj.Message : null);
-
-        return new RepairView(pj.Repair is { Enabled: true }, state?.Rounds.Count ?? 0, pj.Repair?.MaxRounds ?? 0,
-            pj.Repair is { Enabled: true } policy ? Money(spent, unpriced) + string.Create(System.Globalization.CultureInfo.InvariantCulture, $" of {policy.MaxCredits:0.#}") : "",
-            Money(total, totalUnpriced), now,
-            [.. issues.Where(i => i.Status == IssueStatus.Fixing && i.Category is not (RequirementProblem.Decision or RequirementProblem.Architecture)).Select(Row)],
-            [.. issues.Where(i => i.Blocks && (i.Status != IssueStatus.Fixing || i.Category is RequirementProblem.Decision or RequirementProblem.Architecture)).Select(Row)],
-            [.. issues.Where(i => i.Status is IssueStatus.Resolved or IssueStatus.Dismissed).OrderByDescending(i => i.ResolvedAt).Select(Row)],
-            [.. issues.Where(i => i.Status == IssueStatus.Known).Select(Row)],
-            features, Cut(waiting, 900) is { Length: > 0 } w ? w : null, waiting is null ? null : state?.Reason,
-            running ? null : board.PlannedChange?.Id);
+            : running ? "Working" : board.Project.Status == ProjectStatus.Completed ? "Finished" : "Nothing is running";
     }
     public int Count(Standing s) => Tasks.Count(t => t.Standing == s);
 
@@ -154,7 +92,7 @@ public sealed class DashboardModel
     };
 
     public static DashboardModel Build(TaskBoard board, ProjectMemory? memory, IReadOnlyList<(EvidenceRecord Record, bool Valid, string? Why)>? evidence, IReadOnlyList<Checkpoint>? checkpoints, IReadOnlyList<AgentLive>? agents,
-        IReadOnlyList<(BrowserRecord Record, bool Holds, string? Why)>? browser = null, BrowserLive? browserLive = null, bool? verifiedNow = null, string? verifying = null)
+        IReadOnlyList<(BrowserRecord Record, bool Holds, string? Why)>? browser = null, BrowserLive? browserLive = null, CodeState? code = null, string? verifying = null, string? projectBudget = null)
     {
         var pj = board.Project;
         var tasks = board.Tasks;
@@ -195,7 +133,8 @@ public sealed class DashboardModel
 
         return new DashboardModel
         {
-            Repair = RepairOf(board, memory, nodes, agentRows, verifiedNow, verifying, browserLive),
+            Report = tasks.Count == 0 && pj.Status == ProjectStatus.Idle && pj.Issues.Count == 0 ? null : ProjectReport.Build(new ReportInput(board, memory, code, browser, projectBudget)),
+            Now = NowText(board, nodes, agentRows, verifying, browserLive),
             Status = pj.Status, Phase = pj.Phase, StatusText = StatusLabel(pj.Status), Message = Cut(pj.Message, 400) is { Length: > 0 } m ? m : null, Active = active, Ring = ring,
             Iteration = iterations.Count, Iterations = iterations, Total = tasks.Count, CompletedCount = completed, VerifiedCount = verified, Percent = tasks.Count == 0 ? 0 : verified * 100 / tasks.Count,
             BlueprintRevision = memory?.Revisions.Count ?? 0, Agents = agentRows, Tasks = nodes,

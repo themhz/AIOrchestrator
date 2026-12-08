@@ -206,6 +206,31 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   evidence (with the existing Restore and its confirmation) and the cost. **Cost** counts every credit once: a corrective or re-check task's cost belongs to the task it
   fixed; the architect / plan / final-review phases are the overhead; **cost per verified task** is all task spend, rework included, divided by the verified tasks; runs that
   could not be priced are shown as unpriced, never as zero. The Project Chat, the request form (Bug / Change / ...) and the run controls are docked in the dashboard.
+- **The report at the top of the dashboard** says in plain words why execution stopped, whether the application can be used, what is unfinished, what to do next and what
+  is left of the repair limits and budget. Below it: every **open problem** (feature, what it should do, what goes wrong, the consequence, the correction, how it is
+  checked, whether it blocks delivery) and the **features by area**, each *Implemented and verified*, *Implemented, not verified*, *Being corrected*, *Failed* or *Not
+  implemented*, with the reason. A feature is a requirement that describes the application (features, tasks and problems are counted apart); missing verification is never
+  called a defect; ids, commands and agent text are kept under *Technical details*.
+- **Buttons with an arrow** next to warnings, blockers and questions open the panel, unfold the section and mark the exact field or task. They only take you there: nothing
+  is saved, authorized or run by them.
+- **Verification by the app itself** (Waterfall; off until you save the commands): you authorize the exact **build and test commands** of the project, and before the final
+  review the app runs them in Codex's command sandbox (writes only inside the project, outgoing connections refused; a sandbox that cannot show the refusal runs
+  nothing), then runs every browser check of the project. No agent is involved. A command that fails is a defect of the application; a missing tool or a sandbox that
+  cannot be confirmed is a failure of the environment and says nothing about the application. A result holds only for the code it ran on.
+- **Issue list and automatic repair** (Waterfall; off until you save the settings): every problem found by the final review, a command or a browser check is **one issue**,
+  closed only on evidence (its own check passes, a reviewer names it and shows what was seen, or you decide) - never because a later review does not mention it.
+  Saving the repair settings **is your authorization**, in rounds (3 proposed, at most 10) and estimated credits (120 proposed): the app then plans corrective tasks for
+  the open issues, runs them, verifies and reviews again, until the project is complete or you are needed (a limit is reached, a round makes no progress, or a decision
+  is yours). A project that stopped before the app kept this list can be **recovered**: a preview first, nothing is reset, no agent runs.
+- **Browser testing** (Waterfall, per project): a Developer *asks* for a check by writing `.aio/browser/task-N.json`; the app validates it as untrusted data, starts your
+  application with the command **you** configured and drives headless Chromium at desktop, tablet and mobile widths, only on the addresses you authorized. It reports
+  failed steps, console and page errors, failed requests, horizontal overflow, broken images and screenshots. A failed check goes back to the Developer; a broken test
+  environment does not. Chromium is downloaded only when you press **Install browser** (about 150 MB, into the app's own folder).
+- **Live progress of the app's own work** (verification, browser checks, recovery, repair): the stages, the command that runs, how long it has been running, its output as
+  it arrives (redacted, the last 1000 lines) with **Copy logs**; a command that is silent for a minute is flagged. It keeps running when you close the page.
+- **Notifications**: when a project fails, is blocked, waits for you or pauses because of the budget, the app shows a **Windows notification** and, if you enter an
+  [ntfy](https://ntfy.sh) topic, sends it to your phone. The phone alert is off until then: it is the only thing the app itself sends off this computer, and the topic works
+  like a password.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
   merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->
@@ -369,7 +394,8 @@ Data is kept under `%LOCALAPPDATA%\AIOrchestrator\`. Each folder can be moved wi
 | `AIORCHESTRATOR_HISTORY` | `%LOCALAPPDATA%\AIOrchestrator\history` | execution history |
 | `AIORCHESTRATOR_AGENTMEMORY` | `%LOCALAPPDATA%\AIOrchestrator\agent-memory` | persistent agent memories |
 | `AIORCHESTRATOR_TASKS` | `%LOCALAPPDATA%\AIOrchestrator\tasks` | Task Board data (one folder per workflow) |
-
+| `AIORCHESTRATOR_ALERTS` | `%LOCALAPPDATA%\AIOrchestrator\alerts.json` | notification settings |
+| `AIORCHESTRATOR_BROWSERS` | `%LOCALAPPDATA%\AIOrchestrator\browsers` | the Chromium used for browser testing |
 | `AIORCHESTRATOR_NO_BROWSER` | (not set) | `1`: do not open the browser at start (then only a launcher with its own token can sign in) |
 | `AIORCHESTRATOR_ACCESS_TOKEN` | (random) | for launchers only (the test runners): the sign-in token to use, 32-256 letters, digits, `-` or `_`; removed from the app's environment at once and never printed |
 
@@ -395,7 +421,8 @@ ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, 
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
 Changes.cs   bug reports and change requests (Phase 6): impact analysis, corrective tasks, invalidation, re-check and verification
-Dashboard.cs, Components/Dashboard/   the Live Dashboard (Phase 7): the pure snapshot (DashboardModel) and the components that draw it (ring, graph, inspector, cost)
+Dashboard.cs, Components/Dashboard/   the Live Dashboard (Phase 7): the pure snapshot (DashboardModel) and the components that draw it (report, ring, graph, inspector, cost)
+ProjectReport.cs, Navigation.cs   what the dashboard tells a person (features, problems, why it stopped, next steps) and where each of its buttons leads
 Approval.cs, Interventions.cs, ProjectChat.cs, ChatStore.cs, ProjectMemoryPerson.cs   approval modes, the person's requests, external-action authorizations, the Project Chat and the person's blueprint revisions (Phase 5)
 CheckpointService.cs, CheckpointRestore.cs, CheckpointStore.cs, ShadowRepo.cs, FileSnapshots.cs, RestoreWriter.cs, CheckpointPolicy.cs, TestEvidence.cs, ProgressTracker.cs   checkpoints, restore, test evidence and no-progress detection (Phase 4)
 ProjectDirector.cs, AgentSteps.cs   the autonomous team (phases, correction limits, the approval merge) and the shared "run an agent as a step"
@@ -406,7 +433,7 @@ SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enf
 ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
 wwwroot/                     app.css and canvas.js
 tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles, checkpoints, approval modes)
-tests/e2e                    47 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
+tests/e2e                    55 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex
 docs/screenshots             the images used in this README
@@ -476,6 +503,19 @@ What that does NOT cover:
   browser keeps the session cookie in its own profile.
 - The list of security-sensitive files in the approval preview is a heuristic: read the whole diff (it is cut after 200 KB in the panel; use
   `git diff` for the rest).
+
+## Changelog (since v1.0)
+
+**Features**
+- **A dashboard you can read** - why a project stopped, whether the application can be used, what to do next, the open problems in plain words and the features by area; buttons that take you to the exact setting, task or test result without changing anything.
+- **Live progress** of verification, browser checks, recovery and repair: stages, the running command, its output and a copyable, redacted log.
+- **Verification and automatic repair** - authorized build and test commands run by the app in a sandbox that refuses outgoing connections, one issue per problem closed only on evidence, repair rounds within the limits you save, an adaptive context limit, recovery of older projects.
+- **Browser testing** - headless Chromium run by the app from checks a Developer asks for, with application defects kept apart from a broken test environment.
+- **Notifications** - Windows, and optionally your phone through ntfy.
+- **Execution History redesigned** - newest first, grouped by day and iteration, verdicts first, the latest Final Review pinned.
+
+**Fixes**
+- Corrective iterations and the recovery of a final review; the hand-over from a Developer to browser verification; test ids confused with criterion ids in a review; duplicate change requests are detected and an approved one can be cancelled.
 
 ## Changelog (v1.0)
 

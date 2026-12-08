@@ -10,7 +10,7 @@ public partial class Home
     private bool projOpen;
     private string pjArchitect = "", pjReviewer = "";
     private HashSet<string> pjDevs = [];
-    private bool projConfirmApprove, projConfirmReset, projBusy;   // (projNotice / projNoticeIsError: shared with the run, see Home.LiveRun.cs)
+    private bool projConfirmApprove, projConfirmReset, busyHere;   // (projNotice / projNoticeIsError: shared with the run, see Home.LiveRun.cs)
     private GitInfo? projGit;
     private MergePreview? projPreview;      // what the approval would merge: the exact commit, the files (sensitive ones flagged) and the diff
     private string? projPreviewError;
@@ -61,7 +61,10 @@ public partial class Home
         await InvokeAsync(StateHasChanged);
     }
 
-    private ProjectDirector NewDirector() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save, memoryStore: ProjectMemoryStore.Default, checkpointStore: CheckpointStore.Default);
+    // busy here (a restore, an integration), or a recovery of this project folder running on the server, whichever page started it
+    private bool projBusy { get => busyHere || LiveOperations.IsRecovering(workspace); set => busyHere = value; }
+
+    private ProjectDirector NewDirector(TaskBoard? on = null) => new(on ?? board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save, memoryStore: ProjectMemoryStore.Default, checkpointStore: CheckpointStore.Default);
 
     // The panel shows long memory texts shortened (the memory itself keeps them whole; an entry can show all of it).
     private const int MemoryExcerptChars = 400;
@@ -91,19 +94,21 @@ public partial class Home
     }
 
     // The evidence is checked against the files now (it hashes them): when the project is opened and after a run or a restore, not at every save
-    private bool? projVerifiedNow;     // the app's verification holds for the code as it is now (see FinalVerification.StandsNow)
+    private CodeState? projCode;       // what the stored verification results say about the code as it is now
 
     private void LoadEvidence()
     {
-        projVerifiedNow = null;
+        projCode = null;
         if (board is null || wfName is null || workspace is null) { (projEvidence, projBrowser) = ([], []); return; }
         try { projEvidence = new TestEvidence(CheckpointStore.Default.EvidencePath(wfName, board.Workspace), workspace, board.Project.CheckpointExcludes).Status(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projEvidence = []; }
         try { projBrowser = BrowserEvidenceNow()?.Status() ?? []; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projBrowser = []; }
-        if (running || board.Project.Status == ProjectStatus.Running) return;     // the files are changing: nothing is claimed verified meanwhile
-        try { projVerifiedNow = FinalVerification.StandsNow(board, new VerificationStore(CheckpointStore.Default.VerificationPath(wfName, board.Workspace)), workspace, projBrowser); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projVerifiedNow = false; }
+        // while the files are changing, nothing is claimed about them
+        var unknown = new CodeState(null, [.. board.Project.VerifyCommands.Select(c => new CommandCheck(c.Command, c.Kind, null, null, ""))]);
+        if (running || board.Project.Status == ProjectStatus.Running) { projCode = unknown; return; }
+        try { projCode = CodeState.Of(board, new VerificationStore(CheckpointStore.Default.VerificationPath(wfName, board.Workspace)), workspace); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projCode = unknown; }
     }
 
     private bool ProjectSettingsLocked => running || projBusy || board is null || board.Project.Status == ProjectStatus.Running;   // (busy: a restore, a recovery, an integration)
@@ -256,21 +261,27 @@ public partial class Home
 
     // ---- start / continue / reset -------------------------------------------------------------------------------------------------
 
-    // Why the project cannot be started or continued now, or null.
-    private string? ProjectBlocker()
+    // Why the project cannot be started or continued now, or null; and where that is put right.
+    private string? ProjectBlocker() => Blocker()?.Text;
+
+    private (string Text, NavTarget? Go)? Blocker()
     {
-        if (running) return "Another run is in progress.";
-        if (board is null) return wfName is null ? "Save the workflow first: a project belongs to a saved workflow." : "The task board is not available.";
-        if (string.IsNullOrWhiteSpace(requirements)) return "Enter the Requirements first (they are the project).";
+        if (running) return ("Another run is in progress.", null);
+        if (board is null) return wfName is null ? ("Save the workflow first: a project belongs to a saved workflow.", new NavTarget(NavPlace.SaveWorkflow)) : ("The task board is not available.", null);
+        if (LiveOperations.IsRecovering(workspace)) return ("A recovery of this project is running: wait until it ends.", null);
+        if (string.IsNullOrWhiteSpace(requirements)) return ("Enter the Requirements first (they are the project).", new NavTarget(NavPlace.Requirements));
         var parallel = board.EffectiveMode == ProjectMode.Parallel;
-        if (workspace is null) return parallel ? "A project needs a Project Workspace that is a Git repository." : "A project needs a Project Workspace.";
-        if (WorkspaceBlocker() is { } workspaceProblem) return workspaceProblem;
-        if (parallel && projGit is { Problem: { } gitProblem }) return gitProblem;
-        if (parallel && projGit is { IsRepo: true, Branch: null }) return "The workspace is on a detached HEAD: check out a branch first.";
-        if (projMemoryError is not null) return projMemoryError;
-        if (board.Project.Status == ProjectStatus.AwaitingApproval) return board.Project.Phase == ProjectPhase.PlanApproval ? "The plan waits for your approval below." : "A task waits for your acceptance below.";
-        if (board.Project.Status == ProjectStatus.Completed) return board.Project.IntegratedCommit is null ? "The project is completed: approve its integration below, or reset it." : "The project is completed and integrated: reset it to start another.";
-        return NewDirector().Validate();
+        var folder = new NavTarget(NavPlace.Workspace);
+        if (workspace is null) return (parallel ? "A project needs a Project Workspace that is a Git repository." : "A project needs a Project Workspace.", folder);
+        if (WorkspaceBlocker() is { } workspaceProblem) return (workspaceProblem, folder);
+        if (parallel && projGit is { Problem: { } gitProblem }) return (gitProblem, folder);
+        if (parallel && projGit is { IsRepo: true, Branch: null }) return ("The workspace is on a detached HEAD: check out a branch first.", folder);
+        if (projMemoryError is not null) return (projMemoryError, null);
+        if (board.Project.Status == ProjectStatus.AwaitingApproval) return board.Project.Phase == ProjectPhase.PlanApproval
+            ? ("The plan waits for your approval below.", new NavTarget(NavPlace.PlanApproval))
+            : ("A task waits for your acceptance below.", new NavTarget(NavPlace.Acceptance, board.AwaitingAcceptance.FirstOrDefault()?.Id));
+        if (board.Project.Status == ProjectStatus.Completed) return (board.Project.IntegratedCommit is null ? "The project is completed: approve its integration below, or reset it." : "The project is completed and integrated: reset it to start another.", new NavTarget(NavPlace.ProjectPanel));
+        return NewDirector().Validate() is { } team ? (team, new NavTarget(NavPlace.Team)) : null;
     }
 
     private async Task StartProjectAsync()

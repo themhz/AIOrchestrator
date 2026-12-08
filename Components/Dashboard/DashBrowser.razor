@@ -7,6 +7,7 @@
     @foreach (var w in Model.BrowserWaits)
     {
         <p class="hint dash-browser-wait" data-task="@w.TaskId"><span class="alert-mark" aria-hidden="true">!</span> <b>@w.TaskId</b> waits for you: the browser check could not run (the test environment failed, not the application). @w.Reason</p>
+        <NavButton To="new NavTarget(NavPlace.BrowserQuestion, w.TaskId)" OnGo="OnGo" />
     }
     @if (Model.Browser.Count == 0)
     {
@@ -55,6 +56,7 @@
     [Parameter, EditorRequired] public DashboardModel Model { get; set; } = null!;
     [Parameter] public Func<string, string, string?>? Screenshot { get; set; }
     [Parameter] public EventCallback<DashSel> OnSelect { get; set; }
+    [Parameter] public EventCallback<NavTarget> OnGo { get; set; }
     private string? shown;
     private Task SelectTask(string id) => OnSelect.InvokeAsync(new DashSel("task", id));
     private void Toggle(string key) => shown = shown == key ? null : key;

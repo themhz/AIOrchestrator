@@ -65,7 +65,9 @@ public sealed class CodexSandbox(string? overrides = null) : ICommandSandbox
         + $"if not \"%ERRORLEVEL%\"==\"{Confirmed}\" exit /b 1\r\n"      // a code of its own: a script that fails to run may still end with 0
         + "call " + command + "\r\nexit /b %ERRORLEVEL%\r\n";
 
-    public async Task<SandboxRun> RunAsync(string command, string workspace, TimeSpan timeout, CancellationToken ct)
+    public Task<SandboxRun> RunAsync(string command, string workspace, TimeSpan timeout, CancellationToken ct) => RunAsync(command, workspace, timeout, (_, _) => { }, ct);
+
+    public async Task<SandboxRun> RunAsync(string command, string workspace, TimeSpan timeout, Action<string, bool> shown, CancellationToken ct)
     {
         var watch = Stopwatch.StartNew();
         var run = Guid.NewGuid().ToString("N")[..10];
@@ -91,14 +93,15 @@ public sealed class CodexSandbox(string? overrides = null) : ICommandSandbox
             process.StandardInput.Close();
             var output = new StringBuilder();
             var blocked = false;          // the check's line, written before the command starts (kept apart: a long output loses its beginning)
-            void Keep(string? line)
+            void Keep(string? line, bool error)
             {
                 if (line is null) return;
                 if (!blocked && line == Blocked) { blocked = true; return; }
+                shown(line, error);
                 lock (output) { output.AppendLine(line); if (output.Length > 40_000) output.Remove(0, output.Length - 20_000); }   // the end is what tells
             }
-            process.OutputDataReceived += (_, e) => Keep(e.Data);
-            process.ErrorDataReceived += (_, e) => Keep(e.Data);
+            process.OutputDataReceived += (_, e) => Keep(e.Data, false);
+            process.ErrorDataReceived += (_, e) => Keep(e.Data, true);
             process.BeginOutputReadLine(); process.BeginErrorReadLine();
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
             limit.CancelAfter(timeout);
@@ -107,7 +110,7 @@ public sealed class CodexSandbox(string? overrides = null) : ICommandSandbox
             {
                 CodexProcess.KillTree(process);
                 ct.ThrowIfCancellationRequested();
-                lock (output) return new(null, output.ToString(), $"timed out after {timeout.TotalSeconds:0} s", watch.ElapsedMilliseconds);
+                lock (output) return new(null, output.ToString(), $"timed out after {timeout.TotalSeconds:0} s", watch.ElapsedMilliseconds) { TimedOut = true };
             }
             process.WaitForExit();   // (the last lines of the redirected streams)
             lock (output)

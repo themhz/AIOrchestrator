@@ -48,6 +48,23 @@ public sealed record VerifiedState(VerificationReport Commands, BrowserSweep? Br
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Print!.Meaning + "\n" + Signature + "\n" + requirements.ReplaceLineEndings("\n").Trim()))).ToLowerInvariant();
 }
 
+// What the stored results say about the code AS IT IS NOW (nothing is run). Now = null: the command has no result for this code.
+public sealed record CommandCheck(string Command, string Kind, VerificationOutcome? Now, int? Exit, string Tail);
+public sealed record CodeState(string? Print, IReadOnlyList<CommandCheck> Commands)
+{
+    public static CodeState Of(TaskBoard board, VerificationStore store, string workspace)
+    {
+        if (board.Project.VerifyCommands.Count == 0) return new(null, []);
+        var (print, _) = WorkspacePrint.Of(workspace, board.Project.CheckpointExcludes);
+        var records = store.Load();
+        return new(print?.Strict, [.. board.Project.VerifyCommands.Select(c =>
+        {
+            var r = print is null ? null : records.Where(x => x.Command == c.Command && x.Print == print.Strict && x.Outcome != VerificationOutcome.Infrastructure).MaxBy(x => x.At);
+            return new CommandCheck(c.Command, c.Kind, r?.Outcome, r?.Exit, r?.Tail ?? "");
+        })]);
+    }
+}
+
 // What is being verified now, per workspace, for the dashboard (display only).
 public static class VerificationActivity
 {
@@ -60,29 +77,21 @@ public static class FinalVerification
 {
     public static async Task<VerifiedState> RunAsync(VerificationService commands, BrowserGate? browser, TaskBoard board, string workspace, CancellationToken ct)
     {
+        var live = commands.Live;
         // The application's own run may write source files (a generated file on first start): then everything is verified once more on the new code.
         for (var attempt = 1; ; attempt++)
         {
+            live?.Stage("browser", StepStatus.Pending);
             var report = await commands.RunAsync(board.Project.VerifyCommands, ct);
-            if (report.Infra is not null || !report.Passed) return new(report, null, report.Infra);
-            if (browser is null) return new(report, null, null);
-            var sweep = await browser.SweepAsync(board.Tasks.ToList(), report.Print!.Strict, ct);
+            if (report.Infra is not null || !report.Passed) { live?.Stage("browser", StepStatus.Skipped, "the build and test commands did not pass"); return new(report, null, report.Infra); }
+            if (browser is null) { live?.Stage("browser", StepStatus.Skipped, "no browser checks are set up for this project"); return new(report, null, null); }
+            var sweep = await browser.SweepAsync(board.Tasks.ToList(), report.Print!.Strict, ct, live);
             if (sweep.Infra is not null) return new(report, sweep, "the browser check could not run: " + sweep.Infra);
             var (after, why) = WorkspacePrint.Of(workspace, board.Project.CheckpointExcludes);
             if (after is null) return new(report, sweep, "the project's files cannot be read: " + why);
             if (after.Strict == report.Print.Strict) return new(report, sweep, null);
             if (attempt == 2) return new(report, sweep, "the application changes its own source files while it is checked, so no result holds for the code that is there. Add the generated files to the project's excluded patterns.");
         }
-    }
-
-    // Does the app's verification hold for the code as it is now (no command is run: the stored results are compared)? null: nothing to verify with.
-    public static bool? StandsNow(TaskBoard board, VerificationStore store, string workspace, IReadOnlyList<(BrowserRecord Record, bool Holds, string? Why)> browser)
-    {
-        if (board.Project.VerifyCommands.Count == 0) return null;
-        var (print, _) = WorkspacePrint.Of(workspace, board.Project.CheckpointExcludes);
-        if (print is null || board.Project.VerifyCommands.Any(c => store.Passed(c.Command, print.Strict) is null)) return false;
-        return board.Project.Browser is not { Enabled: true }
-            || browser.GroupBy(b => (b.Record.TaskId, b.Record.Spec)).Select(g => g.MaxBy(b => b.Record.At).Record).All(r => r.Passed && r.Print == print.Strict);
     }
 
     // What the final reviewer is told, after the usual prompt.

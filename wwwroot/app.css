@@ -677,13 +677,34 @@ button:focus-visible, .dash-panel [tabindex]:focus-visible { outline: 2px solid 
 .proj-review-failed .form-actions button { margin: 0; }
 .proj-verification { margin: 10px 0; } .proj-verification textarea { width: 100%; font-family: Consolas, monospace; font-size: .82rem; }
 .proj-verification .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; } .proj-verification .form-actions button { margin: 0; }
-.dash-repair { border: 1px solid #2b313c; border-radius: 10px; padding: 10px 12px; margin: 8px 0; }
+.dash-repair { display: flex; flex-direction: column; gap: 10px; flex: none; }
 .dash-repair ~ .dash-grid { min-height: 560px; }
-.dash-need { border: 1px solid #b7791f; background: #2d2417; border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; } .dash-need p { margin: 4px 0; overflow-wrap: anywhere; }
-.dash-need-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } .dash-need-actions button { margin: 0; }
-.dash-repair-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; } .dash-repair-facts div { display: flex; flex-direction: column; min-width: 0; } .dash-repair-facts b { overflow-wrap: anywhere; }
-.dash-repair-lists details { margin-top: 8px; } .dash-repair-lists summary { cursor: pointer; font-weight: 600; } .dash-repair-lists ul { list-style: none; padding: 0; margin: 6px 0; max-height: 320px; overflow: auto; }
-.dash-repair-lists li { border-top: 1px solid #2b313c; padding: 6px 0; overflow-wrap: anywhere; } .dash-repair-lists li p { margin: 2px 0; }
+.dash-situation { border: 1px solid #2b313c; border-radius: 10px; padding: 12px 14px; background: #171b21; }
+.dash-need { border-color: #b7791f; background: #2d2417; }
+.dash-headline { margin: 0 0 4px; font-size: 1.25rem; } .dash-why, .dash-now-line { margin: 2px 0; overflow-wrap: anywhere; }
+.dash-answers { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin: 10px 0; } .dash-answers > div { min-width: 0; }
+.dash-answers h4 { margin: 0 0 4px; font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; color: #9aa4b2; } .dash-answers p, .dash-answers ul, .dash-answers ol { margin: 0; }
+.dash-answers ul, .dash-answers ol { padding-left: 18px; } .dash-next li { margin-bottom: 6px; } .dash-next li span { margin-right: 8px; }
+.dash-need-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 0; } .dash-need-actions button { margin: 0; }
+button.nav-go { margin: 2px 0; padding: 3px 10px; font-size: .8rem; width: auto; white-space: nowrap; }
+.dash-repair-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; border-top: 1px solid rgba(154,164,178,.25); padding-top: 8px; } .dash-repair-facts div { display: flex; flex-direction: column; min-width: 0; } .dash-repair-facts b { overflow-wrap: anywhere; }
+.dash-repair summary { cursor: pointer; font-weight: 600; }
+.dash-problems { border: 1px solid #2b313c; border-radius: 10px; padding: 8px 14px; }
+.dash-problem { border-top: 1px solid #2b313c; padding: 10px 0; overflow-wrap: anywhere; }
+.dash-problem header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } .dash-problem h4 { margin: 0; font-size: 1rem; }
+.dash-problem dl { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 3px 12px; margin: 8px 0 0; } .dash-problem dt { color: #9aa4b2; font-size: .82rem; } .dash-problem dd { margin: 0; }
+.dash-chip.dash-blocks { --c: #ffd166; }
+.dash-technical { margin-top: 6px; } .dash-technical summary { font-weight: 400; font-size: .82rem; color: #9aa4b2; } .dash-technical p { margin: 6px 0 0; }
+.dash-technical pre { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto; font-size: .78rem; }
+.dash-features h3 { margin: 4px 0; font-size: 1.05rem; } .dash-features h3 span { font-size: .82rem; font-weight: 400; margin-left: 8px; }
+.dash-statuses { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
+.dash-fs-verified { --c: #56d364; } .dash-fs-notverified { --c: #ffd166; } .dash-fs-beingcorrected { --c: #6cb6ff; } .dash-fs-failed { --c: #ff7b72; } .dash-fs-notimplemented { --c: #8b95a3; }
+.dash-area { border-top: 1px solid #2b313c; padding: 6px 0; } .dash-area ul, .dash-rules ul, .dash-counters ul { list-style: none; padding: 0; margin: 6px 0; }
+.dash-area li { display: grid; grid-template-columns: 190px minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 5px 0; } .dash-area li p { margin: 0; overflow-wrap: anywhere; } .dash-area li > .dash-chip { justify-self: start; }
+.dash-rules li, .dash-counters li { padding: 3px 0; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .dash-area li { grid-template-columns: minmax(0, 1fr); } .dash-problem dl { grid-template-columns: minmax(0, 1fr); } button.nav-go { white-space: normal; } }
+.proj-next { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 10px; } .proj-next-step { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: .85rem; }
+.nav-hit { outline: 3px solid #ffd166 !important; outline-offset: 2px; box-shadow: 0 0 0 7px rgba(255, 209, 102, .28); border-radius: 6px; }
 .proj-repair label.alerts-row { display: flex; align-items: center; gap: 8px; } .proj-repair input[type="checkbox"] { width: auto; }
 .rc-box { margin-top: 10px; border-top: 1px solid rgba(154,164,178,.25); padding-top: 6px; } .rc-preview ul { margin: 4px 0 10px; padding-left: 18px; max-height: 14rem; overflow: auto; } .rc-preview li { overflow-wrap: anywhere; margin-bottom: 3px; }
 .rp-limits { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; } .rp-limits label { display: flex; flex-direction: column; gap: 3px; font-size: .8rem; color: #9aa4b2; } .rp-limits input { width: 15rem; max-width: 100%; }
@@ -739,3 +760,31 @@ button:focus-visible, .dash-panel [tabindex]:focus-visible { outline: 2px solid 
 .hist-copy.is-copied::after { content: " ✓ Copied"; color: #56d364; }
 .hist-copy.is-copy-failed::after { content: " ✗ Not copied"; color: #ff7b72; }
 .hist-row { flex-wrap: nowrap; }
+
+/* What the Orchestrator itself is doing (OperationPanel.razor) */
+.op { --c: #3b6fd4; margin: 10px 0; padding: 10px 12px; border: 1px solid #343a43; border-left: 3px solid var(--c); border-radius: 8px; background: #1a1e24; font-size: .82rem; flex: none; }
+.op:focus { outline: none; } .op.is-done { --c: #3fb950; } .op.is-failed { --c: #f85149; } .op.is-stopped { --c: #8b95a3; }
+.op-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.op-head .op-state { color: var(--c); font-weight: 600; } .op-head .op-copy { margin: 0 0 0 auto; padding: 3px 10px; font-size: .76rem; }
+.op-copy.is-copied { border-color: #3fb950; } .op-copy.is-copy-failed { border-color: #f85149; }
+.op-muted { color: #9aa4b2; }
+.op-bar { width: 100%; height: 6px; margin-top: 8px; accent-color: #3b6fd4; }
+.op-message { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.op-body summary { margin-top: 6px; cursor: pointer; color: #9aa4b2; }
+.op-stages { list-style: none; margin: 8px 0 0; padding: 0; }
+.op-stage { --s: #8b95a3; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 2px 0; }
+.op-stage.is-running { --s: #3b6fd4; } .op-stage.is-passed { --s: #3fb950; } .op-stage.is-failed { --s: #f85149; }
+.op-badge { width: 62px; flex: none; color: var(--s); font-weight: 600; }
+.op-stage.is-running .op-name { font-weight: 600; }
+.op-detail { color: #9aa4b2; overflow-wrap: anywhere; }
+.op-current { margin-top: 8px; padding: 6px 8px; border-radius: 6px; background: #22272e; }
+.op-current code, .op-commands code { overflow-wrap: anywhere; }
+.op-quiet { margin: 4px 0 0; }
+.op-commands { width: 100%; margin-top: 8px; border-collapse: collapse; }
+.op-commands th, .op-commands td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid #2c333c; vertical-align: top; }
+.op-commands tr.is-failed td:last-child { color: #f85149; } .op-commands tr.is-passed td:last-child { color: #3fb950; }
+.op-lines { margin: 8px 0 4px; }
+.op-logbox { display: flex; flex-direction: column-reverse; max-height: 260px; overflow: auto; border-radius: 6px; background: #101216; }   /* reversed: stays at the end as lines arrive */
+.op-log { padding: 6px 8px; font-family: Consolas, monospace; font-size: .76rem; }
+.op-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.op-line.is-err { color: #f0a9a4; } .op-line.is-app { color: #8fb4f0; }

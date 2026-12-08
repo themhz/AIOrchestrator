@@ -40,6 +40,26 @@ public static class BrowserActivity
 public sealed class BrowserGate(BrowserSettings settings, string workspace, BrowserEvidence evidence, IBrowserDriver driver, Func<Task>? changed = null)
 {
     public BrowserSettings Settings => settings;
+    // a bigger operation a task's check belongs to (an automatic repair round): then it is logged there; otherwise it is an operation of its own
+    public Func<LiveOperation?>? Enclosing { get; set; }
+
+    // One browser run, shown step by step as one command.
+    private async Task<BrowserRunResult> RunShownAsync(TaskItem task, string name, BrowserSpec spec, LiveOperation? live, CancellationToken ct)
+    {
+        var shown = live?.Command("browser", $"browser check of {task.Id} ({name})", TimeSpan.FromSeconds(settings.TimeoutSeconds));
+        var result = await BrowserRunner.RunAsync(spec, settings, workspace, driver, p =>
+        {
+            shown?.Output($"{p.Width} px: {p.Step}", false);
+            BrowserActivity.Set(workspace, new BrowserLive(task.Id, name, p.Width, p.Step, DateTime.UtcNow));
+            _ = changed?.Invoke();
+        }, ct, shown is null ? null : shown.Output);
+        BrowserActivity.Set(workspace, null);
+        foreach (var v in result.Viewports) foreach (var f in v.Findings.Take(8)) shown?.Output($"{v.Width} px, {f.Kind}: {f.Text}", true);
+        shown?.Done(null, result.Outcome == BrowserOutcome.Passed ? null
+            : result.Outcome == BrowserOutcome.Infrastructure ? $"{result.Infra}: {result.InfraDetail} {result.Fix}"
+            : "failed at " + string.Join(", ", result.Viewports.Where(v => !v.Passed).Select(v => v.Width + " px")));
+        return result;
+    }
 
     // ---- what the agents are told ----------------------------------------------------------------------------------------------------------
 
@@ -102,33 +122,40 @@ public sealed class BrowserGate(BrowserSettings settings, string workspace, Brow
         [.. Specs(task).Where(s => s.Spec is not null).SelectMany(s => s.Spec!.Covers).Distinct().Where(ac => evidence.Passing(task.Id, ac) is null)];
 
     // Before the final review: every check of every completed task, on the code as it is now. A result that passed on exactly this code is not run again.
-    public async Task<BrowserSweep> SweepAsync(IReadOnlyList<TaskItem> tasks, string print, CancellationToken ct)
+    public async Task<BrowserSweep> SweepAsync(IReadOnlyList<TaskItem> tasks, string print, CancellationToken ct, LiveOperation? live = null)
     {
         var records = new List<BrowserRecord>();
         var defects = new StringBuilder();
         var asked = new List<string>();
-        var waived = new List<string>();
-        foreach (var task in tasks.Where(t => t.State == TaskState.Completed))
+        var waived = tasks.Where(t => t.State == TaskState.Completed && t.BrowserWaived).Select(t => t.Id).ToList();
+        var checks = tasks.Where(t => t.State == TaskState.Completed && !t.BrowserWaived).SelectMany(t => Specs(t).Select(s => (Task: t, Spec: s))).ToList();
+        var failed = 0;
+        for (var number = 1; number <= checks.Count; number++)
         {
-            if (task.BrowserWaived) { waived.Add(task.Id); continue; }
-            foreach (var (name, parsed, errors) in Specs(task))
+            var (task, (name, parsed, errors)) = checks[number - 1];
+            ct.ThrowIfCancellationRequested();
+            live?.Stage("browser", StepStatus.Running, $"check {number} of {checks.Count}: {task.Id}");
+            if (parsed is null) { failed++; defects.Append($"The browser check request {BrowserSpecFiles.Folder}/{name} is not valid, so it could not run: {string.Join(" ", errors)}\n"); live?.Note($"{task.Id} {name} is not a valid check: {string.Join(" ", errors)}"); continue; }
+            var spec = Expecting(parsed, task.ExpectedStatuses);
+            if (evidence.ForTask(task.Id).FirstOrDefault(r => r.Spec == name) is { Passed: true, InvalidatedBy: null } kept && kept.Print == print) { records.Add(kept); live?.Note($"{task.Id} {name} passed earlier on exactly this code: not run again."); continue; }
+            var result = await RunShownAsync(task, name, spec, live, ct);
+            var record = evidence.Record(task, name, spec, result, print);
+            if (result.Outcome == BrowserOutcome.Infrastructure)
             {
-                ct.ThrowIfCancellationRequested();
-                if (parsed is null) { defects.Append($"The browser check request {BrowserSpecFiles.Folder}/{name} is not valid, so it could not run: {string.Join(" ", errors)}\n"); continue; }
-                var spec = Expecting(parsed, task.ExpectedStatuses);
-                if (evidence.ForTask(task.Id).FirstOrDefault(r => r.Spec == name) is { Passed: true, InvalidatedBy: null } kept && kept.Print == print) { records.Add(kept); continue; }
-                var result = await BrowserRunner.RunAsync(spec, settings, workspace, driver, p => { BrowserActivity.Set(workspace, new BrowserLive(task.Id, name, p.Width, p.Step, DateTime.UtcNow)); _ = changed?.Invoke(); }, ct);
-                BrowserActivity.Set(workspace, null);
-                var record = evidence.Record(task, name, spec, result, print);
-                if (result.Outcome == BrowserOutcome.Infrastructure) return new(false, records, $"{task.Id} {name} ({result.Infra}): {result.InfraDetail} {result.Fix}") { Waived = waived };
-                if (record is null) return new(false, records, "the browser evidence could not be stored (damaged or not writable).") { Waived = waived };
-                records.Add(record);
-                if (result.Outcome != BrowserOutcome.Failed) continue;
-                if (OnlyStatuses(record)) { asked.AddRange(record.Viewports.SelectMany(v => v.Findings.Select(f => f.Text))); continue; }
-                foreach (var v in record.Viewports.Where(v => !v.Passed))
-                    defects.Append($"{task.Id} {name} ({record.Id}) at {v.Width} px: {(v.Findings.Count > 0 ? string.Join("; ", v.Findings.Take(4).Select(f => f.Kind + ": " + f.Text)) : $"only {v.StepsDone} of {v.StepsTotal} steps ran")}\n");
+                var why = $"{task.Id} {name} ({result.Infra}): {result.InfraDetail} {result.Fix}";
+                live?.Stage("browser", StepStatus.Failed, "the check could not run: " + why);
+                return new(false, records, why) { Waived = waived };
             }
+            if (record is null) { live?.Stage("browser", StepStatus.Failed, "the browser evidence could not be stored"); return new(false, records, "the browser evidence could not be stored (damaged or not writable).") { Waived = waived }; }
+            records.Add(record);
+            if (result.Outcome != BrowserOutcome.Failed) continue;
+            failed++;
+            if (OnlyStatuses(record)) { asked.AddRange(record.Viewports.SelectMany(v => v.Findings.Select(f => f.Text))); continue; }
+            foreach (var v in record.Viewports.Where(v => !v.Passed))
+                defects.Append($"{task.Id} {name} ({record.Id}) at {v.Width} px: {(v.Findings.Count > 0 ? string.Join("; ", v.Findings.Take(4).Select(f => f.Kind + ": " + f.Text)) : $"only {v.StepsDone} of {v.StepsTotal} steps ran")}\n");
         }
+        if (checks.Count == 0) live?.Stage("browser", StepStatus.Skipped, "no completed task has a browser check");
+        else live?.Stage("browser", failed == 0 ? StepStatus.Passed : StepStatus.Failed, failed == 0 ? $"{checks.Count} check(s) passed" : $"{failed} of {checks.Count} check(s) failed");
         var question = asked.Distinct().ToList() is { Count: > 0 } statuses ? "Pages answered with an error status that no check declares: " + string.Join("; ", statuses) : null;
         return new(defects.Length == 0 && question is null, records, null) { Defects = defects.Length > 0 ? defects.ToString().TrimEnd() : null, Question = question, Waived = waived };
     }
@@ -137,6 +164,22 @@ public sealed class BrowserGate(BrowserSettings settings, string workspace, Brow
     {
         var specs = Specs(task);
         if (specs.Count == 0) return new(BrowserGateKind.None);
+        var outer = Enclosing?.Invoke();
+        var own = outer is null ? LiveOperations.TryBegin(workspace, OperationKind.BrowserCheck, $"Browser check of {task.Id}", ("browser", "Running browser verification")) : null;
+        try
+        {
+            own?.Stage("browser", StepStatus.Running);
+            var result = await CheckAsync(task, specs, outer ?? own, ct);
+            own?.Stage("browser", result.Kind == BrowserGateKind.Passed ? StepStatus.Passed : StepStatus.Failed, result.Note ?? result.Text);
+            own?.Finish(result.Kind == BrowserGateKind.Passed ? OperationOutcome.Done : OperationOutcome.Failed, result.Text ?? result.Note);
+            return result;
+        }
+        catch (OperationCanceledException) { own?.Finish(OperationOutcome.Stopped, "Stopped by the user."); throw; }
+        catch (Exception ex) { own?.Finish(OperationOutcome.Failed, ex.Message); throw; }
+    }
+
+    private async Task<BrowserGateResult> CheckAsync(TaskItem task, IReadOnlyList<(string Name, BrowserSpec? Spec, IReadOnlyList<string> Errors)> specs, LiveOperation? live, CancellationToken ct)
+    {
         var invalid = specs.Where(s => s.Spec is null).ToList();
         if (invalid.Count > 0)
             return new(BrowserGateKind.Defect, string.Join("\n", invalid.Select(s => $"The browser check request {BrowserSpecFiles.Folder}/{s.Name} is not valid, so it could not run: {string.Join(" ", s.Errors)} Fix the file (or remove it).")));
@@ -149,8 +192,7 @@ public sealed class BrowserGate(BrowserSettings settings, string workspace, Brow
             var spec = Expecting(parsed!, task.ExpectedStatuses);
             var existing = evidence.ForTask(task.Id).FirstOrDefault(r => r.Spec == name);
             if (existing is { Passed: true } && evidence.Check(existing).Holds) { passed.Add(existing); continue; }   // nothing changed since it passed
-            var result = await BrowserRunner.RunAsync(spec, settings, workspace, driver, p => { BrowserActivity.Set(workspace, new BrowserLive(task.Id, name, p.Width, p.Step, DateTime.UtcNow)); _ = changed?.Invoke(); }, ct);
-            BrowserActivity.Set(workspace, null);
+            var result = await RunShownAsync(task, name, spec, live, ct);
             var record = evidence.Record(task, name, spec, result);
             if (result.Outcome == BrowserOutcome.Infrastructure)
                 return new(BrowserGateKind.Infrastructure, $"Browser verification of {task.Id} could not run ({result.Infra}): {result.InfraDetail} {result.Fix}");

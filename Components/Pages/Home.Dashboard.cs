@@ -45,7 +45,15 @@ public partial class Home
     }
 
     private DashboardModel DashModel() => DashboardModel.Build(board!, projMemory, projEvidence, projCheckpoints, DashAgents(), projBrowser, BrowserActivity.Get(board!.Workspace),
-        projVerifiedNow, VerificationActivity.Get(board!.Workspace));
+        projCode, VerificationActivity.Get(board!.Workspace), ProjectBudgetText);
+
+    // the usage budget of the project's execution, as the report shows it
+    private string ProjectBudgetText => BudgetNow is { State: not BudgetState.Off } b
+        ? $"{Credits(b.Consumed)} credits used, {(b.Remaining is { } left && b.Over is null ? Credits(left) + " left" : "nothing left")}" : "none set";
+
+    // the report outside the dashboard (the project panel's buttons): the same data, nothing read again
+    private Situation? StoppedSituation => board is { Project.Status: ProjectStatus.Stopped or ProjectStatus.Failed or ProjectStatus.NeedsAttention }
+        ? ProjectReport.Build(new ReportInput(board, projMemory, projCode, projBrowser)).Situation : null;
 
     private void DashConfirmIssue(string id) => DashIssue(() => IssueRegistry.Confirm(board!, id), $"{id} will be fixed. Continue the project.");
     private void DashDismissIssue(string id) => DashIssue(() => IssueRegistry.Dismiss(board!, id), $"{id} is dismissed.");
