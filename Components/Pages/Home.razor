@@ -5,7 +5,10 @@
 @using AIOrchestrator.Components.History
 @inject IJSRuntime JS
 
-@{ var graphError = NewExecutor().Validate() ?? WorkspaceBlocker() ?? AgentMemoryBlocker(); }
+@{
+    var folderProblem = WorkspaceBlocker();
+    var graphError = NewExecutor().Validate() ?? folderProblem ?? AgentMemoryBlocker();
+}
 
 <div class="@(running ? "canvas running" : "canvas")" @onclick="() => selected = null">
     <h1>AI Orchestrator</h1>
@@ -64,7 +67,7 @@
     <div class="node" id="node-requirements">
         <div class="node-header">Requirements</div>
         <div class="node-body">
-            <textarea rows="6" placeholder="Describe what to build…" maxlength="@WorkflowFile.MaxRequirements" @bind="requirements" @bind:event="oninput"></textarea>
+            <textarea class="requirements-input" rows="6" placeholder="Describe what to build…" maxlength="@WorkflowFile.MaxRequirements" @bind="requirements" @bind:event="oninput"></textarea>
             <div class="run-row">
                 <button @onclick="RunAsync" disabled="@(running || graphError is not null || string.IsNullOrWhiteSpace(requirements))">
                     @(running ? "Running…" : "Run")
@@ -96,11 +99,13 @@
                 @if (pauseReason is not null)
                 {
                     <p class="hint budget-paused">@pauseReason Nothing new starts; raise the budget (or turn it off if the cost is unknown) and press Resume.</p>
+                    <NavButton To="new NavTarget(NavPlace.RunBudget)" OnGo="GoTo" />
                 }
             }
             @if (graphError is not null)
             {
                 <p class="hint">Run is disabled: @graphError</p>
+                @if (graphError == folderProblem) { <NavButton To="new NavTarget(NavPlace.Workspace)" OnGo="GoTo" /> }
             }
             @if (runUsage is { } workflowUsage)
             {
@@ -710,7 +715,7 @@
                 var pj = board.Project;
                 var blocker = ProjectBlocker();
                 var progress = TaskProgress;
-                <OperationPanel Folder="@workspace" OnChanged="OnOperationChanged" />
+                <OperationPanel Folder="@workspace" OnChanged="OnOperationChanged" OnGo="GoTo" />
                 @if (board.EffectiveMode == ProjectMode.Waterfall)
                 {
                     <p class="mcp-meta proj-intro">The Architect plans from the Requirements and the Project Manager turns the plan into tasks, which wait for your approval. Once you approve them, the Developers build them one at a time, in the plan's order, directly in the Project Workspace; the Reviewer reviews and tests every task, and finally checks the whole application against the Requirements. No Git is needed.</p>
@@ -747,6 +752,10 @@
                 @if (ReadOnlyDevelopers.Any())
                 {
                     <p class="hint proj-readonly-hint">@string.Join(", ", ReadOnlyDevelopers) @(ReadOnlyDevelopers.Count() == 1 ? "is" : "are") read-only (Agent Settings → Sandbox): they cannot change files, so their tasks will not produce any work.</p>
+                    @foreach (var readOnly in nodes.Where(n => pjDevs.Contains(n.Id) && ReadOnlyDevelopers.Contains(n.Agent.Name)))
+                    {
+                        <NavButton To='new NavTarget(NavPlace.Agent, readOnly.Id) { Text = $"Open {readOnly.Agent.Name} settings" }' OnGo="GoTo" />
+                    }
                 }
                 <div class="task-pm-row proj-mode-row">
                     <label class="task-inline">Mode
@@ -811,8 +820,18 @@
                 @if (blocker is not null && !running)
                 {
                     <p class="mcp-meta proj-hint">@blocker</p>
+                    @if (Blocker()?.Go is { Place: not NavPlace.ProjectPanel } fix) { <NavButton To="fix" OnGo="GoTo" /> }
                 }
                 <p class="proj-status">Status: <b class="proj-status-text proj-status-@pj.Status.ToString().ToLowerInvariant()">@StatusLabel(pj.Status)</b>@if (pj.Status != ProjectStatus.Idle) { <span class="mcp-meta"> · phase: @pj.Phase</span> }@if (pj.Message is not null) { <span class="mcp-meta proj-message">@if (NeedsPerson(pj.Status)) { <span class="alert-mark" aria-hidden="true">!</span> } — @pj.Message</span> }</p>
+                @if (StoppedSituation is { Next.Count: > 0 } now)
+                {
+                    <div class="proj-next" role="group" aria-label="What to do next">
+                        @foreach (var step in now.Next)
+                        {
+                            if (step.Go is { Place: not NavPlace.ProjectPanel } go) { <span class="proj-next-step">@step.Text <NavButton To="go" OnGo="GoTo" /></span> }
+                        }
+                    </div>
+                }
                 <ol class="proj-phases">
                     @foreach (var (phase, label) in ProjectPhases)
                     {
@@ -1096,12 +1115,13 @@
                 <button class="secondary dash-close" @onclick="CloseDashboard">Back to the project</button>
             </header>
             <div class="dash-body">
+                @if (dm.Status != ProjectStatus.Running && dm.Report is { } report) { <DashReport Report="report" Status="dm.Status" Now="@dm.Now" OnGo="GoTo" OnConfirm="DashConfirmIssue" OnDismiss="DashDismissIssue" OnMoreRound="DashMoreRound" /> }
                 <DashStrip Model="dm" />
-                <OperationPanel Folder="@workspace" Compact="true" OnChanged="OnOperationChanged" />
-                @if (BudgetPauseText is { } pausedFor) { <p class="dash-strip-message is-alert dash-paused"><span class="alert-mark" aria-hidden="true">!</span> @pausedFor</p> }
-                @if (alertLastProblem is not null) { <p class="hint dash-alert-problem">@alertLastProblem</p> }
+                <OperationPanel Folder="@workspace" Compact="true" OnChanged="OnOperationChanged" OnGo="GoTo" />
+                @if (BudgetPauseText is { } pausedFor) { <p class="dash-strip-message is-alert dash-paused"><span class="alert-mark" aria-hidden="true">!</span> @pausedFor</p> <NavButton To="new NavTarget(NavPlace.ProjectBudget)" OnGo="GoTo" /> }
+                @if (alertLastProblem is not null) { <p class="hint dash-alert-problem">@alertLastProblem</p> <NavButton To="new NavTarget(NavPlace.Alerts)" OnGo="GoTo" /> }
                 @if (projNotice is not null) { <p class="@(projNoticeIsError ? "hint" : "mcp-meta") dash-notice">@projNotice</p> }
-                @if (dblocker is not null && !running) { <p class="mcp-meta dash-blocker">@dblocker</p> }
+                @if (dblocker is not null && !running) { <p class="mcp-meta dash-blocker">@dblocker</p> if (Blocker()?.Go is { } unblock) { <NavButton To="unblock" OnGo="GoTo" /> } }
                 @if (dm.Agents.Count > 0)
                 {
                     <div class="dash-agents" role="group" aria-label="Agents">
@@ -1116,14 +1136,14 @@
                     </div>
                 }
                 @if (dm.BrowserLive is { } liveBrowser) { <p class="dash-chip dash-st-active dash-browser-live" data-browser-live="true">▶ Browser: @liveBrowser.TaskId · @liveBrowser.Width px · @liveBrowser.Step</p> }
-                @if (dm.Repair is { } repairView) { <DashRepair View="repairView" OnConfirm="DashConfirmIssue" OnDismiss="DashDismissIssue" OnMoreRound="DashMoreRound" OnChanges='() => DashTab("changes")' /> }
+                @if (dm.Status == ProjectStatus.Running && dm.Report is { } liveReport) { <DashReport Report="liveReport" Status="dm.Status" Now="@dm.Now" OnGo="GoTo" OnConfirm="DashConfirmIssue" OnDismiss="DashDismissIssue" OnMoreRound="DashMoreRound" /> }
                 <div class="dash-grid">
                     <section class="dash-col dash-col-ring" aria-label="Lifecycle and inspector">
                         <DashRing Model="dm" Selected="dashSel" OnSelect="DashSelect" />
                         <ol class="dash-iterations" aria-label="Iterations">
                             @foreach (var it in dm.Iterations) { <li class="dash-iteration@(it.Number == dm.Iteration ? " is-current" : "")"><b>@it.Number</b> <span>@it.Label</span> <span class="dash-muted">@it.Status</span></li> }
                         </ol>
-                        <DashInspect Model="dm" Selected="dashSel" OnSelect="DashSelect" OnTab="DashTab" />
+                        <DashInspect Model="dm" Selected="dashSel" OnSelect="DashSelect" OnTab="DashTab" OnGo="GoTo" />
                     </section>
                     <section class="dash-col dash-col-main" aria-label="Details">
                         <div class="dash-tabs" role="tablist">
@@ -1147,7 +1167,7 @@
                                 @if (projCheckpoints.Count == 0 && projEvidence.Count == 0 && projCheckpointError is null) { <p class="dash-empty">No checkpoint or test evidence yet: the first checkpoint is taken before the first task.</p> }
                                 @CheckpointsPanel
                             }
-                            else if (dashTab == "browser") { <DashBrowser Model="dm" Screenshot="BrowserShotUri" OnSelect="DashSelect" /> }
+                            else if (dashTab == "browser") { <DashBrowser Model="dm" Screenshot="BrowserShotUri" OnSelect="DashSelect" OnGo="GoTo" /> }
                             else { <DashCost Model="dm" Budget="BudgetView" OnSelect="DashSelect" /> }
                         </div>
                     </section>
@@ -1246,10 +1266,12 @@
                 @if (board.Proposed.Count is > 0 and var waitingCount)
                 {
                     <p class="hint task-proposed-notice">A plan with @waitingCount task(s) is waiting for your approval in Project.</p>
+                    <NavButton To="new NavTarget(NavPlace.PlanApproval)" OnGo="GoTo" />
                 }
                 @if (WorkspaceNotSaved)
                 {
                     <p class="hint task-unsaved">This board belongs to the workflow together with its Project Workspace, and the workspace shown here is not saved with the workflow yet. Save the workflow, or this board will not be found again when it is loaded.</p>
+                    <NavButton To="new NavTarget(NavPlace.SaveWorkflow)" OnGo="GoTo" />
                 }
                 <div class="task-toolbar">
                     <button class="task-new" @onclick="NewTask" disabled="@(running || board.Count >= TaskBoard.MaxTasks)">+ New task</button>
@@ -1304,6 +1326,7 @@
                     @if (!running && RunTasksBlocker() is { } blocker)
                     {
                         <p class="mcp-meta task-run-hint">Run tasks: @blocker</p>
+                        @if (workspace is not null && WorkspaceBlocker() is not null) { <NavButton To="new NavTarget(NavPlace.Workspace)" OnGo="GoTo" /> }
                     }
                     @if (running)
                     {
@@ -1944,6 +1967,11 @@
             await JS.InvokeVoidAsync("orchestratorCanvas.setWaypoints", paths);
         }
         await JS.InvokeVoidAsync("orchestratorCanvas.draw");
+        if (navPending is { } go)
+        {
+            navPending = null;
+            await JS.InvokeVoidAsync("orchestratorCanvas.goTo", go.Selector);
+        }
         // The "no unsaved changes" baseline is taken only once the positions and paths of a new / loaded design are on the page. An earlier render pass
         // that is still finishing (it started before New / Load) must not take it: it would read the previous positions of the nodes that canvas.js places.
         if (baselinePending && pendingPositions is null && pendingWaypoints is null)
@@ -2294,7 +2322,7 @@
                 {
                     var (rpSpent, _) = RepairSpend.Of(board);
                     <p class="mcp-meta rp-used">Used: @rs.Rounds.Count round(s), about @rpSpent.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) estimated credits.</p>
-                    @if (rs.Text is not null) { <p class="hint rp-reason">@rs.Text</p> }
+                    @if (rs.Text is not null) { <p class="hint rp-reason">@rs.Text</p> <NavButton To="new NavTarget(NavPlace.Problems)" OnGo="GoTo" /> }
                 }
                 @if (RecoveryOffered)
                 {

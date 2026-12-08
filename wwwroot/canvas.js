@@ -311,5 +311,32 @@ window.orchestratorCanvas = (() => {
         draw();
     }
 
-    return { draw, getPositions, setPositions, getWaypoints, setWaypoints, resetWaypoints, init: ref => (dotNet = ref) };
+    // Show one element (the first of the "|" separated selectors that exists): unfold what hides it, scroll to it, focus it and mark it for a while.
+    // The panel it is in may still be rendering, so it is looked for a few times. Nothing is clicked or changed.
+    let marked, markTimer, goToken = 0;
+    function goTo(selectors) {
+        const token = ++goToken;
+        const wanted = selectors.split("|");
+        let tries = 0;
+        const look = () => {
+            if (token !== goToken) return;
+            tries++;
+            // a fallback is only taken once the wanted element has had time to appear
+            const choices = tries < 10 ? wanted.slice(0, 1) : wanted;
+            const el = choices.map(s => document.querySelector(s)).find(e => e);
+            if (!el) { if (tries < 40) setTimeout(look, 100); return; }
+            for (let d = el; d; d = d.parentElement) if (d.tagName === "DETAILS") d.open = true;
+            if (!el.matches("input, select, textarea, button, [tabindex]")) el.setAttribute("tabindex", "-1");
+            el.scrollIntoView({ block: el.offsetHeight > window.innerHeight * 0.6 ? "start" : "center", inline: "nearest" });
+            el.focus({ preventScroll: true });
+            clearTimeout(markTimer);
+            marked?.classList.remove("nav-hit");
+            marked = el;
+            el.classList.add("nav-hit");
+            markTimer = setTimeout(() => el.classList.remove("nav-hit"), 6000);
+        };
+        setTimeout(look, 0);
+    }
+
+    return { draw, getPositions, goTo, setPositions, getWaypoints, setWaypoints, resetWaypoints, init: ref => (dotNet = ref) };
 })();

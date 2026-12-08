@@ -1,0 +1,7 @@
+@* A button that takes the person to the place a message is about. It only shows it: the page changes no setting and starts nothing. *@
+<button type="button" class="secondary nav-go" data-nav="@To.Place" data-nav-id="@To.Id" @onclick="() => OnGo.InvokeAsync(To)" @onclick:stopPropagation>@To.Label →</button>
+
+@code {
+    [Parameter, EditorRequired] public NavTarget To { get; set; } = null!;
+    [Parameter, EditorRequired] public EventCallback<NavTarget> OnGo { get; set; }
+}

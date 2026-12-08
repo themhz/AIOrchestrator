@@ -48,6 +48,23 @@ public sealed record VerifiedState(VerificationReport Commands, BrowserSweep? Br
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Print!.Meaning + "\n" + Signature + "\n" + requirements.ReplaceLineEndings("\n").Trim()))).ToLowerInvariant();
 }
 
+// What the stored results say about the code AS IT IS NOW (nothing is run). Now = null: the command has no result for this code.
+public sealed record CommandCheck(string Command, string Kind, VerificationOutcome? Now, int? Exit, string Tail);
+public sealed record CodeState(string? Print, IReadOnlyList<CommandCheck> Commands)
+{
+    public static CodeState Of(TaskBoard board, VerificationStore store, string workspace)
+    {
+        if (board.Project.VerifyCommands.Count == 0) return new(null, []);
+        var (print, _) = WorkspacePrint.Of(workspace, board.Project.CheckpointExcludes);
+        var records = store.Load();
+        return new(print?.Strict, [.. board.Project.VerifyCommands.Select(c =>
+        {
+            var r = print is null ? null : records.Where(x => x.Command == c.Command && x.Print == print.Strict && x.Outcome != VerificationOutcome.Infrastructure).MaxBy(x => x.At);
+            return new CommandCheck(c.Command, c.Kind, r?.Outcome, r?.Exit, r?.Tail ?? "");
+        })]);
+    }
+}
+
 // What is being verified now, per workspace, for the dashboard (display only).
 public static class VerificationActivity
 {
@@ -75,16 +92,6 @@ public static class FinalVerification
             if (after.Strict == report.Print.Strict) return new(report, sweep, null);
             if (attempt == 2) return new(report, sweep, "the application changes its own source files while it is checked, so no result holds for the code that is there. Add the generated files to the project's excluded patterns.");
         }
-    }
-
-    // Does the app's verification hold for the code as it is now (no command is run: the stored results are compared)? null: nothing to verify with.
-    public static bool? StandsNow(TaskBoard board, VerificationStore store, string workspace, IReadOnlyList<(BrowserRecord Record, bool Holds, string? Why)> browser)
-    {
-        if (board.Project.VerifyCommands.Count == 0) return null;
-        var (print, _) = WorkspacePrint.Of(workspace, board.Project.CheckpointExcludes);
-        if (print is null || board.Project.VerifyCommands.Any(c => store.Passed(c.Command, print.Strict) is null)) return false;
-        return board.Project.Browser is not { Enabled: true }
-            || browser.GroupBy(b => (b.Record.TaskId, b.Record.Spec)).Select(g => g.MaxBy(b => b.Record.At).Record).All(r => r.Passed && r.Print == print.Strict);
     }
 
     // What the final reviewer is told, after the usual prompt.

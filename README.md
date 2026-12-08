@@ -206,6 +206,13 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   evidence (with the existing Restore and its confirmation) and the cost. **Cost** counts every credit once: a corrective or re-check task's cost belongs to the task it
   fixed; the architect / plan / final-review phases are the overhead; **cost per verified task** is all task spend, rework included, divided by the verified tasks; runs that
   could not be priced are shown as unpriced, never as zero. The Project Chat, the request form (Bug / Change / ...) and the run controls are docked in the dashboard.
+- **The report at the top of the dashboard** says in plain words why execution stopped, whether the application can be used, what is unfinished, what to do next and what
+  is left of the repair limits and budget. Below it: every **open problem** (feature, what it should do, what goes wrong, the consequence, the correction, how it is
+  checked, whether it blocks delivery) and the **features by area**, each *Implemented and verified*, *Implemented, not verified*, *Being corrected*, *Failed* or *Not
+  implemented*, with the reason. A feature is a requirement that describes the application (features, tasks and problems are counted apart); missing verification is never
+  called a defect; ids, commands and agent text are kept under *Technical details*.
+- **Buttons with an arrow** next to warnings, blockers and questions open the panel, unfold the section and mark the exact field or task. They only take you there: nothing
+  is saved, authorized or run by them.
 - Parallel mode: one driver, five phases, built from the components above (no second execution engine): the **Architect** writes the plan (read-only) -> the **Project Manager**
   turns Requirements + plan into validated tasks for the chosen Developers -> the tasks run in **parallel Git worktrees** with reviews, correction cycles and
   merges into the integration branch -> the Reviewer does a **final read-only review** of the *integrated* application against the original Requirements ->
@@ -395,7 +402,8 @@ ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, 
 TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
 ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
 Changes.cs   bug reports and change requests (Phase 6): impact analysis, corrective tasks, invalidation, re-check and verification
-Dashboard.cs, Components/Dashboard/   the Live Dashboard (Phase 7): the pure snapshot (DashboardModel) and the components that draw it (ring, graph, inspector, cost)
+Dashboard.cs, Components/Dashboard/   the Live Dashboard (Phase 7): the pure snapshot (DashboardModel) and the components that draw it (report, ring, graph, inspector, cost)
+ProjectReport.cs, Navigation.cs   what the dashboard tells a person (features, problems, why it stopped, next steps) and where each of its buttons leads
 Approval.cs, Interventions.cs, ProjectChat.cs, ChatStore.cs, ProjectMemoryPerson.cs   approval modes, the person's requests, external-action authorizations, the Project Chat and the person's blueprint revisions (Phase 5)
 CheckpointService.cs, CheckpointRestore.cs, CheckpointStore.cs, ShadowRepo.cs, FileSnapshots.cs, RestoreWriter.cs, CheckpointPolicy.cs, TestEvidence.cs, ProgressTracker.cs   checkpoints, restore, test evidence and no-progress detection (Phase 4)
 ProjectDirector.cs, AgentSteps.cs   the autonomous team (phases, correction limits, the approval merge) and the shared "run an agent as a step"

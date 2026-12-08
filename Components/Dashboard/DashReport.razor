@@ -1,0 +1,163 @@
+@* What a person reads first (ProjectReport.cs): why it stopped, whether the application can be used, what is unfinished and what to do; then the open problems in plain words,
+   then the features by area. Technical evidence is folded away under each. Display only: every button is the page's own handler or only goes somewhere. *@
+@{ var s = Report.Situation; var count = Report.Counts; var running = Status == ProjectStatus.Running; }
+<section class="dash-repair" aria-label="Project report">
+    <div class="dash-situation@(s.NeedsYou ? " dash-need" : "")" data-stopped="@s.Stopped.ToString().ToLowerInvariant()" data-reason="@s.Reason">
+        <h3 class="dash-headline">@if (s.NeedsYou) { <span class="alert-mark" aria-hidden="true">!</span> }@s.Headline</h3>
+        <p class="dash-why">@s.Why</p>
+        <p class="dash-now-line"><span class="dash-muted">Now:</span> <span class="dash-now">@Now</span></p>
+        <div class="dash-answers">
+            <div>
+                <h4>Can the application be used?</h4>
+                <p class="dash-usable" data-usable="@s.Usable">@s.UsableText</p>
+            </div>
+            @if (s.Unfinished.Count > 0)
+            {
+                <div>
+                    <h4>What is unfinished</h4>
+                    <ul class="dash-unfinished">@foreach (var line in s.Unfinished) { <li>@line</li> }</ul>
+                </div>
+            }
+            @if (s.Next.Count > 0)
+            {
+                <div class="dash-next-box">
+                    <h4>What to do next</h4>
+                    <ol class="dash-next">
+                        @foreach (var step in s.Next)
+                        {
+                            <li><span>@step.Text</span>@if (step.Go is { } go) { <NavButton To="go" OnGo="OnGo" /> }</li>
+                        }
+                    </ol>
+                    @if (s.Reason == "RoundLimit")
+                    {
+                        <p class="dash-need-actions"><button class="dash-more-round" @onclick="() => OnMoreRound.InvokeAsync()">Authorize one more round</button>
+                            <span class="dash-muted">This button authorizes spending; the ones with an arrow only take you there.</span></p>
+                    }
+                </div>
+            }
+        </div>
+        <div class="dash-repair-facts">
+            @foreach (var l in s.Limits) { <div><span class="dash-muted">@l.Label</span><b class="@l.Css">@l.Value</b></div> }
+        </div>
+        @if (!string.IsNullOrWhiteSpace(s.RawMessage))
+        {
+            <details class="dash-technical dash-raw"><summary>Technical message</summary><pre>@s.RawMessage</pre></details>
+        }
+    </div>
+
+    <details class="dash-problems dash-remaining" open="@(Report.Problems.Count > 0)">
+        <summary>Remaining problems (@Report.Problems.Count)</summary>
+        @if (Report.Problems.Count == 0) { <p class="dash-muted">No open problem is recorded.</p> }
+        @foreach (var c in Report.Problems) { @Problem(c) }
+    </details>
+
+    <div class="dash-features">
+        <h3>Features <span class="dash-muted"><b class="dash-features-count">@count.FeaturesVerified of @count.Features</b> implemented and verified</span></h3>
+        @if (count.Features == 0)
+        {
+            <p class="dash-muted">No features are listed: the project's Blueprint has no requirement that describes the application.</p>
+        }
+        else
+        {
+            <p class="dash-statuses">
+                @foreach (var status in Enum.GetValues<FeatureStatus>())
+                {
+                    var n = Report.Areas.Sum(a => a.Features.Count(f => f.Status == status));
+                    <span class="dash-chip dash-fs-@status.ToString().ToLowerInvariant()" data-status="@status">@n @ReportText.StatusName(status)</span>
+                }
+            </p>
+        }
+        @foreach (var area in Report.Areas)
+        {
+            var verified = area.Features.Count(f => f.Status == FeatureStatus.Verified);
+            <details class="dash-area" @key="area.Name" data-area="@area.Name" open="@(!running && verified < area.Features.Count)">
+                <summary>@area.Name <span class="dash-muted">@verified of @area.Features.Count verified</span></summary>
+                <ul>
+                    @foreach (var f in area.Features.OrderBy(f => Order(f.Status)))
+                    {
+                        <li data-feature="@f.Id" data-status="@f.Status">
+                            <span class="dash-chip dash-fs-@f.Status.ToString().ToLowerInvariant()">@ReportText.StatusName(f.Status)</span>
+                            <div><p class="dash-feature-name">@f.Name</p><p class="dash-muted">@f.Why</p></div>
+                            @if (f.Go is { } go) { <NavButton To="go" OnGo="OnGo" /> }
+                        </li>
+                    }
+                </ul>
+            </details>
+        }
+        @if (Report.Rules.Count > 0)
+        {
+            <details class="dash-rules">
+                <summary>Rules for how it is built (@Report.Rules.Count): not counted as features</summary>
+                <ul>@foreach (var r in Report.Rules) { <li>@r.Text@if (r.Problem is not null) { <b> - open problem: @r.Problem</b> }</li> }</ul>
+            </details>
+        }
+    </div>
+
+    <details class="dash-resolved">
+        <summary>Resolved (@Report.Resolved.Count)</summary>
+        @foreach (var c in Report.Resolved.Take(40)) { @Closed(c) }
+    </details>
+    @if (Report.Known.Count > 0)
+    {
+        <details class="dash-known">
+            <summary>Known issues, they do not block delivery (@Report.Known.Count)</summary>
+            @foreach (var c in Report.Known.Take(40)) { @Closed(c) }
+        </details>
+    }
+    <details class="dash-counters">
+        <summary>What the numbers mean</summary>
+        <ul>
+            <li><b>Features</b> are what the application does, one per requirement that describes it. A feature is verified when its work is done, no problem is open for it and the app's own checks pass on the code as it is now.</li>
+            <li><b>Tasks</b> are the pieces of work of the plan. A task is verified when the Reviewer approved it: that says the task was done, not that the whole feature works today.</li>
+            <li><b>Problems</b> are what was found wrong or could not be proven. A problem is resolved only when a check or a review confirms it. "Not verified" is missing proof, not a known defect.</li>
+        </ul>
+    </details>
+</section>
+
+@code {
+    [Parameter, EditorRequired] public ProjectReport Report { get; set; } = null!;
+    [Parameter] public ProjectStatus Status { get; set; }
+    [Parameter] public string Now { get; set; } = "";
+    [Parameter, EditorRequired] public EventCallback<NavTarget> OnGo { get; set; }
+    [Parameter] public EventCallback<string> OnConfirm { get; set; }
+    [Parameter] public EventCallback<string> OnDismiss { get; set; }
+    [Parameter] public EventCallback OnMoreRound { get; set; }
+
+    private static int Order(FeatureStatus s) => s switch { FeatureStatus.Failed => 0, FeatureStatus.BeingCorrected => 1, FeatureStatus.NotImplemented => 2, FeatureStatus.NotVerified => 3, _ => 4 };
+
+    private RenderFragment Problem(ProblemCard c) => @<article class="dash-problem" @key="c.Id" data-issue="@c.Id" data-kind="@c.Kind">
+        <header>
+            <h4>@c.Title</h4>
+            <span class="dash-chip dash-kind">@c.KindText</span>
+            <span class="dash-chip dash-blocks">@(c.Blocks ? "Blocks delivery" : "Does not block delivery")</span>
+            <span class="dash-muted">@c.State</span>
+        </header>
+        <dl>
+            <dt>Feature</dt><dd class="dash-p-feature">@c.Feature</dd>
+            <dt>Should do</dt><dd class="dash-p-expected">@c.Expected</dd>
+            <dt>What goes wrong</dt><dd class="dash-p-actual">@c.Actual</dd>
+            <dt>For the user</dt><dd class="dash-p-impact">@c.Impact</dd>
+            <dt>To correct</dt><dd class="dash-p-correction">@c.Correction</dd>
+            <dt>Checked by</dt><dd class="dash-p-verification">@c.Verification</dd>
+        </dl>
+        @if (c.Go is not null || c.CanConfirm || c.CanDismiss)
+        {
+            <p class="dash-need-actions">
+                @if (c.Go is { } go) { <NavButton To="go" OnGo="OnGo" /> }
+                @if (c.CanConfirm) { <button class="dash-confirm" @onclick="() => OnConfirm.InvokeAsync(c.Id)">Fix it</button> }
+                @if (c.CanDismiss) { <button class="secondary dash-dismiss" @onclick="() => OnDismiss.InvokeAsync(c.Id)" title="You say this is not a problem">Dismiss</button> }
+            </p>
+        }
+        @Technical(c)
+    </article>;
+
+    private RenderFragment Closed(ProblemCard c) => @<article class="dash-problem is-closed" @key="c.Id" data-issue="@c.Id">
+        <header><h4>@c.Title</h4><span class="dash-chip">@c.State</span><span class="dash-muted">@c.Feature</span></header>
+        @Technical(c)
+    </article>;
+
+    private static RenderFragment Technical(ProblemCard c) => @<details class="dash-technical">
+        <summary>Technical details</summary>
+        @foreach (var line in c.Technical) { <p class="dash-muted">@line.Label</p><pre>@line.Text</pre> }
+    </details>;
+}

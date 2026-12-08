@@ -2,7 +2,7 @@
 <div class="dash-strip">
     <div class="dash-strip-main">
         <span class="dash-pill dash-pill-@Model.Status.ToString().ToLowerInvariant()">@Model.StatusText</span>
-        <span class="dash-strip-item"><b>Iteration @Model.Iteration</b> <span class="dash-muted">@(Model.Iterations.Count > 0 ? Model.Iterations[^1].Label : "")</span></span>
+        <span class="dash-strip-item"><b>Iteration @Model.Iteration</b> <span class="dash-muted">@(Model.Iterations.Count > 0 ? ReportText.Plain(Model.Iterations[^1].Label) : "")</span></span>
         <span class="dash-strip-item dash-muted">Blueprint revision @Model.BlueprintRevision</span>
     </div>
     <div class="dash-progress" role="progressbar" aria-valuemin="0" aria-valuemax="@Model.Total" aria-valuenow="@Model.VerifiedCount" aria-label="Tasks verified">
@@ -10,7 +10,7 @@
         <div class="dash-progress-done" style="width:@(Pct(Model.CompletedCount - Model.VerifiedCount))%"></div>
     </div>
     <div class="dash-strip-counts">
-        <span class="dash-strip-item"><b>@Model.VerifiedCount</b> of @Model.Total verified</span>
+        <span class="dash-strip-item" title="Tasks of the plan the Reviewer approved. Features are counted separately, in the report."><b>@Model.VerifiedCount</b> of @Model.Total tasks verified</span>
         @foreach (var s in new[] { Standing.Completed, Standing.Accepted, Standing.Outdated, Standing.AtRisk, Standing.Blocked })
         {
             var n = Model.Count(s);
@@ -18,7 +18,8 @@
         }
         <span class="dash-strip-item dash-strip-cost" title="Estimated from what Codex reported; nothing here calls an agent.">≈ @DashFormat.Credits(Model.Cost.TotalCredits) credits (≈ $@DashFormat.Usd(Model.Cost.TotalCredits))@(Model.Cost.Unpriced > 0 ? " · " + Model.Cost.Unpriced + " run(s) unpriced" : "")</span>
     </div>
-    @if (Model.Message is not null && Model.Status is not ProjectStatus.Completed) { <p class="@MessageClass">@if (Alerting) { <span class="alert-mark" aria-hidden="true">!</span> } @Model.Message</p> }
+    @* when there is a report, it says why in plain words and keeps this text under its technical details *@
+    @if (Model.Message is not null && Model.Report is null && Model.Status is not ProjectStatus.Completed) { <p class="@MessageClass">@if (Alerting) { <span class="alert-mark" aria-hidden="true">!</span> } @Model.Message</p> }
 </div>
 
 @code {

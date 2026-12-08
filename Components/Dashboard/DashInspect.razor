@@ -39,6 +39,7 @@ else if (Selected.Kind == "task" && Model.Task(Selected.Id) is { } t)
     @if (t.Requirements.Count > 0 || t.Files.Count > 0) { <div class="dash-sub">Covers</div><p class="dash-muted">@string.Join(", ", t.Requirements)@(t.Files.Count > 0 ? " · " + string.Join(", ", t.Files) : "")</p> }
     @if (t.Summary is { Length: > 0 }) { <div class="dash-sub">What the Developer reported</div><p>@t.Summary</p> }
     @if (t.Note is not null) { <p class="hint">@t.Note</p> }
+    @if (t.Standing == Standing.Blocked) { <NavButton To='new NavTarget(NavPlace.Task, t.Id) { Text = "Open blocked task" }' OnGo="OnGo" /> }
     var ev = Model.Evidence.Where(e => e.TaskId == t.Id).ToList(); var cps = Model.Checkpoints.Where(c => c.TaskId == t.Id).ToList(); var mem = Model.Memory.Where(m => m.TaskId == t.Id).ToList();
     @if (ev.Count > 0) { <div class="dash-sub">Test evidence</div><ul class="dash-facts">@foreach (var e in ev) { <li data-valid="@e.Valid"><b>@e.Id</b> @e.TestId <code>@e.Command</code> — @(e.Valid ? "still valid" : "stale: " + e.Why)</li> }</ul> }
     @if (cps.Count > 0) { <div class="dash-sub">Checkpoints</div><p class="dash-muted">@string.Join(", ", cps.Select(c => c.Id))</p> }
@@ -90,6 +91,7 @@ else { <p class="dash-empty">That item is no longer there.</p> }
     [Parameter] public DashSel? Selected { get; set; }
     [Parameter] public EventCallback<DashSel> OnSelect { get; set; }
     [Parameter] public EventCallback<string> OnTab { get; set; }
+    [Parameter] public EventCallback<NavTarget> OnGo { get; set; }
 
     private Task Go(DashSel s) => OnSelect.InvokeAsync(s);
     private Task GoChange(string id) => Go(new DashSel("change", id));

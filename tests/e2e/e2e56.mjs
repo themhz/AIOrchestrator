@@ -102,8 +102,8 @@ console.log("-- 1: authorize, start, and the project repairs itself until it is 
   check("the panel shows what was used", /1 round/.test((await txt(".rp-used")) ?? ""), await txt(".proj-repair"));
   await click(".proj-dashboard"); await sleep(1200);
   const view = (await txt(".dash-repair")) ?? "";
-  check("the dashboard shows the round, the costs and the verified features", (await txt(".dash-rounds")) === "1 of 3" && /estimated credits of 120/.test((await txt(".dash-repair-cost")) ?? "") && /estimated credits/.test((await txt(".dash-total-cost")) ?? "") && (await txt(".dash-features-count")) === "1 of 1", view);
-  check("the resolved problem is listed by its title, and nothing remains or asks for you", /Resolved \(1\)/.test(view) && /Remaining \(0\)/.test(view) && !(await exists(".dash-need")), view);
+  check("the dashboard shows the round, the costs and the verified features", (await txt(".dash-rounds")) === "1 of 3 used, 2 left" && /of 120 estimated credits/.test((await txt(".dash-repair-cost")) ?? "") && /estimated credits/.test((await txt(".dash-total-cost")) ?? "") && (await txt(".dash-features-count")) === "1 of 1", view);
+  check("the resolved problem is listed by its title, and nothing remains or asks for you", /Resolved \(1\)/.test(view) && /Remaining problems \(0\)/.test(view) && !(await exists(".dash-need")), view);
   await open(".dash-resolved"); await sleep(300);
   check("with the requirement it serves", /Stale stock/.test((await txt(".dash-resolved")) ?? "") && /Users buy from the shop/.test((await txt(".dash-resolved")) ?? ""), await txt(".dash-resolved"));
   await shot("dash-done");
@@ -127,7 +127,7 @@ console.log("-- 2: a problem that does not go away stops at the authorized round
   await shot("repair-limit");
   await click(".proj-dashboard"); await sleep(1200);
   const need = (await txt(".dash-need")) ?? "";
-  check("the dashboard says first why you are needed", /You are needed/.test(need) && /Stale stock/.test(need) && (await exists(".dash-more-round")), need);
+  check("the dashboard says first why you are needed", /all repair rounds are used|authorized repair round was used/.test(need) && (await exists(".dash-more-round")), need);
   check("the open problem is under Remaining", /Stale stock/.test((await txt(".dash-remaining")) ?? ""), await txt(".dash-remaining"));
   await shot("dash-need");
   await send("Emulation.setDeviceMetricsOverride", { width: 420, height: 1400, deviceScaleFactor: 1, mobile: false }); await sleep(800);

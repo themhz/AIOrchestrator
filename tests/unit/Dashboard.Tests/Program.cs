@@ -192,7 +192,8 @@ Console.WriteLine("Browser Testing");
 Console.WriteLine("Repair and verification as a person reads it (Autonomous Repair, Phase 6)");
 {
     var (b, m, folder) = Finished();
-    Check(DashboardModel.Build(b, m, [], [], []).Repair is null, "a project without verification, issues or repair shows nothing new");
+    Check(DashboardModel.Build(new TaskBoard("wf", folder), null, [], [], []).Report is null, "a project that has not started has no report yet");
+    CodeState Code(VerificationOutcome? now) => new("p", [new CommandCheck("php artisan test", "test", now, now is null ? null : 0, "")]);
     b.SetVerifyCommands("test: php artisan test");
     RequirementProblem Found(string req, string title, string category = "defect", string severity = "high", string violates = "requirement") =>
         new(req, title + " (details).") { Title = title, Category = category, Severity = severity, Violates = violates };
@@ -204,31 +205,34 @@ Console.WriteLine("Repair and verification as a person reads it (Autonomous Repa
         var other = new TaskBoard("flow", b.Workspace);
         IssueRegistry.Ingest(other, [new RequirementProblem("R1", "waits for evidence")], "p", new HashSet<string>());
         other.Project.Issues[0].Status = IssueStatus.FixedUnverified;
-        Check(DashboardModel.Build(other, null, [], [], []).Repair?.Remaining is [{ CanConfirm: true, CanDismiss: true }], "an issue nothing confirmed as fixed can be answered: Fix it or Dismiss");
+        Check(DashboardModel.Build(other, null, [], [], []).Report?.Problems is [{ CanConfirm: true, CanDismiss: true }], "an issue nothing confirmed as fixed can be answered: Fix it or Dismiss");
     }
     (b.Project.Status, b.Project.Phase, b.Project.Message) = (ProjectStatus.NeedsAttention, ProjectPhase.FinalReview, "stopped");
     b.Project.Repair = new RepairPolicy { Enabled = true, MaxRounds = 3, MaxCredits = 120 };
     b.Project.RepairState = new RepairState { Reason = "Decision", Text = "Your decision is needed: IS3 Guests or members only?.", Rounds = [new RepairRound { Number = 1, CreditsAtStart = 1, CreditsAtEnd = 4.5, Issues = ["IS2"] }] };
-    var v = DashboardModel.Build(b, m, [], [], [], verifiedNow: true).Repair!;
-    Check(v.Fixing is [{ Title: "Checkout charges twice" }] && v.Fixing[0].Why.Contains("Users pay at checkout"), "what is being fixed, by its title, and the requirement it serves");
-    Check(v.Remaining.Select(i => i.Title).SequenceEqual(["The cart forgets items", "Guests or members only?"]) && v.Resolved is [{ Title: "Old typo" }] && v.Known is [{ Title: "Footer spacing" }], "remaining, resolved and known are apart");
-    Check(v.Remaining[1] is { State: "Needs your decision", CanConfirm: true, CanDismiss: true } && v.Remaining[0] is { CanConfirm: false }, "a decision can be answered: fix it or dismiss it");
-    Check(v.Rounds == 1 && v.MaxRounds == 3 && v.Spent.Contains("3.5") && v.Spent.Contains("120"), "the round of the authorized ones, and what the repair cost of its limit: " + v.Spent);
-    Check(v.Waiting is not null && v.Waiting.Contains("Guests or members only") && v.WaitingKind == "Decision", "one sentence says why you are needed");
-    Check(v.Features.Single(f => f.Id == "R1").State == "Problem" && v.Features.Single(f => f.Id == "R2").State == "Problem" && v.Features.Count == 4, "a feature with an open issue shows the problem");
+    var v = DashboardModel.Build(b, m, [], [], [], code: Code(VerificationOutcome.Passed), projectBudget: "none set").Report!;
+    string Limit(ProjectReport r, string css) => r.Situation.Limits.FirstOrDefault(l => l.Css == css)?.Value ?? "";
+    Check(v.Problems.Select(p => p.Title).Order().SequenceEqual(["Checkout charges twice", "Guests or members only?", "The cart forgets items"]) && v.Resolved is [{ Title: "Old typo" }] && v.Known is [{ Title: "Footer spacing" }],
+        "what blocks, what is resolved and what is only known are apart: " + string.Join("; ", v.Problems.Select(p => p.Title)));
+    var decision = v.Problems.Single(p => p.Title == "Guests or members only?");
+    Check(decision is { State: "Needs your decision", CanConfirm: true, CanDismiss: true } && v.Problems.Single(p => p.Title == "The cart forgets items") is { CanConfirm: false }, "a decision can be answered: fix it or dismiss it");
+    Check(Limit(v, "dash-rounds") == "1 of 3 used, 2 left" && Limit(v, "dash-repair-cost").Contains("3.5 of 120") && Limit(v, "dash-project-budget") == "none set",
+        "the rounds, what the repair cost of its limit, and the project's budget: " + Limit(v, "dash-repair-cost"));
+    Check(v.Situation is { NeedsYou: true, Reason: "Decision", Headline: "Stopped: your decision is needed" }, "the headline says why you are needed: " + v.Situation.Headline);
+    Check(v.Counts is { Features: 4, ProblemsOpen: 3, ProblemsResolved: 1 } && v.Areas.SelectMany(a => a.Features).Where(f => f.Id is "R1" or "R2").All(f => f.Status != FeatureStatus.Verified),
+        "a feature with an open problem is not verified");
     var (b2, m2, _) = Finished();
     b2.SetVerifyCommands("test: php artisan test");
-    var good = DashboardModel.Build(b2, m2, [], [], [], verifiedNow: true).Repair!;
-    var stale = DashboardModel.Build(b2, m2, [], [], [], verifiedNow: false).Repair!;
-    Check(good.Features.All(f => f.State == "Verified") && stale.Features.All(f => f.State == "Not verified"), "Verified only with the app's verification of the code as it is now");
+    var good = DashboardModel.Build(b2, m2, [], [], [], code: Code(VerificationOutcome.Passed)).Report!;
+    var stale = DashboardModel.Build(b2, m2, [], [], [], code: Code(null)).Report!;
+    Check(good.Counts.FeaturesVerified == 4 && stale.Counts.FeaturesVerified == 0, "Verified only with the app's verification of the code as it is now");
     b2.Project.PhaseCosts = new() { ["implement"] = new TaskCost { Runs = 1, Unpriced = 1 } };
-    var unknown = DashboardModel.Build(b2, m2, [], [], [], verifiedNow: true).Repair!;
-    Check(unknown.Total.Contains("not known") && !unknown.Total.Contains("about 0"), "an unpriced run is 'not known', never zero: " + unknown.Total);
+    var unknown = Limit(DashboardModel.Build(b2, m2, [], [], []).Report!, "dash-total-cost");
+    Check(unknown.Contains("not known") && !unknown.Contains("about 0"), "an unpriced run is 'not known', never zero: " + unknown);
     b2.Project.PhaseCosts = new() { ["implement"] = new TaskCost { Runs = 1, Credits = 0.003 } };
-    var tiny = DashboardModel.Build(b2, m2, [], [], []).Repair!;
-    Check(tiny.Total == "less than 0.1 estimated credits", "a small cost is not shown as zero: " + tiny.Total);
-    var live = DashboardModel.Build(b2, m2, [], [], [], verifying: "php artisan test").Repair!;
-    Check(live.Now.Contains("php artisan test"), "what is happening now includes the command the app is running");
+    var tiny = Limit(DashboardModel.Build(b2, m2, [], [], []).Report!, "dash-total-cost");
+    Check(tiny == "less than 0.1 estimated credits", "a small cost is not shown as zero: " + tiny);
+    Check(DashboardModel.Build(b2, m2, [], [], [], verifying: "php artisan test").Now.Contains("php artisan test"), "what is happening now includes the command the app is running");
 }
 
 Console.WriteLine("The person's answers to an issue");

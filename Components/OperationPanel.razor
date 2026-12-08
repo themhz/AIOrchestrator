@@ -19,6 +19,10 @@
             <progress class="op-bar" aria-label="Working. How long it takes is not known."></progress>
         }
         @if (o.Message is not null) { <p class="op-message @(o.Outcome == OperationOutcome.Done ? "mcp-meta" : "hint")">@o.Message</p> }
+        @if (o.Outcome == OperationOutcome.Failed && OnGo.HasDelegate)
+        {
+            <NavButton To="NavTarget.For(o)" OnGo="OnGo" />
+        }
         <details class="op-body" open="@open">
             <summary>Stages, commands and output</summary>
             <ol class="op-stages">
@@ -82,6 +86,8 @@
     [Parameter] public bool Compact { get; set; }
     // an operation of this folder started or ended: the page locks or unlocks, or reads the project again
     [Parameter] public EventCallback<OperationView> OnChanged { get; set; }
+    // where a failed operation is put right
+    [Parameter] public EventCallback<NavTarget> OnGo { get; set; }
 
     private OperationView? view;
     private string report = "";        // the text "Copy logs" gives: built when something happens, and every few seconds while nothing does
