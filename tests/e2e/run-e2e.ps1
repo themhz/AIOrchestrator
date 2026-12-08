@@ -11,7 +11,8 @@
   Starts the app (dotnet run --no-build, profile "http", http://localhost:5199) and a headless Edge/Chrome with the DevTools port 9333,
   runs tests/e2e/<Test>.mjs (Node.js) against them and stops both again. The suite's exit code is this script's exit code.
   All state (workflows, history, agent memory, fake-Codex logs, browser profile) lives in tests/.work, which is git-ignored and
-  safe to delete; nothing is ever written to your real workflows / history / Codex configuration.
+  safe to delete; nothing is ever written to your real workflows / history / Codex configuration. Alerts are turned off for the test instance
+  (its own settings file), so it sends no Windows or phone notification.
 
   -Real puts the REAL codex on the PATH instead of the fake one (only for suites that are meant to ask it read-only questions). It
   is a live test: it needs the explicit opt-in AIORCHESTRATOR_LIVE_TESTS=1 (see tests/README.md).
@@ -73,6 +74,9 @@ $env:AIORCHESTRATOR_WORKFLOWS = "$work\workflows-test";   Remove-Item $env:AIORC
 $env:AIORCHESTRATOR_HISTORY = "$work\history-test";       Remove-Item $env:AIORCHESTRATOR_HISTORY -Recurse -Force -ErrorAction SilentlyContinue     # execution history: a throw-away folder
 $env:AIORCHESTRATOR_AGENTMEMORY = "$work\agentmem-test";  Remove-Item $env:AIORCHESTRATOR_AGENTMEMORY -Recurse -Force -ErrorAction SilentlyContinue # agent memories: a throw-away folder
 $env:AIORCHESTRATOR_TASKS = "$work\tasks-test";           Remove-Item $env:AIORCHESTRATOR_TASKS -Recurse -Force -ErrorAction SilentlyContinue         # task boards: a throw-away folder
+# alerts: the test instance never reads your alerts.json. The file must exist and turn everything off - without one the app's default is a real Windows notification.
+$env:AIORCHESTRATOR_ALERTS = "$work\alerts-test.json"
+Set-Content $env:AIORCHESTRATOR_ALERTS '{"Windows":false,"NtfyTopic":""}'
 $env:MOCK_TOKEN = "tok-abc123"; $env:MOCK_FROM_ENV = "from-env-value"; $env:OPENAI_API_KEY = "sk-leak-check"   # fake canary values: the MCP tests check they are only used as intended
 $env:STUBLIMITSFILE = "$work\stub-limits.json"; $env:STUBAPPLOG = "$work\stub-app.log"   # fake `codex app-server` (usage limits): behaviour file + request log
 $env:STUBWRITELOG = "$work\stub-write.log"; Remove-Item $env:STUBWRITELOG -ErrorAction SilentlyContinue   # what the fake sandbox did (flags it received, files it wrote or denied)
