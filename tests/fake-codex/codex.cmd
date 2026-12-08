@@ -4,6 +4,7 @@ if /i "%1"=="login" goto login
 if /i "%1"=="mcp" goto mcp
 if /i "%1"=="exec" goto exec
 if /i "%1"=="app-server" goto appserver
+if /i "%1"=="sandbox" goto sandbox
 ping -n 3 127.0.0.1 >nul
 set "F=%TEMP%\stub-stdin-%RANDOM%.txt"
 more > "%F%"
@@ -55,6 +56,9 @@ exit /b %errorlevel%
 :login
 echo Logged in using ChatGPT
 exit /b 0
+:sandbox
+node "%~dp0sandbox.mjs" %*
+exit /b %errorlevel%
 :appserver
 node "%~dp0appserver.mjs" %*
 exit /b %errorlevel%

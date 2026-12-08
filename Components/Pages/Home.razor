@@ -775,6 +775,9 @@
                         <input class="proj-context" type="number" min="@ContextBudget.MinTokens" max="@ContextBudget.MaxTokens" step="100" placeholder="@ContextBudget.For(pj.Profile).Tokens" value="@pj.ContextTokens" @onchange="SetContextTokens" disabled="@(running || pj.Status == ProjectStatus.Running)" />
                     </label>
                     <span class="mcp-meta">estimated tokens per prompt (empty: the profile's @ContextBudget.For(pj.Profile).Tokens.ToString("N0"))</span>
+                    <label class="task-inline" title="A task whose essential context needs more than the budget runs with what it needs plus a tenth, but never more than this. Larger prompts cost more.">may grow up to
+                        <input class="proj-context-max" type="number" min="@ContextBudget.MinTokens" max="@ContextBudget.MaxTokens" step="500" placeholder="no growth" value="@pj.ContextCeiling" @onchange="SetContextCeiling" disabled="@(running || pj.Status == ProjectStatus.Running)" />
+                    </label>
                 </div>
                 <div class="task-pm-row proj-checkpoint-settings">
                     <label class="task-inline" title="After every approved task the project takes a checkpoint (files, board and memory) that you can restore. This many of the newest are kept.">Checkpoints kept
@@ -1064,6 +1067,7 @@
                 }
                 @CheckpointsPanel
                 @BrowserSettingsPanel
+                @VerificationPanel
                 <p class="mcp-meta">History, usage and cost: one Execution History record per project. The Task Board shows every task with its branch, worktree and integration status.</p>
             }
         </div>
@@ -1110,6 +1114,7 @@
                     </div>
                 }
                 @if (dm.BrowserLive is { } liveBrowser) { <p class="dash-chip dash-st-active dash-browser-live" data-browser-live="true">▶ Browser: @liveBrowser.TaskId · @liveBrowser.Width px · @liveBrowser.Step</p> }
+                @if (dm.Repair is { } repairView) { <DashRepair View="repairView" OnConfirm="DashConfirmIssue" OnDismiss="DashDismissIssue" OnMoreRound="DashMoreRound" OnChanges='() => DashTab("changes")' /> }
                 <div class="dash-grid">
                     <section class="dash-col dash-col-ring" aria-label="Lifecycle and inspector">
                         <DashRing Model="dm" Selected="dashSel" OnSelect="DashSelect" />
@@ -2249,6 +2254,80 @@
                 <button class="secondary bw-check-btn" @onclick="CheckBrowserNowAsync" disabled="@(bwBusy || BrowserInstall.Status() != BrowserInstallState.Installed)">Check now</button>
             </div>
         </details>
+    </div>;
+
+    private RenderFragment VerificationPanel => @<div class="proj-frag">
+        @{ EnsureVerifyForm(); var vp = board!.Project; }
+        @if (board.EffectiveMode == ProjectMode.Waterfall)
+        {
+            <details class="proj-verification">
+                <summary>Verification - build and test commands run by the Orchestrator (@(vp.VerifyCommands.Count > 0 ? vp.VerifyCommands.Count + " authorized" : "none authorized"))</summary>
+                <p class="mcp-meta">Before the final review the app itself runs these commands, in Codex's command sandbox: they write only inside the project folder, cannot connect to the internet (services on this computer and name lookups stay reachable) and get no secrets of your environment. If the sandbox cannot show that the connection is refused, nothing runs. One per line, <code>build: ...</code> or <code>test: ...</code>. Saving them is your authorization; until then nothing runs.</p>
+                <textarea class="vf-commands" rows="4" @bind="vfText" disabled="@ProjectSettingsLocked" spellcheck="false" aria-label="Verification commands" placeholder="build: npm run build&#10;test: php artisan test"></textarea>
+                @if (vfError is not null) { <p class="hint vf-error">@vfError</p> }
+                @if (vfNotice is not null) { <p class="mcp-meta vf-notice">@vfNotice</p> }
+                <div class="form-actions">
+                    <button class="vf-save" @onclick="SaveVerification" disabled="@ProjectSettingsLocked">Save and authorize</button>
+                    <button class="secondary vf-suggest" @onclick="SuggestVerification" disabled="@ProjectSettingsLocked">Suggest from the plan</button>
+                    @if (board.CanRepeatFinalReview) { <button class="secondary vf-again" @onclick="RepeatFinalReview" disabled="@ProjectSettingsLocked" title="Ask the Reviewer again although the code and the evidence have not changed">Repeat the final review</button> }
+                </div>
+            </details>
+            <details class="proj-verification proj-repair">
+                <summary>Automatic repair (@(vp.Repair is { Enabled: true } rpv ? $"on, up to {rpv.MaxRounds} round(s)" : "off"))</summary>
+                <p class="mcp-meta">After a failed verification or a rejected final review the app plans a repair of the open issues, runs it, verifies and reviews again, until the project is complete or you are needed: a limit is reached, a round makes no progress, or something is yours to decide. In Autonomous approval mode it approves its own repair tasks; in the other modes each repair waits for your Approve.</p>
+                <label class="alerts-row"><input type="checkbox" class="rp-on" @bind="rpOn" disabled="@ProjectSettingsLocked" /> Repair automatically</label>
+                @if (rpOn)
+                {
+                    <div class="rp-limits">
+                        <label>Repair rounds, at most<input class="rp-rounds" type="number" min="1" max="@RepairPolicy.MaxRoundsLimit" @bind="rpRounds" disabled="@ProjectSettingsLocked" /></label>
+                        <label>Additional repair budget (estimated credits)<input class="rp-credits" inputmode="decimal" @bind="rpCredits" disabled="@ProjectSettingsLocked" /></label>
+                        <label title="A task whose essential context needs more than the budget may use this much. Empty: it does not grow.">Context may grow up to (estimated tokens)<input class="rp-context" type="number" min="@ContextBudget.MinTokens" max="@ContextBudget.MaxTokens" step="500" @bind="rpContext" disabled="@ProjectSettingsLocked" /></label>
+                    </div>
+                    <p class="mcp-meta">Saving authorizes these limits from now on. The credits are an estimate; at most the one agent run that is already going can exceed them.</p>
+                }
+                @if (rpError is not null) { <p class="hint rp-error">@rpError</p> }
+                @if (rpNotice is not null) { <p class="mcp-meta rp-notice">@rpNotice</p> }
+                <div class="form-actions"><button class="rp-save" @onclick="SaveRepair" disabled="@ProjectSettingsLocked">@(rpOn ? "Save and authorize" : "Save")</button></div>
+                @if (vp.RepairState is { } rs)
+                {
+                    var (rpSpent, _) = RepairSpend.Of(board);
+                    <p class="mcp-meta rp-used">Used: @rs.Rounds.Count round(s), about @rpSpent.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) estimated credits.</p>
+                    @if (rs.Text is not null) { <p class="hint rp-reason">@rs.Text</p> }
+                }
+                @if (RecoveryOffered)
+                {
+                    <div class="rc-box">
+                        <p class="mcp-meta">This project stopped at a rejected final review before the app kept a list of issues. Recovery reads its stored final reviews into that list and runs your verification commands. No agent runs, no completed work is reset, and a checkpoint is taken first.</p>
+                        <div class="form-actions"><button class="secondary rc-look" @onclick="PreviewRecovery" disabled="@ProjectSettingsLocked">Preview recovery</button></div>
+                        @if (rcPreview is { } rc)
+                        {
+                            <div class="rc-preview">
+                                @if (rc.Open.Count > 0)
+                                {
+                                    <p><strong>Still open (latest final review)</strong></p>
+                                    <ul class="rc-open">@foreach (var f in rc.Open) { <li>@f.Requirement @f.Problem</li> }</ul>
+                                }
+                                @if (rc.Fixed.Count > 0)
+                                {
+                                    <p><strong>A change worked on these since: the next final review has to confirm each one</strong></p>
+                                    <ul class="rc-fixed">@foreach (var f in rc.Fixed) { <li>@f.Requirement @f.Problem <span class="mcp-meta">(@f.CoveredBy)</span></li> }</ul>
+                                }
+                                @if (rc.Unconfirmed.Count > 0)
+                                {
+                                    <p><strong>Earlier findings with no recorded fix: the next final review judges them</strong></p>
+                                    <ul class="rc-unconfirmed">@foreach (var f in rc.Unconfirmed) { <li>@f.Requirement @f.Problem</li> }</ul>
+                                }
+                                @if (rc.Blocker is { } why) { <p class="hint rc-blocker">@why</p> }
+                                else { <div class="form-actions"><button class="rc-confirm" @onclick="RecoverAsync" disabled="@ProjectSettingsLocked">Confirm recovery</button></div> }
+                            </div>
+                        }
+                    </div>
+                }
+                @if (projBusy && rcRecord is not null) { <p class="mcp-meta rc-busy">Recovering: the verification commands are running...</p> }
+                @if (rcError is not null) { <p class="hint rc-error">@rcError</p> }
+                @if (rcNotice is not null) { <p class="mcp-meta rc-notice">@rcNotice</p> }
+            </details>
+        }
     </div>;
 
     private RenderFragment SteerPanel => @<div class="proj-frag">

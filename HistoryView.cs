@@ -257,7 +257,8 @@ public sealed class HistoryView
         {
             var id = Text(p, about);
             var problem = Text(p, "problem");
-            if (problem.Length > 0) list.Add(new(id, Words(id), problem, Text(p, "file") is { Length: > 0 } file ? file : null));
+            var title = kind == StepKind.FinalReview && Text(p, "title") is { Length: > 0 } own ? own : Words(id);   // (a final review finding names itself)
+            if (problem.Length > 0) list.Add(new(id, title, problem, Text(p, "file") is { Length: > 0 } file ? file : null));
         }
         if (kind == StepKind.TaskReview)
         {

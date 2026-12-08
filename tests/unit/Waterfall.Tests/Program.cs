@@ -1200,7 +1200,8 @@ try
 
         var finals = 0;
         (ProjectDirector Dir, TaskBoard Board, string Folder) Shop(ProjectMemoryStore store, TaskBoard? board = null, string? folder = null) =>
-            Team(pm: _ => shop, dev: _ => DevJson("built"), review: p => ReviewJson(p), final: _ => ++finals == 1 ? FinalJson(false, ("R1", "stock is not restored")) : FinalJson(true), strict: true,
+            Team(pm: _ => shop, dev: _ => DevJson("built"), review: p => ReviewJson(p), final: _ => ++finals == 1 ? FinalJson(false, ("R1", "stock is not restored")) : JsonSerializer.Serialize(new { approved = true, problems = Array.Empty<object>(), feedback = "",
+                     resolved = new[] { new { issue = "IS1", evidence = "The code was read: cancelling restores the stock once.", files = new[] { "task-1.txt" } } } }), strict: true,
                  requirements: "- The shop lists its products\n- Customers pay at checkout", memory: store, devRan: _ => [("npm test", 0)], board: board, folder: folder);
 
         // the state of the real project: every task done, the final review rejected it, the report approved automatically, the dependent's Re-check chosen before Continue
@@ -1394,6 +1395,394 @@ try
         }
         site.Stop();
     }
+    Console.WriteLine("Verification before the final review (Autonomous Repair, Phase 1)");
+    {
+        var sitePort = 23000 + Random.Shared.Next(900);
+        var site = new System.Net.HttpListener(); site.Prefixes.Add($"http://127.0.0.1:{sitePort}/"); site.Start();
+        _ = Task.Run(async () => { while (site.IsListening) { try { var c = await site.GetContextAsync(); c.Response.StatusCode = 200; c.Response.Close(); } catch { break; } } });
+        const string Commands = "build: npm run build\ntest: php artisan test";
+        const string Spec = """{"version":1,"covers":["AC1"],"steps":[{"op":"goto","url":"/"},{"op":"expect","kind":"visible","selector":"h1"}]}""";
+        var plan = PlanT(("a", "Shop page", ["works"], [], "normal"));
+        string Done(string p) => JsonSerializer.Serialize(new { status = "done", summary = "built the page", filesChanged = new[] { "task-1.txt" }, commands = Array.Empty<object>(), decisions = Array.Empty<string>(), limitations = Array.Empty<string>(), openIssues = Array.Empty<string>(), notesForNext = "" });
+        int Finals() { lock (calls) return calls.Count(c => c.Agent == "Reviewer" && c.Prompt.Contains("Final review")); }
+        string LastFinal() { lock (calls) return calls.Last(c => c.Agent == "Reviewer" && c.Prompt.Contains("Final review")).Prompt; }
+        string Found(params (string Requirement, string Problem, string Category)[] problems) => JsonSerializer.Serialize(new { approved = false, feedback = "",
+            problems = problems.Select(x => new { requirement = x.Requirement, problem = x.Problem, title = x.Problem, severity = "high", category = x.Category, violates = "requirement", files = Array.Empty<string>(), issue = "", pattern = "" }) });
+        async Task<(ProjectDirector Dir, TaskBoard Board, string Folder, FakeSandbox Sandbox)> Setup(Func<string, string>? final = null, string? commands = Commands, FakeBrowser? driver = null, Func<string, string>? dev = null)
+        {
+            Reset();
+            var store = new CheckpointStore(Path.Combine(temp, "cpv" + ++folderNo)); var folder = NewFolder();
+            if (driver is not null) { Directory.CreateDirectory(Path.Combine(folder, ".aio", "browser")); File.WriteAllText(Path.Combine(folder, ".aio", "browser", "task-1.json"), Spec); }
+            var (dir, board, f) = await Approved(Team(pm: _ => plan, dev: dev ?? (p => Done(p)), review: p => ReviewJson(p), final: final ?? (_ => FinalJson(true)), strict: true, checkpoints: store, folder: folder));
+            if (board.SetVerifyCommands(commands) is { } bad) throw new Exception(bad);
+            var sandbox = new FakeSandbox();
+            dir.Sandbox = sandbox;
+            if (driver is not null) { board.Project.Browser = new BrowserSettings { Enabled = true, BaseUrl = $"http://127.0.0.1:{sitePort}" }; dir.BrowserDriver = driver; }
+            return (dir, board, f, sandbox);
+        }
+        async Task<ProjectResult> Continue(ProjectDirector dir, TaskBoard board) { if (board.ResumeProject() is { } no) throw new Exception(no); return await Run(dir); }
+        // an approval that says, issue by issue, what shows it is fixed
+        string Fixed(params string[] issues) => JsonSerializer.Serialize(new { approved = true, problems = Array.Empty<object>(), feedback = "",
+            resolved = issues.Select(i => new { issue = i, evidence = "The code was read: the row is locked before the stock is used.", files = new[] { "task-1.txt" } }) });
+
+        {
+            var (dir, board, _, sandbox) = await Setup(commands: "");
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && sandbox.Ran.Count == 0 && !LastFinal().Contains("Verification run by"), "without authorized commands the app runs nothing and the final review is as before: " + r.Message);
+        }
+        {
+            var (dir, board, _, sandbox) = await Setup();
+            var r = await Run(dir);
+            var prompt = LastFinal();
+            Check(r.Status == ProjectStatus.Completed && sandbox.Ran.SequenceEqual(["npm run build", "php artisan test"]), "the authorized commands ran, build first: " + r.Message + " " + string.Join(", ", sandbox.Ran));
+            Check(prompt.Contains("Verification run by") && prompt.Contains("`npm run build`: passed (exit 0)") && prompt.Contains("`php artisan test`: passed (exit 0)") && prompt.Contains("fingerprint"), "the final reviewer gets each command, its result and the code's fingerprint");
+            Check(prompt.Contains("read-only by design") && prompt.Contains("category unverified") && prompt.Contains("EVERY problem") && prompt.Contains("task-1"), "and is told that being read-only is not a defect, to list every problem, and which tasks cover what");
+        }
+        {
+            var (dir, board, _, sandbox) = await Setup();
+            sandbox.Answer = c => c.Contains("test") ? new SandboxRun(1, "Tests: 1 failed - CartTest::stock", null, 5) : new SandboxRun(0, "ok", null, 5);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && Finals() == 0 && r.Message!.Contains("php artisan test") && r.Message.Contains("CartTest::stock") && board.Count == 1, "a failing test: no final review is paid for and nothing is approved: " + r.Message);
+            Check(board.Project.Phase == ProjectPhase.FinalReview, "the project stays at the final review");
+        }
+        {
+            var (dir, board, _, sandbox) = await Setup();
+            sandbox.Probe = "writing outside the project folder was not blocked";
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && Finals() == 0 && sandbox.Ran.Count == 0 && r.Message!.Contains("could not run") && r.Message.Contains("not blocked") && board.Project.FinalRequirements.Count == 0, "an environment problem is said to be one: no review, no corrective work: " + r.Message);
+        }
+        {
+            var verdict = Found(("R1", "the stock goes stale", "defect"));
+            var (dir, board, folder, sandbox) = await Setup(final: _ => verdict);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && Finals() == 1 && board.Project.FinalRequirements.SequenceEqual(["R1"]), "a defect keeps its requirement: " + r.Message);
+            var again = await Continue(dir, board);
+            Check(again.Status == ProjectStatus.NeedsAttention && Finals() == 1 && sandbox.Ran.Count == 2 && again.Message!.Contains("not repeated") && again.Message.Contains("stale"), "Continue with the same code and evidence: no second review, the commands are not run again: " + again.Message);
+            File.AppendAllText(Path.Combine(folder, "task-1.txt"), "\n\n");
+            Check((await Continue(dir, board)).Message!.Contains("not repeated") && Finals() == 1, "a change of white space only is not worth another review");
+            File.AppendAllText(Path.Combine(folder, "task-1.txt"), "locked the row");
+            await Continue(dir, board);
+            Check(Finals() == 2, "changed code is reviewed again");
+            Check(board.RepeatFinalReview() is null, "the person may ask for the review to be repeated");
+            await Continue(dir, board);
+            Check(Finals() == 3, "and then it is");
+        }
+        {
+            var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "concurrency was never exercised", "unverified")));
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.FinalRequirements.Count == 0 && r.Message!.Contains("missing evidence") && board.Count == 1, "'could not confirm it' is missing evidence, not a defect: it names no requirement to rebuild: " + r.Message);
+        }
+        {
+            string? folderNow = null;
+            var (dir, board, folder, _) = await Setup(final: _ => { File.WriteAllText(Path.Combine(folderNow!, "late.txt"), "changed during the review"); return FinalJson(true); });
+            folderNow = folder;
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && r.Message!.Contains("changed while"), "files that changed while the reviewer ran make its approval invalid: " + r.Message);
+        }
+        {
+            var driver = new FakeBrowser(_ => new(BrowserOutcome.Passed, [new ViewportResult(1440, [], 2, 2)], [], null, null, 7));
+            var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "prices are rounded wrongly", "defect")), driver: driver);
+            await Run(dir);
+            Check(driver.Calls == 2 && LastFinal().Contains("Browser checks") && LastFinal().Contains("task-1.json: Passed"), $"every browser check of the project runs again on the final code, and the reviewer sees it (runs: {driver.Calls})");
+            await Continue(dir, board);
+            Check(driver.Calls == 2 && Finals() == 1, "unchanged code: the browser result is reused, nothing is repeated");
+        }
+        {
+            var n = 0;
+            var driver = new FakeBrowser(_ => ++n == 1 ? new(BrowserOutcome.Passed, [new ViewportResult(1440, [], 2, 2)], [], null, null, 7) : BrowserRunResult.Infrastructure(InfraKind.NotInstalled, "Chromium is not installed."));
+            var (dir, board, _, _) = await Setup(driver: driver);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && Finals() == 0 && r.Message!.Contains("could not run") && board.Project.FinalRequirements.Count == 0, "a browser that cannot start is an environment problem, not a defect: " + r.Message);
+        }
+        {
+            var n = 0;
+            var driver = new FakeBrowser(_ => ++n == 1 ? new(BrowserOutcome.Passed, [new ViewportResult(1440, [], 2, 2)], [], null, null, 7)
+                : new(BrowserOutcome.Failed, [new ViewportResult(390, [new BrowserFinding("overflow", "The page is wider than the viewport")], 2, 2)], [], null, null, 7));
+            var (dir, board, _, _) = await Setup(driver: driver);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && Finals() == 0 && r.Message!.Contains("wider than the viewport"), "a page that broke since its task is found before any review: " + r.Message);
+            Check(board.Project.Issues is [{ Source: Issue.Browser, Status: IssueStatus.Open }], "and it is an issue of the registry");
+        }
+        {
+            var verdict = Found(("R1", "the stock goes stale", "defect"));
+            var (dir, board, folder, sandbox) = await Setup(final: _ => verdict);
+            await Run(dir);
+            Check(board.Project.Issues is [{ Id: "IS1", Status: IssueStatus.Open, Title: "the stock goes stale" }], "a finding of the final review is an issue of the registry");
+            File.AppendAllText(Path.Combine(folder, "task-1.txt"), "locked");
+            verdict = FinalJson(true);
+            var r = await Continue(dir, board);
+            Check(LastFinal().Contains("issue registry") && LastFinal().Contains("IS1") && LastFinal().Contains("\"resolved\""), "the next review is told what is open, by id, and how to say it is fixed");
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.Issues[0].Blocks && r.Message!.Contains("IS1") && r.Message.Contains("evidence"),
+                "an approval that says nothing about the issue does not close it, and the project is not Completed: " + r.Status + " " + r.Message);
+            var finals = Finals();
+            Check((await Continue(dir, board)).Status == ProjectStatus.NeedsAttention && Finals() == finals, "Continue does not pay for another review by itself");
+            Check(board.CanRepeatFinalReview, "and the person is offered to repeat the review, although it approved");
+            verdict = Fixed("IS1");
+            Check(board.RepeatFinalReview() is null, "the person asks for the review again");
+            var after = await Continue(dir, board);
+            Check(after.Status == ProjectStatus.Completed && board.Project.Issues[0].Status == IssueStatus.Resolved, "an evidence-backed assessment closes it: " + after.Message);
+        }
+        {
+            var verdict = Found(("R1", "the stock goes stale", "defect"));
+            var (dir, board, _, _) = await Setup(final: _ => verdict, commands: "");
+            await Run(dir);
+            verdict = FinalJson(true);
+            var r = await Continue(dir, board);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.Issues is [{ Blocks: true }], "without verification commands too, an approval alone closes nothing: " + r.Status + " " + r.Message);
+            verdict = Fixed("IS1");
+            var after = await Continue(dir, board);
+            Check(after.Status == ProjectStatus.Completed && board.Project.Issues[0].Status == IssueStatus.Resolved, "and an assessment does: " + after.Message);
+        }
+        {
+            var (dir, board, folder, sandbox) = await Setup();
+            sandbox.Answer = c => c.Contains("test") ? new SandboxRun(1, "Tests: 1 failed", null, 5) : new SandboxRun(0, "ok", null, 5);
+            await Run(dir);
+            Check(board.Project.Issues is [{ Source: Issue.Verification, Status: IssueStatus.Open }], "a failing command is an issue");
+            sandbox.Answer = _ => new SandboxRun(0, "ok", null, 5);
+            File.AppendAllText(Path.Combine(folder, "task-1.txt"), "fixed");
+            var r = await Continue(dir, board);
+            Check(r.Status == ProjectStatus.Completed && board.Project.Issues[0].Status == IssueStatus.Resolved, "which is resolved when the command passes: " + r.Message);
+        }
+        {
+            var cosmetic = JsonSerializer.Serialize(new { approved = false, feedback = "", problems = new[] { new { requirement = "R1", problem = "a label is a pixel off", title = "Label off", severity = "low", category = "defect", violates = "none", files = Array.Empty<string>(), issue = "", pattern = "" } } });
+            var (dir, board, _, _) = await Setup(final: _ => cosmetic);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && board.Project.Issues is [{ Status: IssueStatus.Known }], "only low findings that violate nothing: recorded as known issues, and the project completes: " + r.Message);
+            Check(board.Get("task-1")!.ActualFiles is { } actual && actual.Contains("task-1.txt"), "the app records what the task really changed");
+        }
+        // a change to a completed project: never Completed again without the app's verification of the new code
+        {
+            var (dir, board, _, sandbox) = await Setup();
+            await Run(dir);
+            var (change, _) = ChangeFlow.Analyse(board, null, null, new Intervention { Id = "I1", Kind = InterventionKind.Bug, Text = "task-1 shows the wrong title" });
+            if (ChangeFlow.Approve(board, null, null, change!.Id, "you") is { } no) throw new Exception(no);
+            sandbox.Answer = c => c.Contains("test") ? new SandboxRun(1, "Tests: 1 failed", null, 5) : new SandboxRun(0, "ok", null, 5);
+            File.AppendAllText(Path.Combine(board.Workspace!, "task-1.txt"), "x");
+            var r = await Continue(dir, board);
+            Check(r.Status == ProjectStatus.NeedsAttention && r.Message!.Contains("php artisan test") && change.Status == ChangeStatus.Fixing, "the fix breaks a test: the project is not Completed and the change stays open: " + r.Status + " " + r.Message);
+            var finals = Finals();
+            sandbox.Answer = _ => new SandboxRun(0, "ok", null, 5);
+            File.AppendAllText(Path.Combine(board.Workspace!, "task-1.txt"), "y");
+            var again = await Continue(dir, board);
+            Check(again.Status == ProjectStatus.Completed && change.Status == ChangeStatus.Verified && Finals() == finals, "verification passes: the change is Verified and the project Completed, with no further final review: " + again.Status + " " + again.Message);
+        }
+
+        Console.WriteLine("Autonomous repair (Phase 5)");
+        Fake.Priced = true;
+        int Devs(string task) { lock (calls) return calls.Count(c => c.Agent == "DevOne" && c.Task == task); }
+        int Reviews(string task) { lock (calls) return calls.Count(c => c.Agent == "Reviewer" && c.Task == task); }
+        void Repair(TaskBoard board, int rounds = 3, double credits = 1000, ApprovalMode mode = ApprovalMode.Autonomous)
+        {
+            board.Project.Approval = mode;
+            var status = board.Project.Status;
+            if (status == ProjectStatus.Running) board.Project.Status = ProjectStatus.Stopped;      // the person saves it while the project is not running
+            if (board.SetRepair(new RepairPolicy { Enabled = true, MaxRounds = rounds, MaxCredits = credits }) is { } no) throw new Exception(no);
+            board.Project.Status = status;
+        }
+        {
+            var finals = 0;
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : Fixed("IS1"));
+            Repair(board);
+            var r = await Run(dir);
+            var change = board.Project.Changes.SingleOrDefault();
+            Check(r.Status == ProjectStatus.Completed && board.Count == 2 && Devs("task-2") == 1 && Reviews("task-2") == 1 && Finals() == 2, $"a rejected review is repaired, reviewed, verified and reviewed again with nobody's help: {r.Status} {r.Message}");
+            Check(change is { Status: ChangeStatus.Verified } && change.ApprovedBy!.Contains("Autonomous repair") && board.Get("task-2")!.Title.StartsWith("Repair 1"), "as one change approved by the app");
+            Check(board.Project.Issues is [{ Status: IssueStatus.Resolved, Attempts: 1 }] && board.Project.RepairState!.Rounds.Count == 1 && board.Project.RepairState.Rounds[0].Resolved.SequenceEqual(["IS1"]), "the issue is resolved in one round");
+        }
+        {
+            var (dir, board, folder, sandbox) = await Setup();
+            sandbox.Answer = c => c.Contains("test") && !File.Exists(Path.Combine(folder, "task-2.txt")) ? new SandboxRun(1, "Tests: 1 failed", null, 5) : new SandboxRun(0, "ok", null, 5);
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && Devs("task-2") == 1 && Finals() == 1, $"a failing test is repaired before any final review is paid for: {r.Status} {r.Message}");
+            Check(board.Project.Issues is [{ Source: Issue.Verification, Status: IssueStatus.Resolved }], "and its issue is resolved by the passing command");
+        }
+        {
+            var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "the stock goes stale", "defect")));
+            Repair(board, rounds: 1);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Count == 2 && Finals() == 2 && board.Project.RepairState!.Reason == "RoundLimit", $"never more rounds than authorized: {r.Message}");
+            var again = await Continue(dir, board);
+            Check(again.Status == ProjectStatus.NeedsAttention && board.Count == 2 && Finals() == 2, "Continue does not start another round or review by itself: " + again.Message);
+        }
+        {
+            var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "the stock goes stale", "defect")));
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.RepairState!.Reason == "NoProgress" && board.Project.RepairState.Rounds.Count == 2 && r.Message!.Contains("IS1"), $"the same issue after two attempts stops it and names it: {r.Message}");
+        }
+        {
+            var finals = 0;
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : Fixed("IS1"));
+            Repair(board, credits: 1);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.RepairState!.Reason == "Budget" && Devs("task-2") == 1 && Reviews("task-2") == 0, $"the credit limit stops before the next agent run: {r.Message}");
+            var reloaded = TaskBoard.Parse(board.ToJson(), "flow", board.Workspace);
+            Check(reloaded.Project.RepairState is { Reason: "Budget", Rounds: [{ Open: true, Issues: ["IS1"] }] } && reloaded.Project.Changes.Single().Issues.SequenceEqual(["IS1"]), "the open round survives a restart of the app");
+            Repair(board, credits: 1000);
+            var after = await Continue(dir, board);
+            Check(after.Status == ProjectStatus.Completed && Devs("task-2") == 1 && Reviews("task-2") == 1, $"a new authorization goes on where it stopped, repeating no agent run: {after.Status} {after.Message}");
+        }
+        {
+            var finals = 0;
+            var second = JsonSerializer.Serialize(new { approved = false, feedback = "", problems = new[] { new { requirement = "R1", problem = "should guests order?", category = "decision" } },
+                resolved = new[] { new { issue = "IS1", evidence = "The code was read: the row is locked before the stock is used.", files = new[] { "task-1.txt" } } } });
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect"), ("R1", "should guests order?", "decision")) : second);
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Count == 2 && board.Project.RepairState!.Reason == "Decision" && r.Message!.Contains("guests"), $"the defect is fixed by itself; the business decision waits for the person: {r.Message}");
+        }
+        {
+            var finals = 0;
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : Fixed("IS1"));
+            Repair(board, mode: ApprovalMode.Supervised);
+            var r = await Run(dir);
+            var change = board.Project.Changes.Single();
+            Check(r.Status == ProjectStatus.NeedsAttention && change.Status == ChangeStatus.Planned && Devs("task-2") == 0 && r.Message!.Contains(change.Id), $"Supervised: the repair is only proposed: {r.Message}");
+            ChangeFlow.Approve(board, null, null, change.Id, "you");
+            var done = await Continue(dir, board);
+            Check(done.Status == ProjectStatus.Completed && Devs("task-2") == 1, $"once approved it runs to the end: {done.Status} {done.Message}");
+        }
+        {
+            var (dir, board, _, sandbox) = await Setup();
+            var runs = 0;
+            sandbox.Answer = _ => ++runs == 1 ? new SandboxRun(null, "", "timed out after 600 s", 5) : new SandboxRun(0, "ok", null, 5);
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.Completed && board.Count == 1, $"an environment failure is retried once by itself: {r.Status} {r.Message}");
+        }
+        {
+            var finals = 0; var browserRuns = 0;
+            var driver = new FakeBrowser(_ => ++browserRuns == 1 ? new(BrowserOutcome.Passed, [new ViewportResult(1440, [], 2, 2)], [], null, null, 7)
+                : new(BrowserOutcome.Failed, [new ViewportResult(1440, [new BrowserFinding("overflow", "The page is wider than the viewport")], 2, 2)], [], null, null, 7));
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : FinalJson(true), driver: driver);
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.RepairState!.Reason == "NoProgress" && r.Message!.Contains("browser task-1/task-1.json") && board.Project.RepairState.Rounds.Count <= 3,
+                $"a browser check that only fails later gets the guarded rounds and ends with a question naming it: {r.Status} {r.Message}");
+        }
+        {
+            var finals = 0;
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : FinalJson(true));
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.Issues is [{ Status: IssueStatus.FixedUnverified }] && board.Project.RepairState is { Reason: "Evidence", Rounds.Count: 1 } && Finals() == 2,
+                $"a repair the next review says nothing about stays unconfirmed: no further round, the person is told evidence is missing: {r.Status} {board.Project.RepairState?.Reason} {r.Message}");
+        }
+        Fake.Priced = false;
+
+        Console.WriteLine("Recovery of a project of the previous version (Phase 7)");
+        {
+            async Task<(ProjectDirector Dir, TaskBoard Board, FakeSandbox Sandbox, ExecutionRecord Record, string Folder)> OldProject()
+            {
+                var (dir, board, folder, sandbox) = await Setup(final: _ => Found(("R1", "the stock goes stale", "defect")), commands: "");
+                var recorder = new ExecutionRecorder("flow", "Build the shop");
+                await dir.RunAsync(new StepCallbacks(), recorder, new AgentSessions(), null, CancellationToken.None);
+                board.Project.Issues = [];                      // the previous version kept no registry
+                board.SetVerifyCommands(Commands);
+                Repair(board);
+                return (dir, board, sandbox, recorder.Finish(), folder);
+            }
+            {
+                var storeNo = folderNo + 1;                     // Setup numbers its checkpoint store first
+                var (dir, board, sandbox, record, _) = await OldProject();
+                var agentRuns = calls.Count;
+                var results = string.Join("|", board.Tasks.Select(t => $"{t.Id}:{t.State}:{t.Result}:{t.CompletedAt:O}"));
+                var (error, summary) = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(error is null && calls.Count == agentRuns && sandbox.Ran.Count == 2, $"recovery runs the verification commands and no agent: {error} {summary}");
+                Check(board.Project.Status == ProjectStatus.Stopped && board.Project.Issues is [{ Status: IssueStatus.Open }] && results == string.Join("|", board.Tasks.Select(t => $"{t.Id}:{t.State}:{t.Result}:{t.CompletedAt:O}")), "the project stops with its open finding in the registry, and no completed work is touched");
+                var again = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(again.Error!.Contains("already"), "a second recovery changes nothing: " + again.Error);
+                var cp = new CheckpointStore(Path.Combine(temp, "cpv" + storeNo)).List("flow", board.Workspace!).Last();
+                Check(cp.Summary.Contains("recovery"), "a checkpoint was taken before it: " + cp.Summary);
+                var restored = await dir.RestoreCheckpointAsync(cp.Id, cp.Id, true, CancellationToken.None);
+                Check(restored.Ok && board.Project.Issues.Count == 0, "restoring it undoes the recovery: " + restored.Message);
+            }
+            Fake.Priced = true;
+            {
+                var (dir, board, sandbox, record, _) = await OldProject();
+                await dir.RecoverAsync(record, CancellationToken.None);
+                var from = calls.Count;
+                var r = await Continue(dir, board);
+                Check(board.Project.Changes.Any(c => c.Issues.Count > 0) && Devs("task-2") == 1 && calls[from].Agent == "DevOne", $"the code is what the last review saw: Continue repairs at once, no review is paid first: {calls[from].Agent} {r.Status} {r.Message}");
+            }
+            {
+                var (dir, board, sandbox, record, folder) = await OldProject();
+                File.WriteAllText(Path.Combine(folder, "edited.txt"), "changed by hand after the review");
+                await dir.RecoverAsync(record, CancellationToken.None);
+                var from = calls.Count;
+                var r = await Continue(dir, board);
+                Check(calls[from].Agent == "Reviewer", $"the code changed since the last review: it is reviewed again first: {calls[from].Agent} {r.Status} {r.Message}");
+            }
+            {
+                var devRuns = 0;
+                var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "the stock goes stale", "defect")), dev: p => ++devRuns == 1 ? Done(p) : throw new InvalidOperationException("the agent process ended"));
+                Repair(board);
+                var r = await Run(dir);
+                Check(r.Status == ProjectStatus.NeedsAttention && board.Project.RepairState is { Reason: "Infrastructure" } state && state.Text!.Contains("the agent process ended") && state.Text.Contains("Pending") && devRuns == 2,
+                    $"an agent run that fails during a repair is an infrastructure problem for the person, and is not repeated by itself: {r.Status} {r.Message}");
+            }
+            Fake.Priced = false;
+            {
+                // an earlier review found something that a reviewed change about the same requirement worked on afterwards
+                Fake.Priced = true;
+                var verdict = "";
+                var (dir, board, folder, sandbox) = await Setup(final: _ => verdict.Length > 0 ? verdict : Found(("R1", "the stock goes stale", "defect")), commands: "");
+                var recorder = new ExecutionRecorder("flow", "Build the shop");
+                await dir.RunAsync(new StepCallbacks(), recorder, new AgentSessions(), null, CancellationToken.None);
+                var record = recorder.Finish();
+                var done = board.Get("task-1")!.CompletedAt!.Value;
+                record.Steps.Insert(0, new StepRecord { TaskPhase = "final-review", Status = "Completed", StartedAt = done.AddMinutes(-5), Output = Found(("R1", "prices are rounded twice", "defect")) });
+                ChangeFlow.Add(board, new Change { Kind = ChangeKind.Bug, Status = ChangeStatus.Verified, Text = "round once", Requirements = ["R1"], Corrective = ["task-1"], Settled = true });
+                board.Project.Issues = [];
+                board.SetVerifyCommands(Commands);
+                Repair(board);
+                var (error, summary) = await dir.RecoverAsync(record, CancellationToken.None);
+                var earlier = board.Project.Issues.FirstOrDefault(i => i.Problem.Contains("rounded twice"));
+                Check(error is null && earlier is { Status: IssueStatus.FixedUnverified } && earlier.ChangeIds.Count == 1 && summary!.Contains("final review") && !summary.Contains("resolved by verification"),
+                    $"a change that covered it and passing commands are not evidence for that finding: it waits for the review: {error} {earlier?.Status} {summary}");
+                verdict = Found(("R1", "the stock goes stale", "defect"));
+                var from = calls.Count;
+                await Continue(dir, board);
+                Check(calls[from].Agent == "Reviewer" && calls[from].Prompt.Contains("prices are rounded twice") && board.Project.Issues.First(i => i.Problem.Contains("rounded twice")).Blocks,
+                    $"so Continue has it reviewed first, with the finding spelled out, and silence leaves it open: {calls[from].Agent}");
+                verdict = JsonSerializer.Serialize(new { approved = false, feedback = "", problems = new[] { new { requirement = "R1", problem = "the stock goes stale" } },
+                    resolved = new[] { new { issue = earlier!.Id, evidence = "The code was read: the total is rounded once, at the end.", files = new[] { "task-1.txt" } } } });
+                File.AppendAllText(Path.Combine(folder, "task-1.txt"), "more");
+                board.RepeatFinalReview();
+                var last = await Continue(dir, board);
+                Check(board.Project.Issues.First(i => i.Id == earlier.Id).Status == IssueStatus.Resolved, $"an evidence-backed assessment closes it: {last.Status} {last.Message} | {board.Project.Issues.First(i => i.Id == earlier.Id).Status} reviews {Finals()}");
+                Fake.Priced = false;
+            }
+            {
+                var (dir, board, sandbox, record, _) = await OldProject();
+                sandbox.Answer = _ => new SandboxRun(null, "", "outgoing connections are not blocked by Codex's sandbox", 5) { Refused = true };
+                var status = board.Project.Status;
+                var (error, summary) = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(error is not null && error.Contains("Nothing was changed") && error.Contains("not blocked") && summary is null && board.Project.Issues.Count == 0 && board.Project.Status == status && sandbox.Ran.Count == 1,
+                    $"a sandbox that cannot block the network: the recovery runs nothing further and changes nothing: {error}");
+            }
+            {
+                var (dir, board, sandbox, record, _) = await OldProject();
+                sandbox.Answer = _ => new SandboxRun(1, "Tests: 1 failed", null, 5);
+                var (error, summary) = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(error is null && summary!.Contains("fail") && board.Project.Issues.Count(i => i.Blocks) >= 2, $"a failing verification is recorded and nothing is closed: {error} {summary}");
+            }
+            {
+                var (dir, board, sandbox, record, _) = await OldProject();
+                sandbox.Answer = _ => new SandboxRun(null, "", "timed out after 600 s", 5);
+                var status = board.Project.Status;
+                var (error, summary) = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(error is not null && error.Contains("Nothing was changed") && error.Contains("timed out") && summary is null && board.Project.Issues.Count == 0 && board.Project.Status == status,
+                    $"verification that cannot run changes nothing: {error} {summary}");
+                sandbox.Answer = _ => new SandboxRun(0, "ok", null, 5);
+                var again = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(again.Error is null && board.Project.Issues.Count == 1, "and the recovery can be done once the environment works: " + again.Error);
+            }
+        }
+        site.Stop();
+    }
+
 }
 finally
 {
@@ -1438,6 +1827,7 @@ sealed class Fake(string name, Func<string, string, string> work, List<Call> cal
     // Agent contracts: Strict = return the answer exactly (contract tests); otherwise it is made to fit the run's schema like a cooperative model
     // (tests/unit/Shared/StructuredOutput.cs). Ran = the commands this run reports executing (observed evidence: command, exit code).
     public bool Strict { get; init; }
+    public static bool Priced;       // report a priced model and usage, like a real run (the repair's credit limit needs a cost)
     public Func<string, IEnumerable<(string Command, int Exit)>>? Ran { get; init; }
     private void Report(string prompt, Action<ActivityEvent>? onActivity)
     {
@@ -1462,6 +1852,7 @@ sealed class Fake(string name, Func<string, string, string> work, List<Call> cal
             await Task.Delay(20, ct);
             var answer = work(workspace ?? "", prompt);
             Report(prompt, onActivity);
+            if (Priced) { onModel?.Invoke(new ModelInfo("gpt-6.2-sol", "medium", "standard")); onUsage?.Invoke(new TokenUsage(100_000, 0, 10_000)); }
             return StructuredOutput.Fit(OutputSchema, answer, prompt, Strict);
         }
         finally { leave(); }
@@ -1481,6 +1872,15 @@ sealed class PmFake(Func<string, string> answer, List<Call> calls) : Agent("Proj
         await Task.Delay(20, ct);
         return StructuredOutput.Fit(OutputSchema, answer(prompt), prompt, Strict);
     }
+}
+
+sealed class FakeSandbox : ICommandSandbox
+{
+    public List<string> Ran { get; } = [];
+    public string? Probe { get; set; }
+    public Func<string, SandboxRun> Answer { get; set; } = _ => new SandboxRun(0, "ok", null, 5);
+    public Task<string?> ProbeAsync(string workspace, CancellationToken ct) => Task.FromResult(Probe);
+    public Task<SandboxRun> RunAsync(string command, string workspace, TimeSpan timeout, CancellationToken ct) { Ran.Add(command); return Task.FromResult(Answer(command)); }
 }
 
 sealed class FakeBrowser(Func<int, BrowserRunResult> run) : IBrowserDriver

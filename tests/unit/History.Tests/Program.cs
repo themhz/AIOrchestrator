@@ -166,5 +166,13 @@ File.WriteAllText(Path.Combine(Path.GetDirectoryName(file)!, "ws-damaged.json"),
 Check(TaskStore.FindByExecution("wf", record.Id) is not null && File.ReadAllText(file) == before, "a damaged neighbour is ignored and nothing is written");
 
 try { Directory.Delete(temp, true); } catch (IOException) { }
+Console.WriteLine("a final review finding shows its own title");
+{
+    var titled = Project();
+    titled.Steps = [S(0, "final-review", "Rev", decision: "final review: problems found", output: """{"approved":false,"feedback":"","problems":[{"requirement":"R1","problem":"the cart forgets","title":"Cart forgets items"}]}""")];
+    var finding = HistoryView.Build(titled).LatestFinalReview!.Findings.Single();
+    Check(finding is { Ref: "R1", Title: "Cart forgets items", Problem: "the cart forgets" }, "the finding's title is shown, with its requirement id: " + finding.Title);
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASSED" : $"{failures} FAILED");
 return failures == 0 ? 0 : 1;

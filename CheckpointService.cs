@@ -17,8 +17,21 @@ public sealed partial class CheckpointService(CheckpointStore store, TaskBoard b
     private FileSnapshots Snapshots() => new(workspace, store.SnapshotsFolder(Workflow, Key), store.FolderOf(Workflow), board.Project.CheckpointExcludes);
 
     // Takes one checkpoint for a task that was just approved (integrationCommit: the merge commit of a Parallel run). Returns why not, or null.
-    public Task<string?> TakeAsync(TaskItem task, string? integrationCommit, CancellationToken ct) =>
-        CaptureAsync(task.Id, $"{task.Id}: {task.Title}", integrationCommit, null, ct);
+    public async Task<string?> TakeAsync(TaskItem task, string? integrationCommit, CancellationToken ct)
+    {
+        // what the task really changed: the difference from the previous checkpoint, looked at before this one is taken
+        if (!board.UseWorktrees)
+            try
+            {
+                if (List().Count > 0 && await ChangesSinceLastAsync(ct) is (null, var all, _))
+                    task.ActualFiles = [.. all.Select(f => f.Path).Where(f => f.Length <= 260).Take(200)];
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or OperationCanceledException) { }   // (then not known)
+        return await CaptureAsync(task.Id, $"{task.Id}: {task.Title}", integrationCommit, null, ct);
+    }
+
+    // The state as it is now, belonging to no task (taken before an operation the person may want to undo). Returns why not, or null.
+    public Task<string?> TakeNowAsync(string summary, CancellationToken ct) => CaptureAsync("", summary, null, null, ct);
 
     private static readonly System.Text.RegularExpressions.Regex SnapshotRef = new(@"^S\d{1,6}$");
     private static bool IsSnapshot(Checkpoint c) => SnapshotRef.IsMatch(c.Ref);

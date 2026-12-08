@@ -24,7 +24,7 @@ public static class CheckpointPolicy
     public static readonly IReadOnlyList<string> DefaultFolders =
     [
         ".git", "node_modules", "bin", "obj", "dist", "build", "out", "target", ".venv", "venv", "__pycache__", ".next", ".cache", ".vs", ".idea",
-        ".aws", ".ssh", ".gnupg", "temp", "tmp", ".tmp",
+        ".aws", ".ssh", ".gnupg", "temp", "tmp", ".tmp", ".aio-tmp",
     ];
 
     private static readonly Dictionary<string, Regex> Compiled = new(StringComparer.Ordinal);

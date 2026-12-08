@@ -1,0 +1,119 @@
+using System.Globalization;
+
+namespace AIOrchestrator.Components.Pages;
+
+// Verification the Orchestrator runs itself (Verification.cs): the person sees the commands the plan proposes, edits them and saves them. Saving is the
+// authorization: an unsaved proposal is never run.
+public partial class Home
+{
+    private string vfText = "";
+    private string? vfNotice, vfError;
+    private TaskBoard? vfFor;
+    // automatic repair (Repair.cs): the form proposes the limits; nothing is authorized until it is saved
+    private bool rpOn;
+    private string rpRounds = "", rpCredits = "", rpContext = "";
+    private string? rpNotice, rpError;
+    // recovery of a project that stopped before there was an issue registry (RepairRecovery.cs): a preview that reads only, then the person confirms
+    private RecoveryPreview? rcPreview;
+    private ExecutionRecord? rcRecord;
+    private string? rcNotice, rcError;
+
+    private bool RecoveryOffered => board is { Project: { Status: not (ProjectStatus.Idle or ProjectStatus.Running or ProjectStatus.Completed), Issues.Count: 0, FinalFeedback: not null } } && ProjectExecutionId is not null;
+
+    private void PreviewRecovery()
+    {
+        (rcPreview, rcRecord, rcNotice, rcError) = (null, null, null, null);
+        if (ProjectSettingsLocked || board is null || ProjectExecutionId is not { } id) return;
+        try { rcRecord = ExecutionStore.Load(id); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException) { rcError = "The project's execution history could not be read: " + ex.Message; return; }
+        rcPreview = RepairRecovery.Preview(board, rcRecord);
+    }
+
+    // after a setting the preview depends on was saved
+    private void RefreshRecovery() { if (board is not null && rcRecord is not null) rcPreview = RepairRecovery.Preview(board, rcRecord); }
+
+    private async Task RecoverAsync()
+    {
+        if (ProjectSettingsLocked || board is null || wfName is null || workspace is null || rcRecord is null) return;
+        var key = RunKey;
+        if (!BeginRestore(key)) { rcError = "An agent run of this workflow is in progress (it may be shown in another window): wait for it to finish."; return; }
+        (projBusy, rcError) = (true, null);
+        string? error = null, done = null;
+        try { (error, done) = await NewDirector().RecoverAsync(rcRecord, CancellationToken.None); }
+        catch (Exception ex) { error = "The recovery failed: " + ex.Message; LoadBoard(); EnsureVerifyForm(); }
+        finally { projBusy = false; EndRestore(key); }
+        (rcError, rcNotice) = (error, done);
+        if (error is null) (rcPreview, rcRecord) = (null, null);
+        LoadProjectMemory(); LoadEvidence();
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private void EnsureVerifyForm()
+    {
+        if (board is null || ReferenceEquals(vfFor, board)) return;
+        vfText = board.Project.VerifyCommands.Count > 0 ? VerifyCommands.Text(board.Project.VerifyCommands) : VerifyCommands.Suggest(board);
+        (vfFor, vfNotice, vfError) = (board, null, null);
+        var p = board.Project;
+        rpOn = p.Repair is { Enabled: true };
+        rpRounds = (p.Repair?.MaxRounds ?? RepairPolicy.DefaultRounds).ToString(CultureInfo.InvariantCulture);
+        rpCredits = (p.Repair?.MaxCredits ?? RepairPolicy.ProposedCredits).ToString("0.##", CultureInfo.InvariantCulture);
+        rpContext = (p.ContextCeiling ?? RepairPolicy.ProposedContext).ToString(CultureInfo.InvariantCulture);
+        (rpNotice, rpError) = (null, null);
+        (rcPreview, rcRecord, rcNotice, rcError) = (null, null, null, null);
+    }
+
+    private void SaveRepair()
+    {
+        (rpNotice, rpError) = (null, null);
+        if (ProjectSettingsLocked || board is null) { rpError = "Settings cannot be changed while the project runs."; return; }
+        RepairPolicy? policy = null;
+        int? context = board.Project.ContextCeiling;
+        if (rpOn)
+        {
+            if (!int.TryParse(rpRounds.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var rounds)) { rpError = $"Repair rounds are 1 to {RepairPolicy.MaxRoundsLimit}."; return; }
+            if (!double.TryParse(rpCredits.Trim().Replace(',', '.'), NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var credits)) { rpError = "The additional repair budget is a number of estimated credits above 0."; return; }
+            context = null;
+            if (rpContext.Trim().Length > 0)
+            {
+                if (!int.TryParse(rpContext.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var tokens) || tokens < ContextBudget.MinTokens || tokens > ContextBudget.MaxTokens)
+                { rpError = $"The maximum context is {ContextBudget.MinTokens:N0} to {ContextBudget.MaxTokens:N0} estimated tokens (or empty: it does not grow)."; return; }
+                context = tokens;
+            }
+            policy = new RepairPolicy { Enabled = true, MaxRounds = rounds, MaxCredits = credits };
+        }
+        if (board.SetRepair(policy) is { } problem) { rpError = problem; return; }
+        board.SetContextCeiling(context);
+        if (!TrySaveBoard()) { rpError = projNotice; return; }
+        RefreshRecovery();
+        rpNotice = policy is null ? "Saved. The app repairs nothing by itself."
+            : string.Create(CultureInfo.InvariantCulture, $"Saved. You authorized up to {policy.MaxRounds} repair round(s) and {policy.MaxCredits:0.##} estimated credits, counted from now. Continue the project to use it.");
+    }
+
+    private void SaveVerification()
+    {
+        (vfNotice, vfError) = (null, null);
+        if (ProjectSettingsLocked || board is null) { vfError = "Settings cannot be changed while the project runs."; return; }
+        if (board.SetVerifyCommands(vfText) is { } problem) { vfError = problem; return; }
+        if (!TrySaveBoard()) { vfError = projNotice; return; }
+        vfText = VerifyCommands.Text(board.Project.VerifyCommands);
+        RefreshRecovery();
+        vfNotice = board.Project.VerifyCommands.Count > 0 ? "Saved. The app runs these before the final review." : "Saved. The app runs no command for this project.";
+    }
+
+    private void SuggestVerification()
+    {
+        if (board is null) return;
+        var suggested = VerifyCommands.Suggest(board);
+        (vfNotice, vfError) = suggested.Length > 0 ? ("A proposal from the plan: check it, then save.", (string?)null) : (null, "The plan names no build or test command: write them here.");
+        if (suggested.Length > 0) vfText = suggested;
+    }
+
+    private void RepeatFinalReview()
+    {
+        (vfNotice, vfError) = (null, null);
+        if (board is null) return;
+        if (board.RepeatFinalReview() is { } problem) { vfError = problem; return; }
+        if (!TrySaveBoard()) { vfError = projNotice; return; }
+        vfNotice = "The next run of the project asks the Reviewer again.";
+    }
+}

@@ -460,7 +460,9 @@ What that does NOT cover:
   become a way out. The app cannot close this: it is how Codex's Windows sandbox behaves.
 - **External internet access was blocked in the tested configuration** (a request to `https://example.com` failed in read-only and in workspace-write
   mode). This is what Codex's command output showed for that configuration (version, `elevated` sandbox); it was not checked against an external
-  server of our own, nor with other Codex versions or the `unelevated` sandbox.
+  server of our own, nor with other Codex versions. With the `unelevated` Windows sandbox a direct connection **does** leave the computer (Codex 0.172
+  only points tools at a dead proxy): agents are not protected from the internet there. Use `elevated`. The verification commands the app runs itself
+  check this in every run and refuse to start when a connection is not rejected; name lookups through Windows' DNS service work even in `elevated`.
 - **Filesystem reads are not limited.** Codex's sandbox limits writing only: an agent can read whatever your Windows user can read, inside and outside
   the workspace, credential files included (the live test deliberately did not read any). Without internet or web search it cannot send them out
   itself, but it can put what it read into its answer (stored redacted, shown to you), into a call of a permitted MCP tool (MCP servers run outside

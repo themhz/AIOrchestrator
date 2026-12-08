@@ -91,16 +91,22 @@ public partial class Home
     }
 
     // The evidence is checked against the files now (it hashes them): when the project is opened and after a run or a restore, not at every save
+    private bool? projVerifiedNow;     // the app's verification holds for the code as it is now (see FinalVerification.StandsNow)
+
     private void LoadEvidence()
     {
+        projVerifiedNow = null;
         if (board is null || wfName is null || workspace is null) { (projEvidence, projBrowser) = ([], []); return; }
         try { projEvidence = new TestEvidence(CheckpointStore.Default.EvidencePath(wfName, board.Workspace), workspace, board.Project.CheckpointExcludes).Status(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projEvidence = []; }
         try { projBrowser = BrowserEvidenceNow()?.Status() ?? []; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projBrowser = []; }
+        if (running || board.Project.Status == ProjectStatus.Running) return;     // the files are changing: nothing is claimed verified meanwhile
+        try { projVerifiedNow = FinalVerification.StandsNow(board, new VerificationStore(CheckpointStore.Default.VerificationPath(wfName, board.Workspace)), workspace, projBrowser); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { projVerifiedNow = false; }
     }
 
-    private bool ProjectSettingsLocked => running || board is null || board.Project.Status == ProjectStatus.Running;
+    private bool ProjectSettingsLocked => running || projBusy || board is null || board.Project.Status == ProjectStatus.Running;   // (busy: a restore, a recovery, an integration)
 
     private static int? ParseCount(string? text) => string.IsNullOrWhiteSpace(text) ? null : int.TryParse(text.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : -1;
 
@@ -219,6 +225,16 @@ public partial class Home
         if (board.SetContextTokens(tokens) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
         if (TrySaveBoard())
             (projNotice, projNoticeIsError) = (tokens is { } t ? $"Context budget: {t:N0} estimated tokens." : $"Context budget: the {board.Project.Profile} profile's own ({ContextBudget.For(board.Project.Profile).Tokens:N0} estimated tokens).", false);
+    }
+
+    // the most the budget may grow to for one task (empty: it does not grow)
+    private void SetContextCeiling(ChangeEventArgs e)
+    {
+        if (running || board is null || board.Project.Status == ProjectStatus.Running) return;
+        var text = e.Value?.ToString()?.Trim();
+        int? tokens = string.IsNullOrEmpty(text) ? null : int.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : -1;
+        if (board.SetContextCeiling(tokens) is { } error) { (projNotice, projNoticeIsError) = (error, true); return; }
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = (tokens is { } t ? $"The context budget may grow up to {t:N0} estimated tokens for a task that needs it." : "The context budget does not grow.", false);
     }
 
     private static string ProfileText(ExecutionProfile p) => p switch

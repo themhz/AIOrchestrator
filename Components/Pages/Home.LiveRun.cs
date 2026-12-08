@@ -76,7 +76,7 @@ public partial class Home : IDisposable
         LiveRun? existing;
         lock (liveGate)
         {
-            if (restoring.Contains(key)) { existing = null; wfMessage = "A checkpoint restore is in progress: wait for it to finish, then start again."; wfMessageIsError = true; return null; }
+            if (restoring.Contains(key)) { existing = null; wfMessage = "A checkpoint restore or a recovery is in progress: wait for it to finish, then start again."; wfMessageIsError = true; return null; }
             existing = liveRuns.GetValueOrDefault(key);
             if (existing is null)
             {

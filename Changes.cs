@@ -60,6 +60,7 @@ public sealed class Change
     public List<string> ReVerified { get; set; } = [];
     public List<string> NotReVerified { get; set; } = [];
     public bool WorkRan { get; set; }                                      // (Cancelled) some of its work had started: what it may have left in the files is never assumed away
+    public List<string> Issues { get; set; } = [];                         // an autonomous repair: the registry issues it works on (see Repair.cs)
 }
 
 // What the person named and what the text names exactly. Hints are comma, semicolon or line separated: R3, C2, task-4, a file path, or a component's name.
@@ -124,8 +125,8 @@ public static class ImpactAnalysis
     private static readonly Regex ReqRef = new(@"\bR[1-9]\d{0,5}\b", RegexOptions.CultureInvariant), CompRef = new(@"\bC[1-9]\d{0,5}\b", RegexOptions.CultureInvariant),
         TaskRef = new(@"\btask-[1-9]\d{0,5}\b", RegexOptions.CultureInvariant), PathLike = new(@"[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8}\b", RegexOptions.CultureInvariant);
 
-    // The files a task owns: the plan's and the Developer's reported ones.
-    public static IReadOnlyList<string> FilesOf(TaskItem t) => [.. t.Files.Concat(t.Report?.FilesChanged ?? []).Select(ChangeHints.NormalizePath).Distinct(StringComparer.OrdinalIgnoreCase)];
+    // The files a task owns: the plan's, the Developer's reported ones and the ones the app saw it change.
+    public static IReadOnlyList<string> FilesOf(TaskItem t) => [.. t.Files.Concat(t.Report?.FilesChanged ?? []).Concat(t.ActualFiles ?? []).Select(ChangeHints.NormalizePath).Distinct(StringComparer.OrdinalIgnoreCase)];
 
     public static Impact Compute(TaskBoard board, ProjectMemory? memory, TestEvidence? evidence, string text, IEnumerable<string> hints, string? requirementId)
     {
@@ -158,9 +159,19 @@ public static class ImpactAnalysis
         foreach (Match m in TaskRef.Matches(text)) if (board.Get(m.Value) is not null) taskIds.Add(m.Value);
         foreach (Match m in PathLike.Matches(text)) if (knownFiles.Contains(ChangeHints.NormalizePath(m.Value))) files.Add(ChangeHints.NormalizePath(m.Value));
 
-        bool Touches(TaskItem t) => taskIds.Contains(t.Id) || t.Requirements.Any(reqs.Contains) || t.Components.Any(comps.Contains) || filesByTask[t.Id].Any(files.Contains);
+        // A requirement, component or file that very many tasks hold says nothing about which one is wrong: on its own it never re-opens a task. Counted over the
+        // plan's own tasks: the corrective work of earlier reports does not make what it fixed "shared".
+        var fixes = board.Project.Changes.SelectMany(c => c.Corrective.Concat(c.Rechecks.Select(x => x.Split('=').Last()))).ToHashSet();
+        var planned = tasks.Where(t => !fixes.Contains(t.Id)).ToList();
+        var breadth = Math.Max(3, planned.Count(t => t.State == TaskState.Completed) / 4);
+        var broadReqs = reqs.Where(r => planned.Count(t => t.Requirements.Contains(r)) > breadth).ToHashSet();
+        var broadComps = comps.Where(c => planned.Count(t => t.Components.Contains(c)) > breadth).ToHashSet();
+        var broadFiles = files.Where(f => planned.Count(t => filesByTask[t.Id].Contains(f, StringComparer.OrdinalIgnoreCase)) > breadth).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        bool Touches(TaskItem t) => taskIds.Contains(t.Id) || t.Requirements.Any(r => reqs.Contains(r) && !broadReqs.Contains(r))
+            || t.Components.Any(c => comps.Contains(c) && !broadComps.Contains(c)) || filesByTask[t.Id].Any(f => files.Contains(f) && !broadFiles.Contains(f));
+        bool Loosely(TaskItem t) => !Touches(t) && (t.Requirements.Any(broadReqs.Contains) || t.Components.Any(broadComps.Contains) || filesByTask[t.Id].Any(broadFiles.Contains));
         var direct = tasks.Where(t => t.State == TaskState.Completed && Touches(t)).Select(t => t.Id).ToList();
-        var open = tasks.Where(t => t.State != TaskState.Completed && Touches(t)).Select(t => t.Id).ToList();
+        var open = tasks.Where(t => t.State != TaskState.Completed && (Touches(t) || Loosely(t))).Select(t => t.Id).ToList();
 
         // the tasks that depend (also through other tasks) on a touched task: At risk until the fix shows what it really changed
         var atRisk = new List<string>();
@@ -171,11 +182,15 @@ public static class ImpactAnalysis
             var id = frontier.Dequeue();
             foreach (var t in tasks.Where(t => t.State == TaskState.Completed && t.Dependencies.Contains(id) && seen.Add(t.Id))) { atRisk.Add(t.Id); frontier.Enqueue(t.Id); }
         }
+        // the holders of a broad requirement are only at risk: their memory and evidence stay until the fix shows what it changed
+        if (direct.Count > 0) atRisk.AddRange(tasks.Where(t => t.State == TaskState.Completed && Loosely(t) && seen.Add(t.Id)).Select(t => t.Id));
         var entries = memory is null ? [] : direct.Select(id => memory.CompletionOf(board.Get(id)!)).Where(e => e is { Status: not MemoryStatus.Outdated }).Select(e => e!.Id).ToList();
         var records = evidence is null ? [] : evidence.Load().Where(r => direct.Contains(r.TaskId) && r.InvalidatedBy is null).Select(r => r.Id).ToList();
 
         string? unreliable = null;
         if (unknown.Count > 0) unreliable = "Not found in the project: " + string.Join("; ", unknown) + ".";
+        else if (direct.Count + open.Count == 0 && broadReqs.Count + broadComps.Count + broadFiles.Count > 0)
+            unreliable = $"{string.Join(", ", broadReqs.Concat(broadComps).Concat(broadFiles))} is shared by too many tasks to tell which one the report concerns: also name a file, component or task, so that the impact can be worked out reliably.";
         else if (direct.Count + open.Count == 0) unreliable = reqs.Count + comps.Count + taskIds.Count + files.Count == 0
             ? "The report names no requirement, component, task or file that exists in the project, so the impact cannot be worked out reliably."
             : "Nothing in the project's tasks builds what the report names, so the impact cannot be worked out reliably.";
@@ -235,7 +250,8 @@ public static class CorrectiveTasks
             $"\nAffected completed work: {affected}. Change only what the report concerns and keep everything else as it is. Run the required tests of the affected tasks.",
             "High", criteria, [], agent, "Normal")
         {
-            Requirements = [.. direct.SelectMany(t => t.Requirements).Concat(c.RequirementId is null ? [] : [c.RequirementId]).Distinct().Take(Contracts.MaxList)],
+            // the requirements the report names; only a report that names none carries those of the affected work
+            Requirements = [.. (c.Requirements.Count > 0 || c.RequirementId is not null ? c.Requirements : direct.SelectMany(t => t.Requirements)).Concat(c.RequirementId is null ? [] : [c.RequirementId]).Distinct().Take(Contracts.MaxList)],
             Components = [.. direct.SelectMany(t => t.Components).Distinct().Take(Contracts.MaxList)],
             Files = [.. direct.SelectMany(ImpactAnalysis.FilesOf).Distinct(StringComparer.OrdinalIgnoreCase).Take(Contracts.MaxTaskList)],
             Tests = tests.Select(x => x.Text).ToList(),
@@ -312,6 +328,7 @@ public static class ChangeFlow
     public static bool Valid(Change c)
     {
         if (c is null || c.Id is null || !Regex.IsMatch(c.Id, @"\ACH[1-9]\d{0,5}\z") || !Enum.IsDefined(c.Kind) || !Enum.IsDefined(c.Status)) return false;
+        c.Issues ??= [];
         (c.Text, c.Hints, c.Requirements, c.Components, c.Files, c.Direct, c.Open, c.AtRisk, c.Entries, c.Evidence, c.Corrective, c.Rechecks, c.Owners, c.Observed, c.Areas, c.ReVerified, c.NotReVerified) =
             (c.Text ?? "", c.Hints ?? [], c.Requirements ?? [], c.Components ?? [], c.Files ?? [], c.Direct ?? [], c.Open ?? [], c.AtRisk ?? [], c.Entries ?? [], c.Evidence ?? [], c.Corrective ?? [], c.Rechecks ?? [], c.Owners ?? [], c.Observed ?? [], c.Areas ?? [], c.ReVerified ?? [], c.NotReVerified ?? []);
         static bool Strings(List<string> l, int max, int length) => l.Count <= max && l.All(x => x is not null && x.Length <= length);
@@ -320,7 +337,7 @@ public static class ChangeFlow
             && (c.RequirementText?.Length ?? 0) <= TaskBoard.MaxInterventionText + 20 && Strings(c.Hints, ChangeHints.MaxHints + 5, 120) && Strings(c.Requirements, 50, 20) && Strings(c.Components, 50, 20) && Strings(c.Files, 50, 300)
             && Tasks(c.Direct) && Tasks(c.Open) && Tasks(c.Corrective) && Strings(c.Rechecks, 200, 40) && Strings(c.Owners, 200, 400) && Strings(c.Entries, 500, 40) && Strings(c.Evidence, 500, 40)
             && Strings(c.Observed, 50, 300) && Strings(c.Areas, 20, 320) && Tasks(c.ReVerified) && Tasks(c.NotReVerified) && c.Generation is >= 0 and <= 10
-            && c.AtRisk.Count <= 500 && c.AtRisk.All(r => r is not null && r.TaskId is not null && Regex.IsMatch(r.TaskId, @"\Atask-[1-9]\d{0,5}\z") && r.State is AtRiskTask.AtRisk or AtRiskTask.Recheck or AtRiskTask.Cleared && (r.Why ??= "").Length <= 500);
+            && Strings(c.Issues, 50, 12) && c.AtRisk.Count <= 500 && c.AtRisk.All(r => r is not null && r.TaskId is not null && Regex.IsMatch(r.TaskId, @"\Atask-[1-9]\d{0,5}\z") && r.State is AtRiskTask.AtRisk or AtRiskTask.Recheck or AtRiskTask.Cleared && (r.Why ??= "").Length <= 500);
     }
 
     // ---- the report: analysis, corrective tasks, and (Autonomous) approval ----
@@ -358,22 +375,27 @@ public static class ChangeFlow
         var hints = ChangeHints.Parse(request.Hints).Hints;
         var requirementText = ExecutionStore.Clean(request.RequirementText);
         if (Identical(board, Fingerprint(kind, text, hints, request.RequirementId, requirementText), null) is { } twin) return (null, DuplicateMessage(twin));
-        Change change;
+        var change = Add(board, new Change
+        {
+            Kind = kind, Text = text, Hints = hints,
+            RequirementId = request.RequirementId, RequirementText = requirementText, BasedOnRevision = request.BasedOnRevision, FinalReview = request.FinalReview,
+        });
+        Run(board, memory, evidence, change, firstTime: true);
+        return (change, null);
+    }
+
+    // Numbers and keeps a new change (the oldest closed ones make room).
+    public static Change Add(TaskBoard board, Change change)
+    {
         lock (board.Project.ExtrasGate)
         {
             var list = board.Project.ChangeList;
-            var next = list.Select(c => int.Parse(c.Id.AsSpan(2))).DefaultIfEmpty(0).Max() + 1;
-            change = new Change
-            {
-                Id = "CH" + next, Kind = kind, Text = text, Hints = hints,
-                RequirementId = request.RequirementId, RequirementText = requirementText, BasedOnRevision = request.BasedOnRevision, FinalReview = request.FinalReview,
-                ReportedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
-            };
+            change.Id = "CH" + (list.Select(c => int.Parse(c.Id.AsSpan(2))).DefaultIfEmpty(0).Max() + 1);
+            change.ReportedAt = change.UpdatedAt = DateTime.UtcNow;
             list.Add(change);
             while (list.Count > MaxChanges && list.FindIndex(c => c.Status is ChangeStatus.Verified or ChangeStatus.Dismissed or ChangeStatus.Feedback or ChangeStatus.Cancelled) is var old and >= 0) list.RemoveAt(old);
         }
-        Run(board, memory, evidence, change, firstTime: true);
-        return (change, null);
+        return change;
     }
 
     // The person added hints to a report that needed them: the analysis is made again.
@@ -585,7 +607,8 @@ public static class ChangeFlow
 
     // ---- after the corrective work: what the fix really changed, the re-checks, the verification ----
 
-    public static Established Establish(TaskBoard board)
+    // report: the app's own run of the authorized commands on the code as it is now (a re-check then runs tests, not agents).
+    public static Established Establish(TaskBoard board, VerificationReport? report = null)
     {
         var newTasks = false; string? person = null;
         foreach (var c in Fixing(board))
@@ -594,7 +617,8 @@ public static class ChangeFlow
             if (fix.Any(t => t.State != TaskState.Completed)) continue;
             if (!c.Established || c.Observed.Count == 0)   // (also when an earlier version marked it before the fix had run: observing again changes nothing that was decided)
             {
-                c.Observed = [.. fix.SelectMany(t => t.Report?.FilesChanged ?? []).Select(ChangeHints.NormalizePath).Where(f => Contracts.PathProblem(f) is null).Distinct(StringComparer.OrdinalIgnoreCase).Take(50)];
+                var seenByApp = fix.Count > 0 && fix.All(t => t.ActualFiles is not null);
+                c.Observed = [.. fix.SelectMany(t => t.ActualFiles ?? (IEnumerable<string>?)t.Report?.FilesChanged ?? []).Select(ChangeHints.NormalizePath).Where(f => Contracts.PathProblem(f) is null).Distinct(StringComparer.OrdinalIgnoreCase).Take(50)];
                 var areas = c.Observed.SelectMany(f => ChangeAreas.Of(f).Select(a => (a, f))).ToList();
                 c.Areas = [.. areas.Select(x => $"{x.a}: {x.f}").Take(20)];
                 var touchedComponents = board.Tasks.Where(t => t.State == TaskState.Completed && !fix.Contains(t) && ImpactAnalysis.FilesOf(t).Any(f => c.Observed.Contains(f, StringComparer.OrdinalIgnoreCase)))
@@ -610,6 +634,8 @@ public static class ChangeFlow
                         else if (areas.Count > 0) (r.State, r.Why) = (AtRiskTask.Recheck, $"the fix changed {areas[0].a.ToString().ToLowerInvariant()} file {areas[0].f}, which can reach it");
                         else (r.State, r.Why) = (AtRiskTask.Cleared, "the fix changed no file it owns and no interface, database, configuration or dependency file");
                     }
+                else if (seenByApp)
+                    foreach (var r in c.AtRisk.Where(r => r.State == AtRiskTask.AtRisk)) (r.State, r.Why) = (AtRiskTask.Cleared, "the app saw that the fix changed no file at all");
             }
             // re-checks that passed clear their task
             foreach (var r in c.AtRisk.Where(r => r.State == AtRiskTask.Recheck))
@@ -617,6 +643,17 @@ public static class ChangeFlow
                 var rc = c.Rechecks.Select(x => x.Split('=')).Where(p => p.Length == 2 && p[0] == r.TaskId).Select(p => board.Get(p[1])).FirstOrDefault();
                 if (rc is { State: TaskState.Completed } && Verifies(c, rc, board.Get(r.TaskId)!)) (r.State, r.Why) = (AtRiskTask.Cleared, $"re-checked by {rc.Id}: its required tests passed after the Reviewer's approval");
             }
+            // a dependent whose required tests are all authorized commands is re-checked by their results: no agent
+            var testsFail = new HashSet<string>();
+            if (report is not null)
+                foreach (var r in c.AtRisk.Where(r => r.State == AtRiskTask.Recheck && !c.Rechecks.Any(x => x.StartsWith(r.TaskId + "=", StringComparison.Ordinal))))
+                {
+                    if (board.Get(r.TaskId) is not { Tests.Count: > 0 } dependent) continue;
+                    var runs = dependent.Tests.Select(t => report.Records.FirstOrDefault(v => Contracts.MatchesTest(t.Text, v.Command))).ToList();
+                    if (runs.Any(v => v is null || v.Outcome == VerificationOutcome.Infrastructure)) continue;
+                    if (runs.All(v => v!.Outcome == VerificationOutcome.Passed)) (r.State, r.Why) = (AtRiskTask.Cleared, "its required tests passed, run by the Orchestrator on the fixed code");
+                    else { r.Why = "its required tests fail: " + runs.First(v => v!.Outcome == VerificationOutcome.Failed)!.Command; testsFail.Add(r.TaskId); }
+                }
             var unknown = c.AtRisk.Where(r => r.State == AtRiskTask.AtRisk).ToList();
             if (unknown.Count > 0)
             {
@@ -631,7 +668,7 @@ public static class ChangeFlow
                 c.Note = person;
                 continue;
             }
-            var wanted = c.AtRisk.Where(r => r.State == AtRiskTask.Recheck && !c.Rechecks.Any(x => x.StartsWith(r.TaskId + "=", StringComparison.Ordinal))).ToList();
+            var wanted = c.AtRisk.Where(r => r.State == AtRiskTask.Recheck && !testsFail.Contains(r.TaskId) && !c.Rechecks.Any(x => x.StartsWith(r.TaskId + "=", StringComparison.Ordinal))).ToList();
             if (wanted.Count == 0) continue;
             if (c.Generation >= MaxGenerations) { person = $"{c.Id}: {string.Join(", ", wanted.Select(r => r.TaskId))} still need a re-check after {MaxGenerations} rounds: decide what to do (Not affected, or dismiss and report again)."; c.Note = person; continue; }
             var agents = board.Project.DeveloperIds.ToHashSet();
@@ -662,7 +699,7 @@ public static class ChangeFlow
         return null;
     }
 
-    public static bool NeedsFinalReview(TaskBoard board) => board.Project.FinalFeedback is not null || Active(board).Any(c => c.FinalReview || c.Significant);
+    public static bool NeedsFinalReview(TaskBoard board) => board.Project.FinalFeedback is not null || board.Project.FinalOwed || Active(board).Any(c => c.FinalReview || c.Significant);
 
     // Is there work or verification that must come BEFORE a final review? An open task, a dependent that is not cleared, a touched task that cannot be verified again.
     // (Everything named here is something the Execution phase either does or asks the person about, so going back there never loops.)
@@ -683,23 +720,25 @@ public static class ChangeFlow
     private static int TestCount(TaskItem t) => t.Tests.Select(x => Regex.Replace(x.Text.Trim().ToLowerInvariant(), @"\s+", " ")).Distinct().Count();
 
     // Did the task (a corrective or re-check task) pass the Reviewer, and did ITS copy of EVERY required test of <owner> pass? (No test carried over, no claim.)
-    private static bool Verifies(Change c, TaskItem k, TaskItem ownerTask)
+    private static bool Verifies(Change c, TaskItem k, TaskItem ownerTask, VerificationReport? report = null)
     {
         if (!k.ReviewApproved) return false;
         var owner = ownerTask.Id;
         var carried = c.Owners.Select(o => o.Split('/', 2)).Where(p => p.Length == 2 && p[0] == k.Id).Select(p => p[1].Split('=', 2)).Where(p => p.Length == 2 && p[1].Split(',').Contains(owner)).Select(p => p[0]).ToList();
-        return TestCount(ownerTask) <= carried.Count && carried.All(t => k.TestResults.FirstOrDefault(r => r.Id == t) is { Reported: "passed" } r && (r.ObservedExit is null or 0));
+        // passed in the task's own run, or run by the Orchestrator itself on the code as it is now
+        bool ByApp(string test) => k.Tests.FirstOrDefault(x => x.Id == test) is { } copy && report?.Records.Any(v => v.Outcome == VerificationOutcome.Passed && Contracts.MatchesTest(copy.Text, v.Command)) == true;
+        return TestCount(ownerTask) <= carried.Count && carried.All(t => k.TestResults.FirstOrDefault(r => r.Id == t) is { Reported: "passed" } r && (r.ObservedExit is null or 0) || ByApp(t));
     }
 
     // For each touched task: Verified again (by the app) only when a corrective task passed the Reviewer AND carried over and passed EVERY required test of it. apply = write it to the memory.
-    private static (List<string> Done, List<string> Not) Assess(TaskBoard board, ProjectMemory? memory, Change c, bool apply)
+    private static (List<string> Done, List<string> Not) Assess(TaskBoard board, ProjectMemory? memory, Change c, bool apply, VerificationReport? report = null)
     {
         var fix = c.Corrective.Select(board.Get).Where(t => t is not null).Select(t => t!).ToList();
         var (done, not) = (new List<string>(), new List<string>());
         foreach (var id in c.Direct)
         {
             var d = board.Get(id)!;
-            var ok = fix.Any(k => Verifies(c, k, d)) && (!apply || (memory?.ReverifyTask(d, $"re-verified by {c.Id}: {string.Join(", ", fix.Select(k => k.Id))} passed the Reviewer and the required tests", !board.UseWorktrees) ?? true));
+            var ok = fix.Any(k => Verifies(c, k, d, report)) && (!apply || (memory?.ReverifyTask(d, $"re-verified by {c.Id}: {string.Join(", ", fix.Select(k => k.Id))} passed the Reviewer and the required tests", !board.UseWorktrees) ?? true));
             (ok ? done : not).Add(id);
         }
         return (done, not);
@@ -711,13 +750,13 @@ public static class ChangeFlow
 
     // What stops a change whose work is done from being fully verified: dependents not cleared, and touched tasks whose required tests were not all carried over and passed after the
     // Reviewer's approval. null = nothing. Checked BEFORE the final review and again when the project would become Completed.
-    public static string? Blockers(TaskBoard board)
+    public static string? Blockers(TaskBoard board, VerificationReport? report = null)
     {
         var lines = new List<string>();
         foreach (var c in Fixing(board).Where(c => WorkDone(board, c)))
         {
             if (OpenRisk(c) is { Count: > 0 } risk) lines.Add($"{c.Id}: {string.Join(", ", risk)} are still At risk (not cleared).");
-            if (Assess(board, null, c, false).Not is { Count: > 0 } not) lines.Add($"{c.Id}: {string.Join(", ", not)} cannot be verified again - the corrective task did not carry over and pass every required test of them, or the Reviewer did not approve it.");
+            if (Assess(board, null, c, false, report).Not is { Count: > 0 } not) lines.Add($"{c.Id}: {string.Join(", ", not)} cannot be verified again - the corrective task did not carry over and pass every required test of them, or the Reviewer did not approve it.");
         }
         return lines.Count == 0 ? null : string.Join(" ", lines) + Resolve;
     }
@@ -737,13 +776,32 @@ public static class ChangeFlow
 
     // The project is about to be Completed: every change whose work is done is Verified - only when nothing is unverified - and each touched task that passed is Verified again in the memory.
     // Returns why the project may NOT be Completed (a change with unverified tasks or dependents), or null.
-    public static string? Finish(TaskBoard board, ProjectMemory? memory)
+    // A change whose reviewed work passes the app's verification is closed on its own, whether or not the project is Completed: nothing stays "fixing" because
+    // something else is still wrong. A significant one leaves the final review owed.
+    public static IReadOnlyList<string> Settle(TaskBoard board, ProjectMemory? memory, VerificationReport report)
+    {
+        var settled = new List<string>();
+        if (!report.Passed) return settled;
+        foreach (var c in Fixing(board).ToList())
+        {
+            if (!WorkDone(board, c) || OpenRisk(c).Count > 0 || Assess(board, null, c, false, report).Not.Count > 0) continue;
+            var (done, not) = Assess(board, memory, c, true, report);
+            if (not.Count > 0) continue;
+            (c.ReVerified, c.NotReVerified, c.Status, c.Settled, c.UpdatedAt) = (done, [], ChangeStatus.Verified, true, DateTime.UtcNow);
+            c.Note = $"Verified: {string.Join(", ", c.Corrective)} passed the Reviewer and the project's verification passed." + (done.Count > 0 ? $" Verified again: {string.Join(", ", done)}." : "");
+            if (c.Significant || c.FinalReview) board.Project.FinalOwed = true;
+            settled.Add(c.Id);
+        }
+        return settled;
+    }
+
+    public static string? Finish(TaskBoard board, ProjectMemory? memory, VerificationReport? report = null)
     {
         var blocked = new List<string>();
         foreach (var c in Active(board))
         {
             if (!WorkDone(board, c)) continue;
-            var (done, not) = Assess(board, memory, c, true);
+            var (done, not) = Assess(board, memory, c, true, report);
             if (c.Status == ChangeStatus.Accepted) { c.Settled = true; c.ReVerified = done; continue; }   // (closed by the person; what passed is Verified again)
             var risk = OpenRisk(c);
             if (not.Count > 0 || risk.Count > 0)

@@ -32,6 +32,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     public Action? MemorySaved { get; set; }                                           // after every save of the memory (the page shows it again)
     public const int PromptPlanChars = 30_000;                                         // the most of the plan a prompt ever gets (the board keeps all of it)
     public IBrowserDriver? BrowserDriver { get; set; }                                 // Browser Testing (BrowserRunner.cs; default: headless Chromium through Playwright; the tests give a fake)
+    public ICommandSandbox? Sandbox { get; set; }                                     // runs the authorized verification commands (default: Codex's command sandbox; the tests give a fake)
     public Func<ContractKind, string?>? Schemas { get; init; }                         // where a contract's schema file is (default SchemaFiles.PathOf; see ContractStep)
 
     public WorktreeManager Manager { get; } = new(workspace, workflow);
@@ -139,6 +140,66 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         return outcome;
     }
 
+    // ---- recovery of a project that stopped before there was an issue registry (RepairRecovery.cs). No agent runs. ----
+
+    public async Task<(string? Error, string? Summary)> RecoverAsync(ExecutionRecord record, CancellationToken ct)
+    {
+        if (checkpointStore is null) return ("Checkpoints are not kept for this project, so the recovery could not be undone: it is not done.", null);
+        var preview = RepairRecovery.Preview(board, record);
+        if (preview.Blocker is { } blocked) return (blocked, null);
+        var p = board.Project;
+        ProjectMemory? memory = null;
+        if (memoryStore is not null)
+            try { memory = memoryStore.Load(workflow, board.Workspace); }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { return ("The project memory could not be read, so nothing was changed: " + ex.Message, null); }
+
+        var checkpoints = new CheckpointService(checkpointStore, board, workspace, CurrentMemoryJson);
+        // is the code still what the latest final review saw? Only when nothing changed since a checkpoint taken before that review.
+        var unchanged = checkpoints.List().LastOrDefault() is { } last && last.At <= preview.ReviewedAt && await checkpoints.ChangesSinceLastAsync(ct) is (null, { Count: 0 }, _);
+        if (await checkpoints.TakeNowAsync("Before the repair recovery", ct) is { } notTaken)
+            return ("Nothing was changed: " + notTaken, null);
+        if (ct.IsCancellationRequested) return ("Stopped before anything was changed.", null);
+
+        var print = WorkspacePrint.Of(workspace, p.CheckpointExcludes).Print?.Meaning ?? "";
+        var gate = p.Browser is not { Enabled: true } settings ? null
+            : new BrowserGate(settings, workspace, new BrowserEvidence(checkpointStore.BrowserPath(workflow, board.Workspace), checkpointStore.BrowserFolder(workflow, board.Workspace), workspace, p.CheckpointExcludes), BrowserDriver ?? new PlaywrightDriver());
+        var service = new VerificationService(Sandbox ?? new CodexSandbox(), new VerificationStore(checkpointStore.VerificationPath(workflow, board.Workspace)), workspace, p.CheckpointExcludes,
+            what => VerificationActivity.Set(board.Workspace, what));
+        VerifiedState verified;
+        try { verified = await FinalVerification.RunAsync(service, gate, board, workspace, ct); }
+        catch (OperationCanceledException) { return ("Stopped. Nothing was changed.", null); }
+        // a recovery that could not look at the code would leave a half-filled list that cannot be made again
+        if (verified.Infra is { } environment) return (Cut("Nothing was changed: verification could not run (a problem of the environment, not of the application). Fix it, then confirm again. " + environment, 900), null);
+
+        // no finding is closed here: that a change covered its requirement and the commands pass says nothing about that finding. The next final review does.
+        RepairRecovery.Fill(board, preview, print);
+        var settled = new List<string>();
+        var waiting = preview.Fixed.Count + preview.Unconfirmed.Count;
+        IssueRegistry.Observe(board, verified);
+        if (verified.Passed)
+        {
+            ChangeFlow.Establish(board, verified.Commands);
+            settled.AddRange(ChangeFlow.Settle(board, memory, verified.Commands));
+        }
+
+        p.FinalOwed = true;       // the application has not passed its final review
+        // then that review is not paid for again (adjustment: no repeated review of the same code) - unless it still has findings only it can judge
+        (p.FinalKey, p.FinalVerdict) = unchanged && verified.Passed && waiting == 0 ? (RepairRecovery.Reviewed + verified.Print!.Meaning, "rejected") : (null, null);
+        var open = IssueRegistry.Blocking(board).Count;
+        var unsettled = ChangeFlow.Fixing(board).Select(c => c.Id).ToList();
+        var summary = $"Recovered from {preview.Reviews} final review(s): {preview.Open.Count} open finding(s), {waiting} earlier one(s) that the next final review has to confirm with evidence. "
+            + (verified.Passed ? "Verification passed." + (settled.Count > 0 ? " Changes closed: " + string.Join(", ", settled) + "." : "")
+               : "Verification fails, so nothing was closed: " + Cut(verified.Failure, 300))
+            + (unsettled.Count > 0 ? " Still being fixed: " + string.Join(", ", unsettled) + "." : "")
+            + $" {open} issue(s) are open. Continue goes on from here; a checkpoint from before the recovery undoes it.";
+        (p.Status, p.Message) = (ProjectStatus.Stopped, ExecutionStore.Clean(Cut(summary, 900)));
+        save(board);
+        if (memory is not null)
+            try { memory.Observe(board); memoryStore!.Save(memory); }
+            catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or IOException or UnauthorizedAccessException) { MemoryProblem = "The project memory could not be saved: " + ex.Message; }
+        return (null, summary);
+    }
+
     // ---- Phase 5: the person's requests, the acceptance of tasks (Manual mode) and the chat's "Ask with AI" (see Approval.cs, Interventions.cs, ProjectChat.cs) ----
 
     private string? CurrentMemoryJson() { try { return memoryStore?.Load(workflow, board.Workspace).ToJson(); } catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { return null; } }
@@ -241,6 +302,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         var unsaved = false;            // the memory changed but could not be saved yet
         string? writeFailure = null;    // the last failed write, until a write succeeds
         var memoryGate = new object();  // (the task runner saves the board from its tasks)
+        VerificationReport? lastVerified = null;   // the app's own run of the authorized commands, for the code of this run
         if (p.Status != ProjectStatus.Running) throw new InvalidOperationException("The project is not started.");
         if (Validate() is { } invalid) throw new InvalidOperationException(invalid);
         // every run is recorded and added to the tokens and cost of its phase (and task)
@@ -298,8 +360,13 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 // the changes whose corrective work is done are Verified, and the touched tasks whose own tests passed after the Reviewer's approval are Verified again; a change with
                 // an unverified task or a dependent that is still At risk keeps the project from being Completed
                 string? unverified;
-                lock (memoryGate) { unverified = ChangeFlow.Finish(board, memory); if (memory is not null) unsaved = true; }
+                lock (memoryGate) { unverified = ChangeFlow.Finish(board, memory, lastVerified); if (memory is not null) unsaved = true; }
                 if (unverified is not null) (status, message) = (ProjectStatus.NeedsAttention, unverified);
+            }
+            if (status == ProjectStatus.Completed && p.RepairState is { } repairs)
+            {
+                RepairPlanner.Close(board, "");
+                (repairs.Reason, repairs.Text) = (null, null);
             }
             (p.Status, p.Message) = (status, ExecutionStore.Clean(message));   // (errors can quote what an agent wrote)
             if (status == ProjectStatus.Completed) (p.Phase, p.CompletedAt) = (ProjectPhase.Done, DateTime.UtcNow);
@@ -357,16 +424,146 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         {
             var reviewerId = board.ReviewerAgentId!;
             var ids = Known().Blueprint.Where(i => i.Kind == BlueprintKind.Requirement).Select(i => i.Id).ToHashSet();
-            var spec = new ContractSpec<FinalReport>(ContractKind.FinalReview, (answer, _) => Contracts.ParseFinal(answer, ids));
+            var issueIds = board.Project.Issues is { Count: > 0 } registry ? registry.Select(i => i.Id).ToHashSet() : null;
+            var spec = new ContractSpec<FinalReport>(ContractKind.FinalReview, (answer, _) => Contracts.ParseFinal(answer, ids, issueIds));
             var info = new StepInfo(null, "final-review", null, output => (ReviewDecision.TryParse(output, out var d, out _) ? (d!.Approved ? "final review: approved" : doneText) : "final review: no valid decision", null));
-            var run = await ContractStep.RunAsync(steps, reviewerId, ExecutionProfiles.ForRole(agents[reviewerId].AsReadOnly(), profile, "final-review", models), spec, prompt, info, where, reviewerId + "/final", ct, Schemas);
+            var thought = Repairing() && profile == ExecutionProfile.Economy ? ExecutionProfile.Balanced : profile;   // what it reports is what gets repaired
+            var run = await ContractStep.RunAsync(steps, reviewerId, ExecutionProfiles.ForRole(agents[reviewerId].AsReadOnly(), thought, "final-review", models), spec, prompt, info, where, reviewerId + "/final", ct, Schemas);
             if (run.Cancelled) return (await End(ProjectStatus.Stopped, "Stopped by the user."), null);
             if (run.Error is not null) return (await End(ProjectStatus.Failed, $"The final review failed: {run.Error}"), null);
             if (run.Value is null) return (await End(ProjectStatus.Failed, $"The final review's answer did not match its contract twice: {run.Mismatch}"), null);
+            p.FinalOwed = false;
             if (run.Value.Approved) (p.FinalFeedback, p.FinalRequirements) = (null, []);
             else (p.FinalFeedback, p.FinalRequirements) = (Cut(Contracts.Render(run.Value), TaskBoard.MaxFeedback),
                                                            [.. run.Value.Problems.Select(x => x.Requirement).Where(r => r.Length > 0).Distinct().Take(Contracts.MaxList)]);
             return (null, run.Value);
+        }
+        // The app's own verification (no agent): the authorized commands and every browser check, on the code as it is now. A failing check is an issue and a
+        // passing one closes its issue. null = stopped by the person.
+        bool Verifiable() => board.EffectiveMode == ProjectMode.Waterfall && p.VerifyCommands.Count > 0 && checkpointStore is not null;
+        bool Repairing() => Verifiable() && p.Repair is { Enabled: true };
+        async Task<VerifiedState?> VerifyAsync()
+        {
+            var settings = p.Browser;
+            var gate = settings is not { Enabled: true } ? null
+                : new BrowserGate(settings, workspace, new BrowserEvidence(checkpointStore!.BrowserPath(workflow, board.Workspace), checkpointStore.BrowserFolder(workflow, board.Workspace), workspace, p.CheckpointExcludes), BrowserDriver ?? new PlaywrightDriver(), cb.Changed);
+            var service = new VerificationService(Sandbox ?? new CodexSandbox(), new VerificationStore(checkpointStore!.VerificationPath(workflow, board.Workspace)), workspace, p.CheckpointExcludes,
+                what => { VerificationActivity.Set(board.Workspace, what); _ = cb.Changed?.Invoke(); });
+            VerifiedState verified;
+            try
+            {
+                verified = await FinalVerification.RunAsync(service, gate, board, workspace, ct);
+                if (verified.Infra is not null && Repairing()) verified = await FinalVerification.RunAsync(service, gate, board, workspace, ct);   // once more by itself
+            }
+            catch (OperationCanceledException) { return null; }
+            IssueRegistry.Observe(board, verified);
+            lastVerified = verified.Commands;
+            return verified;
+        }
+        static string NotRun(string environment) => Cut($"Verification could not run (a problem of the environment, not of the application, so nothing is sent back to a Developer): {environment}", 900);
+        // Each change whose work is reviewed and verified closes now, whatever else is still open.
+        void Settle(VerifiedState verified)
+        {
+            lock (memoryGate) if (ChangeFlow.Settle(board, memory, verified.Commands).Count > 0 && memory is not null) unsaved = true;
+        }
+        // ---- automatic repair (Repair.cs): only with a policy the person saved ----
+        // the run ends and says why the person is needed
+        async Task<ProjectResult> Intervene(HumanReason reason)
+        {
+            var state = p.RepairState ??= new RepairState();
+            (state.Reason, state.Text) = (reason.Kind.ToString(), ExecutionStore.Clean(Cut(reason.Text, 900)));
+            return await End(ProjectStatus.NeedsAttention, Cut(reason.Text, 900));
+        }
+        static HumanReason Approval(string changeId) => new(HumanReasonKind.Permission, $"The repair {changeId} is proposed and waits for you: approve it under Bug reports and changes, then Continue (or dismiss it).");
+        async Task<ProjectResult> NotVerified(string environment) => Repairing()
+            ? await Intervene(new(HumanReasonKind.Infrastructure, NotRun(environment)))
+            : await End(ProjectStatus.NeedsAttention, NotRun(environment));
+        // the open round has spent what was authorized
+        HumanReason? OverRepairBudget()
+        {
+            if (!Repairing() || p.RepairState?.Rounds.LastOrDefault() is not { Open: true }) return null;
+            var (spent, unpriced) = RepairSpend.Of(board);
+            return LoopGuard.OverBudget(p.Repair!, spent, unpriced);
+        }
+        // Something is wrong after a verification (or its review). null: a repair round started and the loop goes on; otherwise the run has ended.
+        async Task<ProjectResult?> RepairOrEnd(VerifiedState verified, string otherwise)
+        {
+            if (!Repairing()) return await End(ProjectStatus.NeedsAttention, otherwise);
+            var print = verified.Print?.Meaning ?? "";
+            var state = p.RepairState ??= new RepairState();
+            var last = state.Rounds.LastOrDefault();
+            var lastChange = last is null ? null : ChangeFlow.Find(board, last.ChangeId);
+            if (last is { Open: true } && lastChange is { Status: ChangeStatus.Planned }) return await Intervene(Approval(lastChange.Id));
+            RepairPlanner.Close(board, print);
+            var blocking = IssueRegistry.Blocking(board);
+            if (blocking.Count == 0) return await End(ProjectStatus.NeedsAttention, otherwise);
+            if (lastChange is { Status: ChangeStatus.Dismissed or ChangeStatus.Cancelled } && last!.Print == print)
+                return await Intervene(new(HumanReasonKind.Permission, $"You {(lastChange.Status == ChangeStatus.Dismissed ? "dismissed" : "cancelled")} {lastChange.Id}, so no other repair is proposed for the same code. Save the repair settings again to have one proposed."));
+            var repairable = RepairPlanner.Repairable(blocking);
+            if (repairable.Count == 0) return await Intervene(RepairPlanner.Waiting(blocking));
+            var failure = verified.FailureSignature;
+            var (spent, unpriced) = RepairSpend.Of(board);
+            if (LoopGuard.Check(p.Repair!, state.Rounds, repairable, spent, unpriced, print, failure) is { } stop) return await Intervene(stop);
+            var (credits, uncosted) = board.CostTotals();
+            var round = new RepairRound { Number = state.Rounds.Count + 1, Print = print, Failure = failure, CreditsAtStart = credits, UnpricedAtStart = uncosted, At = DateTime.UtcNow };
+            Change? change; string? error;
+            lock (memoryGate) { (change, error) = RepairPlanner.Plan(board, memory, null, repairable, round.Number); if (memory is not null) unsaved = true; }
+            if (change is null) return await Intervene(new(HumanReasonKind.NoProgress, "The repair could not be planned: " + error));
+            (round.ChangeId, round.Issues) = (change.Id, [.. change.Issues]);
+            state.Rounds.Add(round);
+            (state.Reason, state.Text) = (null, null);
+            if (change.Status == ChangeStatus.Planned) return await Intervene(Approval(change.Id));
+            (p.Status, p.Phase, p.Message) = (ProjectStatus.Running, ProjectPhase.Execution, null);
+            await Save();
+            return null;
+        }
+        static string StillOpen(IReadOnlyList<Issue> still) => Cut("The application was approved, but these issues are still open, with no evidence that they are fixed (Repeat the final review, or answer each one in the dashboard): " + string.Join("; ", still.Select(i => $"{i.Id} {i.Title}")), 900);
+        // Completed only with nothing open in the registry
+        async Task<ProjectResult?> Approved(VerifiedState verified) => IssueRegistry.Blocking(board) is { Count: > 0 } still
+            ? await RepairOrEnd(verified, StillOpen(still))
+            : await End(ProjectStatus.Completed, null);
+        // A Waterfall project with authorized verification commands: the app verifies first, and the reviewer judges what was verified (FinalVerification.cs).
+        // Never Completed without passing verification on the code that is there, and never reviewed twice while nothing changed.
+        async Task<ProjectResult?> VerifiedFinalReviewAsync()
+        {
+            if (await VerifyAsync() is not { } verified) return await End(ProjectStatus.Stopped, "Stopped by the user.");
+            if (verified.Infra is { } environment) return await NotVerified(environment);
+            if (!verified.Passed)
+                return await RepairOrEnd(verified, Cut("Verification failed, so no final review was run: " + verified.Failure, 900));
+            Settle(verified);
+
+            var listed = Listed();
+            var key = verified.Key(listed);
+            if (p.FinalKey == key && p.FinalVerdict == "approved") { p.FinalOwed = false; return await Approved(verified); }
+            if (p.FinalKey == key || p.FinalKey == RepairRecovery.Reviewed + verified.Print!.Meaning)
+                return await RepairOrEnd(verified, $"The final review was not repeated: neither the code nor the verification evidence changed since it. Its findings: {Cut(p.FinalFeedback, 600)}");
+            if (OverRepairBudget() is { } over) return await Intervene(over);
+
+            var (ended, final) = await FinalReviewAsync(FinalPrompt(listed, board.Tasks, limits, contract: true) + FinalVerification.Note(verified, board, p.FinalAt) + IssueRegistry.PromptNote(board, verified: true), workspace, "final review: problems found");
+            if (ended is not null) return ended;
+            p.FinalAt = DateTime.UtcNow;
+            var (after, _) = WorkspacePrint.Of(workspace, p.CheckpointExcludes);
+            if (after?.Strict != verified.Print!.Strict)
+            {
+                (p.FinalKey, p.FinalVerdict) = (null, null);
+                return await End(ProjectStatus.NeedsAttention, "Files changed while the final review ran, so its answer is not about the code that is there now: continue to verify and review again.");
+            }
+            var seen = IssueRegistry.Ingest(board, final!.Problems, verified.Print.Meaning, new HashSet<string>());
+            IssueRegistry.Assess(board, final.Resolved, seen);       // nothing else closes a finding: not silence, not the approval itself
+            // a rejection that names only known issues (low, violating nothing) does not keep the project from completing
+            var accepted = final.Approved || (final.Problems.Count > 0 && IssueRegistry.Blocking(board).Count == 0);
+            (p.FinalKey, p.FinalVerdict) = (key, accepted ? "approved" : "rejected");
+            if (accepted)
+            {
+                (p.FinalFeedback, p.FinalRequirements) = (null, []);
+                return await Approved(verified);
+            }
+            // only a defect of the application names a requirement to rebuild
+            p.FinalRequirements = [.. final.Problems.Where(x => x.Category == RequirementProblem.Defect).Select(x => x.Requirement).Where(r => r.Length > 0).Distinct().Take(Contracts.MaxList)];
+            var what = final.Problems.Count == 0 || final.Problems.Any(x => x.Category == RequirementProblem.Defect) ? "The final review found problems: "
+                : final.Problems.All(x => x.Category == RequirementProblem.Unverified) ? "The final review could not confirm everything: this is missing evidence, not a defect in the application, so nothing is rebuilt. "
+                : "The final review needs your decision: ";
+            return await RepairOrEnd(verified, what + Cut(p.FinalFeedback, 600));
         }
         if (await MemoryReady() is { } notReady) return notReady;
         var devs = p.DeveloperIds.Select(id => (id, agents[id].Name, agents[id].Instructions)).ToList();
@@ -378,6 +575,10 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             try { if (pause is not null) await pause.WaitAsync(ct); }      // Pause / budget between the phases
             catch (OperationCanceledException) { return await End(ProjectStatus.Stopped, "Stopped by the user."); }
             if (await MemoryReady() is { } behind) return behind;          // no phase starts ahead of the project memory
+            // a proposed repair the person has not answered yet: there is nothing to run or to review until they do
+            if (Repairing() && p.Phase is ProjectPhase.Execution or ProjectPhase.FinalReview && p.RepairState?.Rounds.LastOrDefault() is { Open: true } unanswered
+                && ChangeFlow.Find(board, unanswered.ChangeId) is { Status: ChangeStatus.Planned } offered && board.Tasks.All(t => t.State is TaskState.Completed or TaskState.Proposed))
+                return await Intervene(Approval(offered.Id));
 
             switch (p.Phase)
             {
@@ -486,6 +687,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         if (checkpoints is not null && await checkpoints.EnsureAsync(ct) is { } notTaken)
                             return await End(ProjectStatus.NeedsAttention, CheckpointPause(notTaken));
                         CheckpointProblem = null;
+                        HumanReason? repairStop = null;
                         var evidence = checkpointStore is null || !waterfall ? null : new TestEvidence(checkpointStore.EvidencePath(workflow, board.Workspace), workspace, board.Project.CheckpointExcludes);
                         var browserSettings = board.Project.Browser;
                         var browserGate = !waterfall || checkpointStore is null || browserSettings is not { Enabled: true } ? null
@@ -498,7 +700,10 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                                 AppliedRequests applied;
                                 lock (memoryGate) { applied = InterventionApplier.Apply(board, memory, evidence); if (applied.MemoryChanged) unsaved = true; }
                                 if (applied.Applied > 0) await Save();
-                                return applied.Stop;
+                                if (applied.Stop is not null) return applied.Stop;
+                                // an automatic repair stops BEFORE the next agent run once its credits are used
+                                if (board.Tasks.Any(t => t.State is not (TaskState.Completed or TaskState.Blocked or TaskState.Proposed))) repairStop = OverRepairBudget();
+                                return repairStop?.Text;
                             }));
                         if (runner.Validate() is { } cannot)
                         {
@@ -506,7 +711,10 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                             return await End(ProjectStatus.NeedsAttention, blocked > 0 ? $"{blocked} task(s) are Blocked: fix them on the Task Board (or move them back to Pending) and continue. {cannot}" : cannot);
                         }
                         var summary = await runner.RunAsync(cb.Report ?? ((_, _, _) => Task.CompletedTask), cb.Changed ?? (() => Task.CompletedTask), recorder, sessions, pause, cb.ToolActivity, cb.AgentActivity, ct);
-                        if (summary.Error is not null) return await End(ProjectStatus.Failed, summary.Error);
+                        if (summary.Error is not null) return p.RepairState?.Rounds.LastOrDefault() is { Open: true } && Repairing()
+                            ? await Intervene(new(HumanReasonKind.Infrastructure, $"An agent run failed during the repair. It is not repeated by itself: what a failed run cost is not known. {summary.Error} Move the task back to Pending on the Task Board, then Continue."))
+                            : await End(ProjectStatus.Failed, summary.Error);
+                        if (repairStop is not null) return await Intervene(repairStop);
                         if (summary.Stopped is not null) return await End(ProjectStatus.Stopped, summary.Stopped);
                         if (summary.CheckpointFailure is { } checkpointFailure) return await End(ProjectStatus.NeedsAttention, CheckpointPause(checkpointFailure));
                         if (summary.Halted is { } haltedId && board.Get(haltedId) is { } halted)
@@ -546,12 +754,29 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         // and only a significant cross-component change (or the person's request) repeats the final review
                         if (ChangeFlow.Active(board).Count > 0)
                         {
+                            VerifiedState? verified = null;
+                            if (Verifiable())
+                            {
+                                if ((verified = await VerifyAsync()) is null) return await End(ProjectStatus.Stopped, "Stopped by the user.");
+                                if (verified.Infra is { } environment) return await NotVerified(environment);
+                            }
                             Established established;
-                            lock (memoryGate) established = ChangeFlow.Establish(board);
+                            lock (memoryGate) established = ChangeFlow.Establish(board, verified?.Commands);
                             if (established.NewTasks) { await Save(); break; }
                             if (established.NeedsPerson is { } needsYou) return await End(ProjectStatus.NeedsAttention, needsYou);
-                            if (ChangeFlow.Blockers(board) is { } unverifiedWork) return await End(ProjectStatus.NeedsAttention, unverifiedWork);   // (before any final review is paid for)
-                            if (!ChangeFlow.NeedsFinalReview(board)) return await End(ProjectStatus.Completed, null);
+                            if (verified is { Passed: false })
+                            {
+                                if (await RepairOrEnd(verified, Cut("Verification failed after the change: " + verified.Failure, 900)) is { } failed) return failed;
+                                break;
+                            }
+                            if (verified is not null) Settle(verified);
+                            if (ChangeFlow.Blockers(board, verified?.Commands) is { } unverifiedWork) return await End(ProjectStatus.NeedsAttention, unverifiedWork);   // (before any final review is paid for)
+                            if (!ChangeFlow.NeedsFinalReview(board))
+                            {
+                                if (verified is null) return await End(ProjectStatus.Completed, null);
+                                if (await Approved(verified) is { } completed) return completed;
+                                break;
+                            }
                         }
                     }
                     p.Phase = ProjectPhase.FinalReview;
@@ -566,12 +791,23 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     await Save();
                     break;
                 }
+                case ProjectPhase.FinalReview when board.EffectiveMode == ProjectMode.Waterfall && p.VerifyCommands.Count > 0 && checkpointStore is not null:
+                {
+                    if (await VerifiedFinalReviewAsync() is { } finished) return finished;
+                    break;
+                }
                 case ProjectPhase.FinalReview when board.EffectiveMode == ProjectMode.Waterfall:
                 {
                     // the work is in the folder itself: the Reviewer looks at it read-only; problems need a person (a waterfall adds no tasks after the approval)
-                    var (ended, final) = await FinalReviewAsync(FinalPrompt(Listed(), board.Tasks, limits, contract: true), workspace, "final review: problems found");
+                    var (ended, final) = await FinalReviewAsync(FinalPrompt(Listed(), board.Tasks, limits, contract: true) + IssueRegistry.PromptNote(board, verified: false), workspace, "final review: problems found");
                     if (ended is not null) return ended;
-                    if (final!.Approved) return await End(ProjectStatus.Completed, null);
+                    // the findings are recorded; without the app's own verification nothing is closed by a rejection
+                    var seen = IssueRegistry.Ingest(board, final!.Problems, WorkspacePrint.Of(workspace, p.CheckpointExcludes).Print?.Meaning ?? "", new HashSet<string>());
+                    if (final.Approved)
+                    {
+                        IssueRegistry.Assess(board, final.Resolved, seen);
+                        return IssueRegistry.Blocking(board) is { Count: > 0 } still ? await End(ProjectStatus.NeedsAttention, StillOpen(still)) : await End(ProjectStatus.Completed, null);
+                    }
                     return await End(ProjectStatus.NeedsAttention, $"The final review found problems: {Cut(p.FinalFeedback, 600)}");
                 }
                 case ProjectPhase.FinalReview:

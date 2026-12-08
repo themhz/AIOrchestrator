@@ -44,7 +44,21 @@ public partial class Home
         return list;
     }
 
-    private DashboardModel DashModel() => DashboardModel.Build(board!, projMemory, projEvidence, projCheckpoints, DashAgents(), projBrowser, BrowserActivity.Get(board!.Workspace));
+    private DashboardModel DashModel() => DashboardModel.Build(board!, projMemory, projEvidence, projCheckpoints, DashAgents(), projBrowser, BrowserActivity.Get(board!.Workspace),
+        projVerifiedNow, VerificationActivity.Get(board!.Workspace));
+
+    private void DashConfirmIssue(string id) => DashIssue(() => IssueRegistry.Confirm(board!, id), $"{id} will be fixed. Continue the project.");
+    private void DashDismissIssue(string id) => DashIssue(() => IssueRegistry.Dismiss(board!, id), $"{id} is dismissed.");
+    private void DashMoreRound() => DashIssue(() => board!.AddRepairRound(), "One more repair round is authorized. Continue the project.");
+    // the person's answer to the repair: refused while the project runs, saved with the board
+    private void DashIssue(Func<string?> act, string done)
+    {
+        if (ProjectSettingsLocked || board is null) { (projNotice, projNoticeIsError) = ("Not while the project runs.", true); return; }
+        if (act() is { } problem) { (projNotice, projNoticeIsError) = (problem, true); return; }
+        // the state's reason answered what was asked: it is no longer shown
+        if (board.Project.RepairState is { } state) (state.Reason, state.Text) = (null, null);
+        if (TrySaveBoard()) (projNotice, projNoticeIsError) = (done, false);
+    }
 
     // "Request a change" on a requirement: the existing Bug / Change request form, pre-filled (the Blueprint changes only through the approved request).
     private void DashRequestChange(string requirementId)

@@ -479,6 +479,94 @@ Console.WriteLine("9. the same report twice (CH3 / CH4): refused from now on, an
     }
 }
 
+Console.WriteLine("10. broad requirements and shared files do not re-open the project");
+{
+    // 16 tasks; R54 is held by 12 of them; one view belongs to task-3 alone
+    (TaskBoard Board, ProjectMemory Memory) Shop()
+    {
+        var folder = Fresh("shop");
+        var b = new TaskBoard("wf", folder);
+        b.Project.DeveloperIds = ["agent-1"];
+        for (var i = 1; i <= 16; i++)
+        {
+            b.Add(new TaskInput("Part " + i, "d", TaskPriority.Medium, ["works"], [], "agent-1", TaskState.Pending), new HashSet<string> { "agent-1" }, out var t);
+            t!.State = TaskState.Completed; t.ReviewApproved = true; t.CompletedAt = DateTime.UtcNow;
+            t.Requirements = [.. new[] { "R" + i }.Concat(i <= 12 ? ["R54"] : [])];
+            t.Files = [.. new[] { $"app/part{i}.php", "routes/web.php" }.Concat(i == 3 ? ["app/Views/price.blade.php"] : [])];
+        }
+        (b.Project.Status, b.Project.Phase, b.Project.Plan) = (ProjectStatus.Completed, ProjectPhase.Done, "plan");
+        var m = new ProjectMemory("wf", folder);
+        m.SyncRequirements(string.Join("\n", Enumerable.Range(1, 60).Select(i => "- requirement number " + i)), "user");
+        m.Observe(b);
+        return (b, m);
+    }
+    var (b, m) = Shop();
+    var narrow = ImpactAnalysis.Compute(b, m, null, "the price is wrong in app/Views/price.blade.php (R54)", [], null);
+    Check(narrow.Reliable && narrow.Direct.SequenceEqual(["task-3"]), "a named file with a broad requirement: only the file's task is affected: " + string.Join(",", narrow.Direct));
+    Check(narrow.AtRisk.Count == 11 && narrow.AtRisk.Contains("task-1") && !narrow.AtRisk.Contains("task-13"), "the other holders of the broad requirement are only At risk: " + narrow.AtRisk.Count);
+    var broad = ImpactAnalysis.Compute(b, m, null, "R54 is not met", [], null);
+    Check(!broad.Reliable && broad.Direct.Count == 0 && broad.Unreliable!.Contains("R54") && broad.Unreliable.Contains("file"), "only a broad requirement: nothing is re-opened and a file, component or task is asked for: " + broad.Unreliable);
+    var shared = ImpactAnalysis.Compute(b, m, null, "something in routes/web.php", [], null);
+    Check(!shared.Reliable && shared.Direct.Count == 0, "a file every task lists says nothing on its own");
+    var (c, _) = ChangeFlow.Analyse(b, m, null, Report("the price is wrong in app/Views/price.blade.php (R54)"));
+    ChangeFlow.Approve(b, m, null, c!.Id, "you");
+    Check(b.Tasks.Count(t => m.CompletionOf(t) is { Status: MemoryStatus.Outdated }) == 1, "approval makes only the affected task's memory Outdated");
+    Check(b.Get(c.Corrective[0])!.Requirements.SequenceEqual(["R54"]), "the corrective task carries the requirement the report names, not every requirement of the work: " + string.Join(",", b.Get(c.Corrective[0])!.Requirements));
+}
+
+Console.WriteLine("11. re-checks run tests, not agents; an iteration closes when it is verified");
+{
+    (TaskBoard B, ProjectMemory M, Change C, TaskItem Fix) Fixed(string[]? actual, string dependentTest = "php artisan test", string text = "cart bug (R2)", TaskBoard? board = null, ProjectMemory? memory = null)
+    {
+        if (board is null) { (board, memory, _) = Finished(); board.Get("task-3")!.Tests = [new TaskCheck { Id = "T1", Text = dependentTest }]; board.Get("task-2")!.Tests = [new TaskCheck { Id = "T1", Text = "php artisan test" }]; }
+        var (c, _) = ChangeFlow.Analyse(board, memory!, null, Report(text));
+        ChangeFlow.Approve(board, memory!, null, c!.Id, "you");
+        var fix = board.Get(c.Corrective[0])!;
+        fix.State = TaskState.Completed; fix.ReviewApproved = true; fix.ActualFiles = actual is null ? null : [.. actual];
+        fix.Report = new DeveloperReport("done", "fixed", actual ?? [], [], [], [], [], "");
+        board.Project.Status = ProjectStatus.Running;
+        return (board, memory!, c, fix);
+    }
+    VerificationReport Report1(VerificationOutcome outcome) => new(new CodePrint("s", "m"), [new VerificationRecord { Command = "php artisan test", Kind = "test", Outcome = outcome, Exit = outcome == VerificationOutcome.Passed ? 0 : 1 }], null);
+    {
+        var (b, _, c, _) = Fixed([]);
+        Check(ChangeFlow.Establish(b) is { NewTasks: false, NeedsPerson: null } && c.AtRisk.All(r => r.State == AtRiskTask.Cleared), "the app saw that the fix changed no file: the dependent is cleared without asking");
+    }
+    {
+        var (b, _, c, _) = Fixed(["src/cart.cs", "src/checkout.cs"]);
+        var e = ChangeFlow.Establish(b, Report1(VerificationOutcome.Passed));
+        Check(!e.NewTasks && e.NeedsPerson is null && c.Rechecks.Count == 0 && c.AtRisk[0].State == AtRiskTask.Cleared && c.AtRisk[0].Why.Contains("tests"), "an overlap whose required test the app ran and passed: cleared, no re-check task: " + c.AtRisk[0].Why);
+    }
+    {
+        var (b, _, c, _) = Fixed(["src/cart.cs", "src/checkout.cs"]);
+        var e = ChangeFlow.Establish(b, Report1(VerificationOutcome.Failed));
+        Check(!e.NewTasks && c.Rechecks.Count == 0 && c.AtRisk[0].State == AtRiskTask.Recheck && c.AtRisk[0].Why.Contains("fail"), "a failing required test: no agent re-check, the dependent stays open: " + c.AtRisk[0].Why);
+    }
+    {
+        var (b, _, c, _) = Fixed(["src/cart.cs", "src/checkout.cs"], dependentTest: "checkout pays by hand");
+        Check(ChangeFlow.Establish(b, Report1(VerificationOutcome.Passed)).NewTasks && c.Rechecks.Count == 1, "a required test that is not an authorized command: the re-check task as before");
+    }
+    {
+        var (b, m, c, _) = Fixed(["src/cart.cs"]);
+        ChangeFlow.Establish(b, Report1(VerificationOutcome.Passed));
+        Check(ChangeFlow.Settle(b, m, Report1(VerificationOutcome.Failed)).Count == 0 && c.Status == ChangeStatus.Fixing, "verification failed: the change stays open");
+        var settled = ChangeFlow.Settle(b, m, Report1(VerificationOutcome.Passed));
+        Check(settled.SequenceEqual(["CH1"]) && c.Status == ChangeStatus.Verified && c.Settled && b.Project.Status != ProjectStatus.Completed && m.CompletionOf(b.Get("task-2")!)!.Status == MemoryStatus.Verified,
+              "reviewed work and passing verification: the change is Verified and its task too, whether or not the project is Completed");
+        Check(!b.Project.FinalOwed, "a local change owes no final review");
+    }
+    {
+        var (b, m, first, _) = Fixed(["src/cart.cs"]);
+        ChangeFlow.Establish(b, Report1(VerificationOutcome.Passed));
+        b.Project.Status = ProjectStatus.Stopped;
+        var (_, _, second, _) = Fixed(["docs/readme.md", "db/migrations/002.sql"], text: "docs are wrong (R4)", board: b, memory: m);
+        ChangeFlow.Establish(b, Report1(VerificationOutcome.Passed));
+        second.AtRisk.ForEach(r => r.State = AtRiskTask.Cleared);
+        var settled = ChangeFlow.Settle(b, m, Report1(VerificationOutcome.Passed));
+        Check(settled.SequenceEqual([first.Id, second.Id]) && b.Project.FinalOwed && ChangeFlow.NeedsFinalReview(b), "two earlier iterations close in one verification; a significant one leaves the final review owed: " + string.Join(",", settled));
+    }
+}
+
 bool ThrowsInvalid(Action a) { try { a(); return false; } catch (InvalidDataException) { return true; } }
 
 try { CheckpointStore.DeleteFolder(temp); } catch { }

@@ -49,7 +49,8 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
     private bool UseContracts => options?.Contracts == true;
     private bool BrowserOn => Waterfall && UseContracts && options?.Browser is not null;   // Browser Testing runs in a Waterfall contract run only (the app is served from the Project Workspace)
     // a project contract run with a memory builds its prompts from the approved blueprint and the memory, within the project's budget (ContextBuilder)
-    private PromptContext? Context => UseContracts && options?.Memory is { } memory ? new(memory, ContextBudget.For(options.Profile, board.Project.ContextTokens)) : null;
+    private PromptContext? ContextFor(TaskItem task) => UseContracts && options?.Memory is { } memory
+        ? new(memory, ContextBudget.For(options.Profile, board.Project.ContextTokens), board.Project.ContextCeiling, tokens => task.ContextUsed = tokens) : null;
     private static string Refused(ContextRefusedException e) => char.ToUpperInvariant(e.Message[0]) + e.Message[1..];
     public const int MaxEvidence = 50;          // the latest observed commands kept on a task
     private AgentStepRunner? steps;
@@ -174,7 +175,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                 if (UseContracts)
                 {
                     string prompt;
-                    try { prompt = TaskPrompts.Implement(requirements, task, board, options?.Limits, contract: true, context: Context, browser: BrowserOn ? options!.Browser!.DeveloperNote(task) : null); }
+                    try { prompt = TaskPrompts.Implement(requirements, task, board, options?.Limits, contract: true, context: ContextFor(task), browser: BrowserOn ? options!.Browser!.DeveloperNote(task) : null); }
                     catch (ContextRefusedException refused)
                     {
                         board.Block(task.Id, Refused(refused));   // before any agent run: the essentials are never cut
@@ -247,7 +248,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                     }
                     string prompt;
                     var reused = options?.Evidence?.Reusable(task);   // required tests whose stored evidence still holds (TestEvidence.cs): the Reviewer is told not to run them again
-                    try { prompt = TaskPrompts.Review(requirements, task, ImplementerName(task), limits: options?.Limits, contract: true, context: Context, reused: reused, browser: BrowserOn ? options!.Browser!.ReviewerNote(task) : null); }
+                    try { prompt = TaskPrompts.Review(requirements, task, ImplementerName(task), limits: options?.Limits, contract: true, context: ContextFor(task), reused: reused, browser: BrowserOn ? options!.Browser!.ReviewerNote(task) : null); }
                     catch (ContextRefusedException refused)
                     {
                         board.Block(task.Id, Refused(refused));
@@ -406,7 +407,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                         {
                             (agentId, previous) = (t.AssignedAgentId!, t.State);
                             board.Start(id);
-                            try { prompt = TaskPrompts.Implement(requirements, t, board, options?.Limits, contract: UseContracts, context: Context, branch: branch); }
+                            try { prompt = TaskPrompts.Implement(requirements, t, board, options?.Limits, contract: UseContracts, context: ContextFor(t), branch: branch); }
                             catch (ContextRefusedException refused) { board.Block(id, refusal = Refused(refused)); }
                         }
                         await Changed();
@@ -459,7 +460,7 @@ public sealed class TaskRunner(TaskBoard board, IReadOnlyDictionary<string, Agen
                         lock (gate)
                         {
                             reviewerId = board.ReviewerAgentId!;
-                            try { prompt = TaskPrompts.Review(requirements, t, ImplementerName(t), changes, branch, options?.Limits, UseContracts, Context); }
+                            try { prompt = TaskPrompts.Review(requirements, t, ImplementerName(t), changes, branch, options?.Limits, UseContracts, ContextFor(t)); }
                             catch (ContextRefusedException refused) { board.Block(id, refusal = Refused(refused)); }
                         }
                         if (refusal is not null) { await Changed(); return true; }
@@ -748,7 +749,7 @@ public static class TaskPrompts
             sb.Append(contract ? $" Keep the summary short: at most {limits.SummaryWords} words." : $" Keep that final message short: at most {limits.SummaryWords} words (what changed, where, and anything the reviewer must know).");
         if (contract) sb.Append(StatusRule);
         if (branch is not null) sb.Append(WorktreeNote(branch));
-        return items is null ? sb.ToString() : WithContext(items, context!.Budget, sb.ToString());
+        return items is null ? sb.ToString() : WithContext(items, context!, sb.ToString());
     }
 
     // What the Developer's status means (contracts): its own work, never what the Orchestrator does with that work afterwards.
@@ -758,10 +759,15 @@ public static class TaskPrompts
 
     public const string ContextHeader = "Context (from the approved project blueprint and the project memory; every item by its ID; a label says when something is only reported or assumed):\n";
 
-    private static string WithContext(IReadOnlyList<ContextItem> items, ContextBudget budget, string rest)
+    private static string WithContext(IReadOnlyList<ContextItem> items, PromptContext context, string rest)
     {
-        var built = ContextBuilder.Fit(items, budget, ContextHeader + "\n" + rest);
-        if (built.Refusal is { } why) throw new ContextRefusedException(why);
+        var built = ContextBuilder.Fit(items, context.Budget, ContextHeader + "\n" + rest);
+        if (built.Refusal is not null && ContextBudget.Expand(context.Budget, built.NeededTokens, context.Ceiling) is { } larger)
+        {
+            built = ContextBuilder.Fit(items, larger, ContextHeader + "\n" + rest);
+            if (built.Refusal is null) context.Expanded?.Invoke(larger.Tokens);
+        }
+        if (built.Refusal is { } why) throw new ContextRefusedException(context.Ceiling is { } max ? $"{why} It may grow by itself only up to the approved maximum of {max.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)}." : why);
         return ContextHeader + built.Text + "\n" + rest;
     }
 
@@ -813,6 +819,6 @@ public static class TaskPrompts
         }
         else sb.Append("\nCheck the work against every acceptance criterion. Answer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what must be fixed (required when not approved)\"}");
         if (limits is not null) sb.Append($" Keep the feedback short and concrete: at most {limits.SummaryWords} words.");
-        return items is null ? sb.ToString() : WithContext(items, context!.Budget, sb.ToString());
+        return items is null ? sb.ToString() : WithContext(items, context!, sb.ToString());
     }
 }

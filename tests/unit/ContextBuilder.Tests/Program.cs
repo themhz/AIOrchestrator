@@ -139,5 +139,31 @@ Console.WriteLine("3. a dependency whose files changed since its review says so"
     finally { try { Directory.Delete(ws, true); } catch (IOException) { } }
 }
 
+Console.WriteLine("4. the adaptive budget: it grows to what the task needs, up to the approved maximum");
+{
+    Check(ContextBudget.Expand(new ContextBudget(3_000, 12_000), 3_400, 12_000) == new ContextBudget(3_740, 14_960), "needs 3,400 with 3,000 and a maximum of 12,000: 3,400 plus a tenth");
+    Check(ContextBudget.Expand(new ContextBudget(3_000, 12_000), 11_500, 12_000) == new ContextBudget(12_000, 48_000), "never past the maximum");
+    Check(ContextBudget.Expand(new ContextBudget(3_000, 12_000), 13_000, 12_000) is null && ContextBudget.Expand(new ContextBudget(3_000, 12_000), 3_400, null) is null, "more than the maximum, or no maximum: it does not grow");
+
+    var board = new TaskBoard("wf", null);
+    board.Add(new TaskInput("Cart", "d", TaskPriority.Medium, ["works"], [], null, TaskState.Pending), new HashSet<string>(), out var task);
+    task!.Requirements = ["R1"];
+    ProjectMemory Memory(int size) { var m = new ProjectMemory("wf", null); m.SyncRequirements("- The cart " + string.Concat(Enumerable.Repeat("keeps every item ", size / 17)), "user"); return m; }
+    var budget = new ContextBudget(500, 2_000);
+    int? used = null;
+    string? Prompt(int size, int? ceiling)
+    {
+        used = null;
+        try { return TaskPrompts.Implement("", task, board, contract: true, context: new PromptContext(Memory(size), budget, ceiling, t => used = t)); }
+        catch (ContextRefusedException e) { return "REFUSED " + e.Message; }
+    }
+    Check(Prompt(200, 12_000)!.Contains("keeps every item") && used is null, "within the budget nothing grows");
+    var grown = Prompt(3_000, 12_000)!;
+    Check(!grown.StartsWith("REFUSED") && used is > 500 and <= 12_000 && grown.Contains(Memory(3_000).Blueprint[0].Text), $"essentials over the budget run with a larger one, whole, and it is recorded ({used})");
+    Check(Prompt(3_000, null)!.StartsWith("REFUSED") && used is null, "without a maximum it is refused as before");
+    var tooMuch = Prompt(60_000 / 2, 4_000)!;
+    Check(tooMuch.StartsWith("REFUSED") && tooMuch.Contains("4,000") && used is null, "past the maximum it is refused, naming it: " + tooMuch);
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASSED" : $"{failures} FAILED");
 return failures == 0 ? 0 : 1;
