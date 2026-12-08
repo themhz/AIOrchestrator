@@ -337,7 +337,10 @@ public sealed partial class ProjectReport
         var tasks = board.Tasks;
         var running = p.Status == ProjectStatus.Running;
         var stopped = p.Status is ProjectStatus.Stopped or ProjectStatus.Failed or ProjectStatus.NeedsAttention or ProjectStatus.AwaitingApproval;
-        var reason = stopped && Enum.TryParse<HumanReasonKind>(p.RepairState?.Reason, out var kind) ? kind : (HumanReasonKind?)null;
+        // at the final review with every finding dismissed: the stored message still lists them, so it is not repeated here
+        var answered = p.Status == ProjectStatus.NeedsAttention && p.Phase == ProjectPhase.FinalReview && board.FinalFindingsAnswered && tasks.All(t => t.State == TaskState.Completed);
+        var dismissed = p.Issues.Count(i => i.Source == Issue.Review && i.Status == IssueStatus.Dismissed);
+        var reason = stopped && !answered && Enum.TryParse<HumanReasonKind>(p.RepairState?.Reason, out var kind) ? kind : (HumanReasonKind?)null;
         var blocked = tasks.Where(t => t.State == TaskState.Blocked).ToList();
         var byUser = p.Status == ProjectStatus.Stopped && p.Message == "Stopped by the user.";
         var (spent, unpriced) = RepairSpend.Of(board);
@@ -356,6 +359,7 @@ public sealed partial class ProjectReport
             ProjectStatus.AwaitingApproval => p.Phase == ProjectPhase.PlanApproval ? "Waiting for you: approve the plan" : "Waiting for you: accept a task",
             ProjectStatus.Stopped => byUser ? "Stopped by you" : "Stopped",
             ProjectStatus.Failed => "Stopped by an error",
+            _ when answered => "Nothing is open: ready to finish",
             _ => reason switch
             {
                 HumanReasonKind.Budget => "Stopped: the repair budget is used up",
@@ -371,11 +375,14 @@ public sealed partial class ProjectReport
         var why = p.Status switch
         {
             ProjectStatus.Running => "Agents are working. The result is judged when they finish.",
-            ProjectStatus.Completed => open.Count == 0 ? "The final review approved the application." : "It was completed, and problems were recorded since.",
+            ProjectStatus.Completed => open.Count > 0 ? "It was completed, and problems were recorded since."
+                : dismissed == 0 ? "The final review approved the application."
+                : $"Nothing is open. {(dismissed == 1 ? "1 finding of the final review was" : dismissed + " findings of the final review were")} dismissed by you and not corrected.",
             ProjectStatus.Idle => "Nothing has run yet.",
             ProjectStatus.AwaitingApproval => p.Phase == ProjectPhase.PlanApproval ? "No task is built before you approve the plan." : "The next work waits until you accept the task or send it back.",
             ProjectStatus.Stopped => byUser ? "You pressed Stop. Nothing that was done is lost." : Said(),
             ProjectStatus.Failed => "An error stopped the run: " + Said(),
+            _ when answered => "You dismissed what the final review found. Press Continue: the project is closed without a new review, unless the code has changed since it.",
             _ => reason switch
             {
                 HumanReasonKind.Budget when unpriced == 0 && policy is not null => $"The automatic repair used about {N(spent)} of the {N(policy.MaxCredits)} estimated credits you authorized, so it does not start another round.",
@@ -400,7 +407,7 @@ public sealed partial class ProjectReport
         if (correcting > 0) unfinished.Add($"{Of(correcting, total)} being corrected.");
         if (notBuilt > 0) unfinished.Add($"{Of(notBuilt, total)} not built.");
         if (notVerified > 0) unfinished.Add($"{Of(notVerified, total)} built but not confirmed to work.");
-        if (p.Status != ProjectStatus.Completed && p.Status != ProjectStatus.Idle && p.FinalVerdict != "approved") unfinished.Add("The final review has not approved the application.");
+        if (p.Status != ProjectStatus.Completed && p.Status != ProjectStatus.Idle && p.FinalVerdict != "approved" && !answered) unfinished.Add("The final review has not approved the application.");
 
         var (usable, usableText) = Usable(input, open, notBuilt, total);
 
@@ -413,6 +420,7 @@ public sealed partial class ProjectReport
                 if (p.Phase == ProjectPhase.PlanApproval) Do("Approve or reject the plan.", new NavTarget(NavPlace.PlanApproval));
                 else Do("Accept the task or send it back.", new NavTarget(NavPlace.Acceptance, board.AwaitingAcceptance.FirstOrDefault()?.Id));
             }
+            if (answered) Do("Press Continue to finish the project.", new NavTarget(NavPlace.Continue));
             if (p.Status != ProjectStatus.Completed)
             {
                 foreach (var t in blocked.Take(3))

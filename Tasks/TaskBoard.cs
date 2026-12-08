@@ -1148,6 +1148,12 @@ public sealed class TaskBoard
     // also after an approval that left issues open: it may not have said anything about them
     public bool CanRepeatFinalReview => Project.FinalVerdict == "rejected" || Project.FinalVerdict == "approved" && IssueRegistry.Blocking(this).Count > 0;
 
+    // The latest final review rejected the application and named what is wrong, and none of it (nor anything else) is open any more: the person answered it.
+    // The same code is then not reviewed again to say so: Continue closes the project. A rejection that names no finding is never answered this way.
+    // (A recovered review is older than FinalAt: its findings are the ones the recovery listed.)
+    public bool FinalFindingsAnswered => Project.FinalVerdict == "rejected" && Project.FinalKey is { } key && IssueRegistry.Blocking(this).Count == 0
+        && Project.Issues.Any(i => i.Source == Issue.Review && (key.StartsWith(RepairRecovery.Reviewed, StringComparison.Ordinal) || i.Sightings.Any(s => s.At >= Project.FinalAt)));
+
     // The person asks for the final review again although the code and the evidence have not changed.
     public string? RepeatFinalReview()
     {

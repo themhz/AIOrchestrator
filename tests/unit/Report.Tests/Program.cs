@@ -242,6 +242,23 @@ Console.WriteLine("A change that waits for the person");
     Check(Report(b, m).Situation.Next.Any(n => n.Go is { Place: NavPlace.Change, Id: "CH1" } g && g.Label == "Open the change"), "a change that needs an answer");
 }
 
+Console.WriteLine("Every finding dismissed");
+{
+    var (b, m) = Project();
+    IssueRegistry.Ingest(b, [Found("R5", "Search misses products", "The search misses products.")], "p", new HashSet<string>());
+    (b.Project.Status, b.Project.Phase, b.Project.Message) = (ProjectStatus.NeedsAttention, ProjectPhase.FinalReview, "The final review was not repeated. Its findings: - R5: The search misses products.");
+    (b.Project.FinalVerdict, b.Project.FinalKey, b.Project.FinalAt) = ("rejected", "k", DateTime.UtcNow.AddMinutes(-1));
+    IssueRegistry.Dismiss(b, "IS1");
+    var s = Report(b, m).Situation;
+    Check(s.Headline == "Nothing is open: ready to finish", "the headline says it can be finished", s.Headline);
+    Check(s.Why.Contains("dismissed") && s.Why.Contains("without a new review") && !s.Why.Contains("not repeated"), "and why, instead of the old findings", s.Why);
+    Check(s.Next is [{ Go.Place: NavPlace.Continue }], "one thing to do: Continue", string.Join(" | ", s.Next.Select(n => n.Text)));
+    Check(!s.Unfinished.Any(u => u.Contains("final review")), "the answered review is not listed as unfinished", string.Join(" | ", s.Unfinished));
+    (b.Project.Status, b.Project.Phase, b.Project.FinalVerdict, b.Project.Message) = (ProjectStatus.Completed, ProjectPhase.Done, "approved", null);
+    var done = Report(b, m).Situation;
+    Check(done.Headline == "Finished" && done.Why.Contains("1 finding") && done.Why.Contains("dismissed") && done.Why.Contains("not corrected"), "a finished project does not claim what was dismissed was approved", done.Why);
+}
+
 Console.WriteLine("Every destination exists on the page");
 {
     var root = new DirectoryInfo(AppContext.BaseDirectory);

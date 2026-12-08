@@ -1522,6 +1522,48 @@ try
             var after = await Continue(dir, board);
             Check(after.Status == ProjectStatus.Completed && board.Project.Issues[0].Status == IssueStatus.Resolved, "an evidence-backed assessment closes it: " + after.Message);
         }
+        void RepairOn(TaskBoard board)
+        {
+            var status = board.Project.Status;
+            board.Project.Status = ProjectStatus.Stopped;      // the person saves it while the project is not running
+            if (board.SetRepair(new RepairPolicy { Enabled = true, MaxRounds = 1, MaxCredits = 100 }) is { } no) throw new Exception(no);
+            board.Project.Status = status;
+        }
+        // the person's answer to every finding ends the matter: no second review is needed to close the project
+        {
+            var verdict = Found(("R1", "the stock goes stale", "defect"), ("R1", "the total is rounded wrongly", "defect"));
+            var (dir, board, folder, _) = await Setup(final: _ => verdict);
+            await Run(dir);
+            Check(LastFinal().Contains("[AC1] works"), "the final reviewer gets the text of every acceptance criterion, by its id");
+            IssueRegistry.Dismiss(board, "IS1");
+            var one = await Continue(dir, board);
+            Check(one.Status == ProjectStatus.NeedsAttention && Finals() == 1, "one of two findings dismissed: the other still keeps the project open: " + one.Status);
+            IssueRegistry.Dismiss(board, "IS2");
+            var answered = await Continue(dir, board);
+            Check(answered.Status == ProjectStatus.Completed && Finals() == 1 && board.Project.Phase == ProjectPhase.Done && board.Project.FinalFeedback is null,
+                "every finding dismissed, same code: Completed without paying for another review: " + answered.Status + " " + answered.Message);
+        }
+        {
+            var verdict = Found(("R1", "which currency is meant is yours to say", "decision"));
+            var (dir, board, folder, _) = await Setup(final: _ => verdict);
+            RepairOn(board);
+            await Run(dir);
+            IssueRegistry.Dismiss(board, "IS1");
+            File.AppendAllText(Path.Combine(folder, "task-1.txt"), "something else");
+            verdict = JsonSerializer.Serialize(new { approved = false, problems = Array.Empty<object>(), feedback = "the shop does not feel finished" });
+            var changed = await Continue(dir, board);
+            Check(changed.Status == ProjectStatus.NeedsAttention && Finals() == 2, "changed code is reviewed again, and a rejection that names nothing is not an answered one: " + changed.Status);
+            var still = await Continue(dir, board);
+            Check(still.Status == ProjectStatus.NeedsAttention && Finals() == 2, "an older dismissed finding does not close a later rejection: " + still.Status + " " + still.Message);
+        }
+        {
+            var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "which currency is meant is yours to say", "decision")));
+            RepairOn(board);
+            await Run(dir);
+            IssueRegistry.Dismiss(board, "IS1");
+            var r = await Continue(dir, board);
+            Check(r.Status == ProjectStatus.Completed && Finals() == 1 && board.Project.RepairState?.Reason is null, "with automatic repair on too: " + r.Status + " " + r.Message);
+        }
         {
             var verdict = Found(("R1", "the stock goes stale", "defect"));
             var (dir, board, _, _) = await Setup(final: _ => verdict, commands: "");

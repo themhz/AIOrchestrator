@@ -221,7 +221,8 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   closed only on evidence (its own check passes, a reviewer names it and shows what was seen, or you decide) - never because a later review does not mention it.
   Saving the repair settings **is your authorization**, in rounds (3 proposed, at most 10) and estimated credits (120 proposed): the app then plans corrective tasks for
   the open issues, runs them, verifies and reviews again, until the project is complete or you are needed (a limit is reached, a round makes no progress, or a decision
-  is yours). A project that stopped before the app kept this list can be **recovered**: a preview first, nothing is reset, no agent runs.
+  is yours). A project that stopped before the app kept this list can be **recovered**: a preview first, nothing is reset, no agent runs. When you have dismissed every
+  finding of the last final review and the code has not changed, **Continue** completes the project without another review.
 - **Browser testing** (Waterfall, per project): a Developer *asks* for a check by writing `.aio/browser/task-N.json`; the app validates it as untrusted data, starts your
   application with the command **you** configured and drives headless Chromium at desktop, tablet and mobile widths, only on the addresses you authorized. It reports
   failed steps, console and page errors, failed requests, horizontal overflow, broken images and screenshots. A failed check goes back to the Developer; a broken test

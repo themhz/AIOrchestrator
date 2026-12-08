@@ -94,11 +94,13 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         return sb.ToString();
     }
 
-    // The final review of a waterfall project: the work is in the project folder itself (no branch, no Git diff).
+    // The final review of a waterfall project: the work is in the project folder itself (no branch, no Git diff). Each task comes with its acceptance criteria
+    // and their ids: the browser results name those ids, and a reviewer who has only the ids reports the criteria as unconfirmed.
     public static string FinalPrompt(string requirements, IEnumerable<TaskItem> tasks, PromptLimits limits, bool contract = false) =>
         $"Requirements:\n{requirements.Trim()}\n\nFinal review of the application. You are in a READ-ONLY view of the project folder, which contains the work of every completed task. " +
         "Check it against EVERY requirement above: is everything that was asked there, does it fit together, is anything missing or broken? You cannot change any file.\n\n" +
-        "Tasks (all Completed):\n" + string.Join("\n", tasks.Select(t => $"- {t.Id}: {t.Title}")) +
+        "Tasks (all Completed), with their acceptance criteria:\n" + string.Join("\n", tasks.Select(t => $"- {t.Id}: {t.Title}"
+            + string.Concat(t.AcceptanceCriteria.Select((c, i) => $"\n    - {(i < t.CriteriaIds.Count ? $"[{t.CriteriaIds[i]}] " : "")}{c}")))) +
         "\n\n" + (contract ? FinalContractNote : FinalJsonNote + " (required when not approved)\"}") +
         $"\nKeep the feedback short and concrete: at most {limits.SummaryWords * 2} words.";
 
@@ -595,7 +597,13 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             var key = verified.Key(listed);
             if (p.FinalKey == key && p.FinalVerdict == "approved") { p.FinalOwed = false; return await Approved(verified); }
             if (p.FinalKey == key || p.FinalKey == RepairRecovery.Reviewed + verified.Print!.Meaning)
-                return await RepairOrEnd(verified, $"The final review was not repeated: neither the code nor the verification evidence changed since it. Its findings: {Cut(p.FinalFeedback, 600)}");
+            {
+                if (!board.FinalFindingsAnswered)
+                    return await RepairOrEnd(verified, $"The final review was not repeated: neither the code nor the verification evidence changed since it. Its findings: {Cut(p.FinalFeedback, 600)}");
+                // the same outcome as a review that names only what the person has dismissed
+                (p.FinalKey, p.FinalVerdict, p.FinalOwed, p.FinalFeedback, p.FinalRequirements) = (key, "approved", false, null, []);
+                return await Approved(verified);
+            }
             if (OverRepairBudget() is { } over) return await Intervene(over);
 
             repairLive?.Stage("review", StepStatus.Running, "the Reviewer is judging the verified code");
