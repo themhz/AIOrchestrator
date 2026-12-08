@@ -59,6 +59,6 @@ public static partial class Redaction
     // (so max_tokens: 100 or token_count = 3 are left alone)
     // The match starts at the secret word: the rest of the name before it (MY_, aws_) stays as written - the same result as before - and the
     // rule runs in linear time (a leading \b[\w.-]* rescanned the rest of the text from every word boundary).
-    [GeneratedRegex("""(?i)((?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|secret[_-]?key|credentials?|private[_-]?key)"?)(\s*[=:]\s*)(?:"[^"]{4,}"|'[^']{4,}'|[^\s"',;]{4,})""")]
+    [GeneratedRegex("""(?i)((?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|secret[_-]?key|app[_-]?key|credentials?|private[_-]?key)"?)(\s*[=:]\s*)(?:"[^"]{4,}"|'[^']{4,}'|[^\s"',;]{4,})""")]
     private static partial Regex SecretAssignment();
 }

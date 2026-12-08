@@ -165,7 +165,16 @@ try
             var held = await weak.RunAsync("echo ran> ran.txt", ws, TimeSpan.FromSeconds(60), CancellationToken.None);
             Check(held is { Refused: true, Exit: null, Infra: not null } && !File.Exists(Path.Combine(ws, "ran.txt")), $"and the command itself is never started there ({held.Refused} {held.Exit})");
             var slow = await sandbox.RunAsync("ping -n 30 127.0.0.1 >nul", ws, TimeSpan.FromSeconds(3), CancellationToken.None);
-            Check(slow.Infra is not null && slow.Infra.Contains("timed out"), "a command that runs too long is stopped");
+            Check(slow.Infra is not null && slow.Infra.Contains("timed out") && slow.TimedOut, "a command that runs too long is stopped");
+
+            // the output is told while the command runs, each stream as itself, and never the network check's own line
+            var seen = new List<(string Line, bool Error, DateTime At)>();
+            var told = await sandbox.RunAsync("cmd /c \"echo first& echo oops 1>&2& ping -n 5 127.0.0.1 >nul& echo last\"", ws, TimeSpan.FromSeconds(60),
+                (line, error) => { lock (seen) seen.Add((line.Trim(), error, DateTime.UtcNow)); }, CancellationToken.None);
+            var end = DateTime.UtcNow;
+            Check(told.Exit == 0 && seen.Any(s => s is { Line: "first", Error: false }) && seen.Any(s => s is { Line: "oops", Error: true }) && seen.Any(s => s.Line == "last") && !seen.Any(s => s.Line.Contains("AIO-NETWORK")),
+                $"every line is told, stderr as stderr ({told.Exit}: {string.Join(" / ", seen.Select(s => s.Line))})");
+            Check(seen.Count > 0 && end - seen.First(s => s.Line == "first").At > TimeSpan.FromSeconds(2), "and as it is printed, not when the command ends");
         }
     }
 }

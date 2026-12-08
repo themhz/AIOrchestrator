@@ -739,3 +739,31 @@ button:focus-visible, .dash-panel [tabindex]:focus-visible { outline: 2px solid 
 .hist-copy.is-copied::after { content: " ✓ Copied"; color: #56d364; }
 .hist-copy.is-copy-failed::after { content: " ✗ Not copied"; color: #ff7b72; }
 .hist-row { flex-wrap: nowrap; }
+
+/* What the Orchestrator itself is doing (OperationPanel.razor) */
+.op { --c: #3b6fd4; margin: 10px 0; padding: 10px 12px; border: 1px solid #343a43; border-left: 3px solid var(--c); border-radius: 8px; background: #1a1e24; font-size: .82rem; flex: none; }
+.op:focus { outline: none; } .op.is-done { --c: #3fb950; } .op.is-failed { --c: #f85149; } .op.is-stopped { --c: #8b95a3; }
+.op-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.op-head .op-state { color: var(--c); font-weight: 600; } .op-head .op-copy { margin: 0 0 0 auto; padding: 3px 10px; font-size: .76rem; }
+.op-copy.is-copied { border-color: #3fb950; } .op-copy.is-copy-failed { border-color: #f85149; }
+.op-muted { color: #9aa4b2; }
+.op-bar { width: 100%; height: 6px; margin-top: 8px; accent-color: #3b6fd4; }
+.op-message { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.op-body summary { margin-top: 6px; cursor: pointer; color: #9aa4b2; }
+.op-stages { list-style: none; margin: 8px 0 0; padding: 0; }
+.op-stage { --s: #8b95a3; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 2px 0; }
+.op-stage.is-running { --s: #3b6fd4; } .op-stage.is-passed { --s: #3fb950; } .op-stage.is-failed { --s: #f85149; }
+.op-badge { width: 62px; flex: none; color: var(--s); font-weight: 600; }
+.op-stage.is-running .op-name { font-weight: 600; }
+.op-detail { color: #9aa4b2; overflow-wrap: anywhere; }
+.op-current { margin-top: 8px; padding: 6px 8px; border-radius: 6px; background: #22272e; }
+.op-current code, .op-commands code { overflow-wrap: anywhere; }
+.op-quiet { margin: 4px 0 0; }
+.op-commands { width: 100%; margin-top: 8px; border-collapse: collapse; }
+.op-commands th, .op-commands td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid #2c333c; vertical-align: top; }
+.op-commands tr.is-failed td:last-child { color: #f85149; } .op-commands tr.is-passed td:last-child { color: #3fb950; }
+.op-lines { margin: 8px 0 4px; }
+.op-logbox { display: flex; flex-direction: column-reverse; max-height: 260px; overflow: auto; border-radius: 6px; background: #101216; }   /* reversed: stays at the end as lines arrive */
+.op-log { padding: 6px 8px; font-family: Consolas, monospace; font-size: .76rem; }
+.op-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.op-line.is-err { color: #f0a9a4; } .op-line.is-app { color: #8fb4f0; }

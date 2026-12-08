@@ -710,6 +710,7 @@
                 var pj = board.Project;
                 var blocker = ProjectBlocker();
                 var progress = TaskProgress;
+                <OperationPanel Folder="@workspace" OnChanged="OnOperationChanged" />
                 @if (board.EffectiveMode == ProjectMode.Waterfall)
                 {
                     <p class="mcp-meta proj-intro">The Architect plans from the Requirements and the Project Manager turns the plan into tasks, which wait for your approval. Once you approve them, the Developers build them one at a time, in the plan's order, directly in the Project Workspace; the Reviewer reviews and tests every task, and finally checks the whole application against the Requirements. No Git is needed.</p>
@@ -1096,6 +1097,7 @@
             </header>
             <div class="dash-body">
                 <DashStrip Model="dm" />
+                <OperationPanel Folder="@workspace" Compact="true" OnChanged="OnOperationChanged" />
                 @if (BudgetPauseText is { } pausedFor) { <p class="dash-strip-message is-alert dash-paused"><span class="alert-mark" aria-hidden="true">!</span> @pausedFor</p> }
                 @if (alertLastProblem is not null) { <p class="hint dash-alert-problem">@alertLastProblem</p> }
                 @if (projNotice is not null) { <p class="@(projNoticeIsError ? "hint" : "mcp-meta") dash-notice">@projNotice</p> }
@@ -2323,7 +2325,7 @@
                         }
                     </div>
                 }
-                @if (projBusy && rcRecord is not null) { <p class="mcp-meta rc-busy">Recovering: the verification commands are running...</p> }
+                @if (LiveOperations.IsRecovering(workspace)) { <p class="mcp-meta rc-busy">Recovering: every stage and its output are shown at the top. You can open the dashboard or close this page: it goes on.</p> }
                 @if (rcError is not null) { <p class="hint rc-error">@rcError</p> }
                 @if (rcNotice is not null) { <p class="mcp-meta rc-notice">@rcNotice</p> }
             </details>

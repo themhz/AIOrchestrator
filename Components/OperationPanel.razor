@@ -1,0 +1,152 @@
+@* What the Orchestrator itself is doing for this project folder (LiveOperations.cs): stages, the command that runs, what it prints, how it ended.
+   It reads the shared registry once a second and re-renders only itself, so every page of the project shows it - also one opened while it already runs. *@
+@implements IDisposable
+
+@if (view is { } o)
+{
+    var now = DateTime.UtcNow;
+    <section class="op is-@o.Outcome.ToString().ToLowerInvariant()" data-op="@o.Kind" data-outcome="@o.Outcome" aria-label="@o.Title" tabindex="-1" @ref="section">
+        <header class="op-head">
+            <strong class="op-title">@o.Title</strong>
+            <span class="op-state">@(o.Running ? "Running" : o.Outcome == OperationOutcome.Done ? "Finished" : o.Outcome.ToString()) · @OperationView.Duration((o.EndedAt ?? now) - o.StartedAt)</span>
+            <span class="op-count">@o.Finished of @o.Stages.Count stages finished</span>
+            <span class="op-muted">started @OperationView.Clock(o.StartedAt)</span>
+            <button type="button" class="secondary op-copy" data-copy="op-report-@o.Id">Copy logs</button>
+        </header>
+        @if (o.Running)
+        {
+            @* no value: how far a command or a check is cannot be measured *@
+            <progress class="op-bar" aria-label="Working. How long it takes is not known."></progress>
+        }
+        @if (o.Message is not null) { <p class="op-message @(o.Outcome == OperationOutcome.Done ? "mcp-meta" : "hint")">@o.Message</p> }
+        <details class="op-body" open="@open">
+            <summary>Stages, commands and output</summary>
+            <ol class="op-stages">
+                @foreach (var s in o.Stages)
+                {
+                    <li class="op-stage is-@s.Status.ToString().ToLowerInvariant()" data-stage="@s.Id" data-status="@s.Status">
+                        <span class="op-badge">@s.Status</span>
+                        <span class="op-name">@s.Name</span>
+                        @if (s.StartedAt is { } at) { <span class="op-muted">@OperationView.Duration((s.EndedAt ?? now) - at)</span> }
+                        @if (s.Detail is not null) { <span class="op-detail">@s.Detail</span> }
+                    </li>
+                }
+            </ol>
+            @if (o.Current is { } c)
+            {
+                <div class="op-current">
+                    <div><span class="op-muted">Now running</span> <code>@c.Command</code></div>
+                    <div class="op-muted">started @OperationView.Clock(c.StartedAt) · running for @OperationView.Duration(c.Elapsed(now)) · last output @(c.LastOutputAt is { } last ? OperationView.Duration(now - last) + " ago" : "none yet")@(c.Limit is { } limit ? " · time limit " + OperationView.Duration(limit) : "")</div>
+                    @if (c.Quiet(now))
+                    {
+                        <p class="hint op-quiet">No output for @OperationView.Duration(c.Silent(now)). It may be working without printing, or be stuck@(c.Limit is { } l ? $"; it is stopped at its time limit, in {OperationView.Duration(l - c.Elapsed(now))}" : "").</p>
+                    }
+                </div>
+            }
+            @if (!Compact && o.Commands.Any(x => !x.Running))
+            {
+                <table class="op-commands">
+                    <thead><tr><th>Command</th><th>Started</th><th>Took</th><th>Exit code</th><th>Result</th></tr></thead>
+                    <tbody>
+                        @foreach (var done in o.Commands.Where(x => !x.Running))
+                        {
+                            <tr class="@(done.Failed ? "is-failed" : "is-passed")">
+                                <td><code>@done.Command</code></td>
+                                <td>@OperationView.Clock(done.StartedAt)</td>
+                                <td>@OperationView.Duration(done.Elapsed(now))</td>
+                                <td>@(done.Exit?.ToString() ?? "none")</td>
+                                <td>@(done.Failed ? done.Error ?? "Failed" : "Passed")</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            }
+            <p class="op-muted op-lines">Output: @o.Log.Count line(s)@(o.Log.Count > Shown ? $", the last {Shown} shown" : "")@(o.Dropped > 0 ? $", {o.Dropped} earlier one(s) not kept" : ""). Secrets are redacted.</p>
+            <div class="op-logbox" tabindex="0">
+                <div class="op-log">
+                    @foreach (var line in o.Log.TakeLast(Shown))
+                    {
+                        <div class="op-line is-@line.Source"><span class="op-muted">@OperationView.Clock(line.At)</span> @line.Text</div>
+                    }
+                </div>
+            </div>
+        </details>
+        <pre id="op-report-@o.Id" class="op-report" hidden>@report</pre>
+    </section>
+}
+
+@code {
+    private const int Shown = 200;
+
+    [Parameter] public string? Folder { get; set; }
+    [Parameter] public bool Compact { get; set; }
+    // an operation of this folder started or ended: the page locks or unlocks, or reads the project again
+    [Parameter] public EventCallback<OperationView> OnChanged { get; set; }
+
+    private OperationView? view;
+    private string report = "";        // the text "Copy logs" gives: built when something happens, and every few seconds while nothing does
+    private DateTime reportAt;
+    private (string? Id, long Version) read;
+    private (string? Id, bool Running) told;
+    private bool open;                 // decided when an operation is first seen, then left to the person
+    private string? openFor;
+    private Timer? timer;
+    private ElementReference section;
+    private bool bringIntoView;        // a recovery that starts now is shown, wherever the person scrolled to press Confirm
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!bringIntoView || view is null) return;
+        bringIntoView = false;
+        try { await section.FocusAsync(); }
+        catch (Exception ex) when (ex is JSException or JSDisconnectedException or InvalidOperationException or ObjectDisposedException) { }
+    }
+
+    protected override void OnInitialized()
+    {
+        Read();
+        told = (view?.Id, view?.Running ?? false);
+        timer = new Timer(_ => _ = InvokeAsync(TickAsync), null, 1000, 1000);
+    }
+
+    protected override void OnParametersSet() => Read();
+
+    // true when what is shown may differ (also: the times of a running operation move)
+    private bool Read()
+    {
+        var operation = LiveOperations.Find(Folder);
+        if (operation is null)
+        {
+            var had = view is not null;
+            (view, read) = (null, default);
+            return had;
+        }
+        var latest = (operation.Id, operation.Version);
+        if (latest == read)
+        {
+            if (view?.Running != true) return false;
+            if (DateTime.UtcNow - reportAt >= TimeSpan.FromSeconds(5)) (report, reportAt) = (view.Report(), DateTime.UtcNow);
+            return true;
+        }
+        (read, view) = (latest, operation.View());
+        (report, reportAt) = (view.Report(), DateTime.UtcNow);
+        if (openFor != view.Id) (openFor, open) = (view.Id, view.Running);
+        return true;
+    }
+
+    private async Task TickAsync()
+    {
+        try
+        {
+            if (!Read()) return;
+            var changed = view is not null && told != (view.Id, view.Running);
+            if (changed) (told, bringIntoView) = ((view!.Id, view.Running), view is { Running: true, Kind: OperationKind.Recovery });
+            StateHasChanged();
+            if (!changed) return;
+            await OnChanged.InvokeAsync(view!);
+        }
+        catch (ObjectDisposedException) { /* the page is gone; the operation goes on */ }
+    }
+
+    public void Dispose() => timer?.Dispose();
+}

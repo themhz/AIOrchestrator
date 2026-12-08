@@ -60,13 +60,15 @@ public static class FinalVerification
 {
     public static async Task<VerifiedState> RunAsync(VerificationService commands, BrowserGate? browser, TaskBoard board, string workspace, CancellationToken ct)
     {
+        var live = commands.Live;
         // The application's own run may write source files (a generated file on first start): then everything is verified once more on the new code.
         for (var attempt = 1; ; attempt++)
         {
+            live?.Stage("browser", StepStatus.Pending);
             var report = await commands.RunAsync(board.Project.VerifyCommands, ct);
-            if (report.Infra is not null || !report.Passed) return new(report, null, report.Infra);
-            if (browser is null) return new(report, null, null);
-            var sweep = await browser.SweepAsync(board.Tasks.ToList(), report.Print!.Strict, ct);
+            if (report.Infra is not null || !report.Passed) { live?.Stage("browser", StepStatus.Skipped, "the build and test commands did not pass"); return new(report, null, report.Infra); }
+            if (browser is null) { live?.Stage("browser", StepStatus.Skipped, "no browser checks are set up for this project"); return new(report, null, null); }
+            var sweep = await browser.SweepAsync(board.Tasks.ToList(), report.Print!.Strict, ct, live);
             if (sweep.Infra is not null) return new(report, sweep, "the browser check could not run: " + sweep.Infra);
             var (after, why) = WorkspacePrint.Of(workspace, board.Project.CheckpointExcludes);
             if (after is null) return new(report, sweep, "the project's files cannot be read: " + why);

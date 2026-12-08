@@ -10,7 +10,7 @@ public partial class Home
     private bool projOpen;
     private string pjArchitect = "", pjReviewer = "";
     private HashSet<string> pjDevs = [];
-    private bool projConfirmApprove, projConfirmReset, projBusy;   // (projNotice / projNoticeIsError: shared with the run, see Home.LiveRun.cs)
+    private bool projConfirmApprove, projConfirmReset, busyHere;   // (projNotice / projNoticeIsError: shared with the run, see Home.LiveRun.cs)
     private GitInfo? projGit;
     private MergePreview? projPreview;      // what the approval would merge: the exact commit, the files (sensitive ones flagged) and the diff
     private string? projPreviewError;
@@ -61,7 +61,10 @@ public partial class Home
         await InvokeAsync(StateHasChanged);
     }
 
-    private ProjectDirector NewDirector() => new(board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save, memoryStore: ProjectMemoryStore.Default, checkpointStore: CheckpointStore.Default);
+    // busy here (a restore, an integration), or a recovery of this project folder running on the server, whichever page started it
+    private bool projBusy { get => busyHere || LiveOperations.IsRecovering(workspace); set => busyHere = value; }
+
+    private ProjectDirector NewDirector(TaskBoard? on = null) => new(on ?? board!, nodes.ToDictionary(n => n.Id, n => n.Agent), requirements, workspace!, wfName!, TaskStore.Save, memoryStore: ProjectMemoryStore.Default, checkpointStore: CheckpointStore.Default);
 
     // The panel shows long memory texts shortened (the memory itself keeps them whole; an entry can show all of it).
     private const int MemoryExcerptChars = 400;
@@ -261,6 +264,7 @@ public partial class Home
     {
         if (running) return "Another run is in progress.";
         if (board is null) return wfName is null ? "Save the workflow first: a project belongs to a saved workflow." : "The task board is not available.";
+        if (LiveOperations.IsRecovering(workspace)) return "A recovery of this project is running: wait until it ends.";
         if (string.IsNullOrWhiteSpace(requirements)) return "Enter the Requirements first (they are the project).";
         var parallel = board.EffectiveMode == ProjectMode.Parallel;
         if (workspace is null) return parallel ? "A project needs a Project Workspace that is a Git repository." : "A project needs a Project Workspace.";

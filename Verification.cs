@@ -122,6 +122,7 @@ public static class WorkspacePrint
 public sealed record SandboxRun(int? Exit, string Output, string? Infra, long Ms)
 {
     public bool Refused { get; init; }        // the required restrictions could not be confirmed, so the command was NOT started (Infra says why)
+    public bool TimedOut { get; init; }       // it was stopped at its time limit
 }
 
 // Runs one authorized command confined to the project folder. The tests give a fake.
@@ -129,6 +130,8 @@ public interface ICommandSandbox
 {
     Task<string?> ProbeAsync(string workspace, CancellationToken ct);       // why commands cannot be run safely here, or null
     Task<SandboxRun> RunAsync(string command, string workspace, TimeSpan timeout, CancellationToken ct);
+    // The same run, telling every line as it is printed (true: on the error stream). One that cannot gives its output only at the end.
+    Task<SandboxRun> RunAsync(string command, string workspace, TimeSpan timeout, Action<string, bool> output, CancellationToken ct) => RunAsync(command, workspace, timeout, ct);
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -213,12 +216,16 @@ public sealed partial class VerificationService(ICommandSandbox sandbox, Verific
     [GeneratedRegex(@"could not resolve host|ENOTFOUND|EAI_AGAIN|network is unreachable|getaddrinfo failed|is not recognized as an internal or external command|operation not permitted|EPERM", RegexOptions.IgnoreCase)]
     private static partial Regex Environmental();
 
+    // what the person sees of it while it runs (LiveOperations.cs)
+    public LiveOperation? Live { get; init; }
+
     // A result holds only for code that was there the whole time. A command may write files of its own, and the person may edit while it runs: then everything
     // runs once more (it costs no tokens).
     public async Task<VerificationReport> RunAsync(IReadOnlyList<VerifyCommand> commands, CancellationToken ct)
     {
         var (report, moved) = await OnceAsync(commands, ct);
         if (!moved) return report;
+        Live?.Note("The project's files changed while the commands ran: everything runs once more.");
         (report, moved) = await OnceAsync(commands, ct);
         return !moved ? report : new(report.Print, [], "The project's files changed while they were verified, twice, so no result holds for the code that is there. If a command writes them, add them to the project's excluded patterns.");
     }
@@ -234,17 +241,56 @@ public sealed partial class VerificationService(ICommandSandbox sandbox, Verific
         var fresh = new List<VerificationRecord>();
         string? infra = null, probed = null;
         var probeDone = false;
-        foreach (var command in commands.OrderBy(c => c.Kind == VerifyCommands.Build ? 0 : 1))
+        Live?.Stage("sandbox", StepStatus.Pending);
+        foreach (var kind in new[] { VerifyCommands.Build, VerifyCommands.Test })
+        {
+            Live?.Stage(kind, StepStatus.Pending);
+            if (!commands.Any(c => c.Kind == kind)) Live?.Stage(kind, StepStatus.Skipped, $"no {kind} command is authorized");
+        }
+        // the sandbox could not be confirmed: no command was or is started
+        (VerificationReport, bool) Unsafe(string reason)
+        {
+            Live?.Stage("sandbox", StepStatus.Failed, reason);
+            foreach (var kind in commands.Select(c => c.Kind).Distinct()) Live?.Stage(kind, StepStatus.Skipped, "not started: the sandbox is not confirmed");
+            return (new(before, [], "Verification commands cannot be run safely here: " + reason), false);
+        }
+        var ordered = commands.OrderBy(c => c.Kind == VerifyCommands.Build ? 0 : 1).ToList();
+        // a stage ends as soon as its last command did
+        void Close(VerifyCommand done)
+        {
+            if (!ReferenceEquals(ordered.Last(c => c.Kind == done.Kind), done)) return;
+            var mine = records.Where(r => r.Kind == done.Kind).ToList();
+            var bad = mine.FirstOrDefault(r => r.Outcome != VerificationOutcome.Passed);
+            Live?.Stage(done.Kind, bad is null ? StepStatus.Passed : StepStatus.Failed, bad is null ? $"{mine.Count} command(s) passed"
+                : bad.Outcome == VerificationOutcome.Failed ? $"{bad.Command} failed (exit {bad.Exit})" : $"{bad.Command} could not be verified (a problem of the environment)");
+        }
+        foreach (var command in ordered)
         {
             ct.ThrowIfCancellationRequested();
-            if (store.Passed(command.Command, before.Strict) is { } kept) { records.Add(kept); continue; }
-            if (!probeDone) (probed, probeDone) = (await sandbox.ProbeAsync(workspace, ct), true);
-            if (probed is not null) return (new(before, [], "Verification commands cannot be run safely here: " + probed), false);
+            if (store.Passed(command.Command, before.Strict) is { } kept)
+            {
+                records.Add(kept);
+                Live?.Note($"{command.Kind} `{command.Command}` passed earlier on exactly this code: not run again.");
+                Close(command);
+                continue;
+            }
+            if (!probeDone)
+            {
+                Live?.Stage("sandbox", StepStatus.Running, "checking that nothing can be sent out and nothing written outside the project folder");
+                (probed, probeDone) = (await sandbox.ProbeAsync(workspace, ct), true);
+                if (probed is null) Live?.Stage("sandbox", StepStatus.Passed, "no outgoing connection, no write outside the project folder");
+            }
+            if (probed is not null) return Unsafe(probed);
             running?.Invoke(command.Command);
+            var limit = TimeSpan.FromSeconds(command.TimeoutSeconds);
+            Live?.Stage(command.Kind, StepStatus.Running, command.Command);
+            var shown = Live?.Command(command.Kind, command.Command, limit);
             SandboxRun run;
-            try { run = await sandbox.RunAsync(command.Command, workspace, TimeSpan.FromSeconds(command.TimeoutSeconds), ct); }
+            try { run = shown is null ? await sandbox.RunAsync(command.Command, workspace, limit, ct) : await sandbox.RunAsync(command.Command, workspace, limit, shown.Output, ct); }
             finally { running?.Invoke(null); }
-            if (run.Refused) return (new(before, [], "Verification commands cannot be run safely here: " + run.Infra), false);
+            if (shown is { HasOutput: false }) foreach (var line in run.Output.ReplaceLineEndings("\n").TrimEnd('\n').Split('\n').Where(l => l.Length > 0)) shown.Output(line, false);
+            shown?.Done(run.Exit, run.Infra);
+            if (run.Refused) return Unsafe(run.Infra ?? "the sandbox refused the command");
             var tail = Redaction.Redact(run.Output.Length <= VerificationStore.MaxTail ? run.Output : run.Output[^VerificationStore.MaxTail..]);
             var outcome = run.Infra is not null || run.Exit is null ? VerificationOutcome.Infrastructure
                 : run.Exit == 0 ? VerificationOutcome.Passed
@@ -254,8 +300,12 @@ public sealed partial class VerificationService(ICommandSandbox sandbox, Verific
             records.Add(record);
             fresh.Add(record);
             if (outcome == VerificationOutcome.Infrastructure)
-                infra ??= $"\"{command.Command}\" could not be verified ({(run.Infra ?? Line(tail))}). Run it yourself once if it needs to download something, then continue.";
+                infra ??= run.TimedOut
+                    ? $"\"{command.Command}\" was stopped at its time limit of {command.TimeoutSeconds} s. Run it yourself to see where it waits (a question it asks, a watch mode, a server it keeps running), fix that, then continue."
+                    : $"\"{command.Command}\" could not be verified ({(run.Infra ?? Line(tail))}). Run it yourself once if it needs to download something, then continue.";
+            Close(command);
         }
+        if (!probeDone) Live?.Stage("sandbox", StepStatus.Skipped, "no command had to run");
         var (after, whyAfter) = WorkspacePrint.Of(workspace, excludes);
         if (after is null) return (new(null, records, "The project's files cannot be read after the commands: " + whyAfter), false);
         foreach (var r in records) r.Print = after.Strict;

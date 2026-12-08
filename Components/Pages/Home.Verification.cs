@@ -32,20 +32,47 @@ public partial class Home
     // after a setting the preview depends on was saved
     private void RefreshRecovery() { if (board is not null && rcRecord is not null) rcPreview = RepairRecovery.Preview(board, rcRecord); }
 
+    // The recovery runs on the server, on a copy of the board of its own: closing, refreshing or leaving this page does not stop it, and every page of the
+    // project shows its progress (OperationPanel) and stays locked until it ends.
     private async Task RecoverAsync()
     {
         if (ProjectSettingsLocked || board is null || wfName is null || workspace is null || rcRecord is null) return;
         var key = RunKey;
-        if (!BeginRestore(key)) { rcError = "An agent run of this workflow is in progress (it may be shown in another window): wait for it to finish."; return; }
+        if (!BeginRestore(key)) { rcError = "An agent run or a recovery of this workflow is in progress (it may be shown in another window): wait for it to finish."; return; }
+        var (preview, record) = (rcPreview, rcRecord);
+        Task<(string? Error, string? Summary)> work;
+        try
+        {
+            var director = NewDirector(TaskStore.Load(wfName, workspace));
+            work = Task.Run(async () =>
+            {
+                try { return await director.RecoverAsync(record, CancellationToken.None); }
+                catch (Exception ex) { return ("The recovery failed: " + ex.Message, null); }
+                finally { EndRestore(key); }
+            });
+        }
+        catch (Exception ex) { EndRestore(key); rcError = "The recovery could not start: " + ex.Message; return; }
         (projBusy, rcError) = (true, null);
-        string? error = null, done = null;
-        try { (error, done) = await NewDirector().RecoverAsync(rcRecord, CancellationToken.None); }
-        catch (Exception ex) { error = "The recovery failed: " + ex.Message; LoadBoard(); EnsureVerifyForm(); }
-        finally { projBusy = false; EndRestore(key); }
-        (rcError, rcNotice) = (error, done);
-        if (error is null) (rcPreview, rcRecord) = (null, null);
-        LoadProjectMemory(); LoadEvidence();
-        await InvokeAsync(StateHasChanged);
+        var (error, done) = await work;
+        projBusy = false;
+        if (RunKey == key)
+        {
+            LoadBoard(); EnsureVerifyForm();
+            recoveryRead = LiveOperations.Find(workspace)?.Id;
+            (rcError, rcNotice) = (error, done);
+            if (error is not null) (rcPreview, rcRecord) = (preview, record);      // it can be confirmed again
+            LoadProjectMemory(); LoadEvidence(); LoadCheckpoints();
+        }
+        await SafeRenderAsync();
+    }
+
+    private string? recoveryRead;      // the recovery whose result this page already read (reading it again would drop its message)
+
+    // A recovery this page did not run itself (another tab, or the page was refreshed while it ran) changed the project: read it again.
+    private void OnOperationChanged(OperationView operation)
+    {
+        if (operation.Kind != OperationKind.Recovery || operation.Running || operation.Id == recoveryRead || busyHere || running) return;
+        LoadBoard(); EnsureVerifyForm(); LoadProjectMemory(); LoadEvidence(); LoadCheckpoints();
     }
 
     private void EnsureVerifyForm()

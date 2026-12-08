@@ -142,29 +142,57 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
 
     // ---- recovery of a project that stopped before there was an issue registry (RepairRecovery.cs). No agent runs. ----
 
+    // ---- what the person sees while the app itself works (LiveOperations.cs). The stages are in the order they really happen. ----
+    private static readonly (string, string)[] VerificationStages =
+        [("sandbox", "Checking sandbox restrictions"), ("build", "Running build commands"), ("test", "Running automated tests"), ("browser", "Running browser verification")];
+    private static readonly (string, string)[] RecoveryStages =
+        [("checkpoint", "Creating checkpoint"), .. VerificationStages, ("findings", "Importing previous findings"), ("evidence", "Updating verification evidence"), ("complete", "Completing recovery")];
+    private static readonly (string, string)[] RepairStages =
+        [("plan", "Planning the repair"), ("tasks", "Running the repair tasks"), .. VerificationStages, ("review", "Final review")];
+    private LiveOperation? repairLive;      // the automatic repair round that is going on
+
     public async Task<(string? Error, string? Summary)> RecoverAsync(ExecutionRecord record, CancellationToken ct)
     {
         if (checkpointStore is null) return ("Checkpoints are not kept for this project, so the recovery could not be undone: it is not done.", null);
         var preview = RepairRecovery.Preview(board, record);
         if (preview.Blocker is { } blocked) return (blocked, null);
-        var p = board.Project;
         ProjectMemory? memory = null;
         if (memoryStore is not null)
             try { memory = memoryStore.Load(workflow, board.Workspace); }
             catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) { return ("The project memory could not be read, so nothing was changed: " + ex.Message, null); }
 
-        var checkpoints = new CheckpointService(checkpointStore, board, workspace, CurrentMemoryJson);
+        if (LiveOperations.TryBegin(workspace, OperationKind.Recovery, "Project recovery", RecoveryStages) is not { } live)
+            return ("A recovery or a verification of this project folder is already running: its progress is shown. Nothing was started.", null);
+        try
+        {
+            var (error, summary) = await RecoverStagesAsync(live, preview, memory, ct);
+            live.Finish(error is null ? OperationOutcome.Done : ct.IsCancellationRequested ? OperationOutcome.Stopped : OperationOutcome.Failed, error ?? summary);
+            return (error, summary);
+        }
+        catch (Exception ex) { live.Finish(OperationOutcome.Failed, "The recovery failed: " + ex.Message); throw; }
+    }
+
+    private async Task<(string? Error, string? Summary)> RecoverStagesAsync(LiveOperation live, RecoveryPreview preview, ProjectMemory? memory, CancellationToken ct)
+    {
+        var p = board.Project;
+        live.Stage("checkpoint", StepStatus.Running, "saving the project as it is now, so the recovery can be undone");
+        var store = checkpointStore!;        // (RecoverAsync refused without one)
+        var checkpoints = new CheckpointService(store, board, workspace, CurrentMemoryJson);
         // is the code still what the latest final review saw? Only when nothing changed since a checkpoint taken before that review.
         var unchanged = checkpoints.List().LastOrDefault() is { } last && last.At <= preview.ReviewedAt && await checkpoints.ChangesSinceLastAsync(ct) is (null, { Count: 0 }, _);
         if (await checkpoints.TakeNowAsync("Before the repair recovery", ct) is { } notTaken)
+        {
+            live.Stage("checkpoint", StepStatus.Failed, notTaken);
             return ("Nothing was changed: " + notTaken, null);
+        }
         if (ct.IsCancellationRequested) return ("Stopped before anything was changed.", null);
+        live.Stage("checkpoint", StepStatus.Passed, "the project as it was before the recovery");
 
         var print = WorkspacePrint.Of(workspace, p.CheckpointExcludes).Print?.Meaning ?? "";
         var gate = p.Browser is not { Enabled: true } settings ? null
-            : new BrowserGate(settings, workspace, new BrowserEvidence(checkpointStore.BrowserPath(workflow, board.Workspace), checkpointStore.BrowserFolder(workflow, board.Workspace), workspace, p.CheckpointExcludes), BrowserDriver ?? new PlaywrightDriver());
-        var service = new VerificationService(Sandbox ?? new CodexSandbox(), new VerificationStore(checkpointStore.VerificationPath(workflow, board.Workspace)), workspace, p.CheckpointExcludes,
-            what => VerificationActivity.Set(board.Workspace, what));
+            : new BrowserGate(settings, workspace, new BrowserEvidence(store.BrowserPath(workflow, board.Workspace), store.BrowserFolder(workflow, board.Workspace), workspace, p.CheckpointExcludes), BrowserDriver ?? new PlaywrightDriver());
+        var service = new VerificationService(Sandbox ?? new CodexSandbox(), new VerificationStore(store.VerificationPath(workflow, board.Workspace)), workspace, p.CheckpointExcludes,
+            what => VerificationActivity.Set(board.Workspace, what)) { Live = live };
         VerifiedState verified;
         try { verified = await FinalVerification.RunAsync(service, gate, board, workspace, ct); }
         catch (OperationCanceledException) { return ("Stopped. Nothing was changed.", null); }
@@ -172,16 +200,21 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         if (verified.Infra is { } environment) return (Cut("Nothing was changed: verification could not run (a problem of the environment, not of the application). Fix it, then confirm again. " + environment, 900), null);
 
         // no finding is closed here: that a change covered its requirement and the commands pass says nothing about that finding. The next final review does.
+        live.Stage("findings", StepStatus.Running);
         RepairRecovery.Fill(board, preview, print);
         var settled = new List<string>();
         var waiting = preview.Fixed.Count + preview.Unconfirmed.Count;
+        live.Stage("findings", StepStatus.Passed, $"{preview.Open.Count} open and {waiting} earlier finding(s) of {preview.Reviews} final review(s)");
+        live.Stage("evidence", StepStatus.Running);
         IssueRegistry.Observe(board, verified);
         if (verified.Passed)
         {
             ChangeFlow.Establish(board, verified.Commands);
             settled.AddRange(ChangeFlow.Settle(board, memory, verified.Commands));
         }
+        live.Stage("evidence", StepStatus.Passed, !verified.Passed ? "verification fails, so nothing was closed" : settled.Count > 0 ? "changes closed: " + string.Join(", ", settled) : "verification passed");
 
+        live.Stage("complete", StepStatus.Running);
         p.FinalOwed = true;       // the application has not passed its final review
         // then that review is not paid for again (adjustment: no repeated review of the same code) - unless it still has findings only it can judge
         (p.FinalKey, p.FinalVerdict) = unchanged && verified.Passed && waiting == 0 ? (RepairRecovery.Reviewed + verified.Print!.Meaning, "rejected") : (null, null);
@@ -197,6 +230,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         if (memory is not null)
             try { memory.Observe(board); memoryStore!.Save(memory); }
             catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or IOException or UnauthorizedAccessException) { MemoryProblem = "The project memory could not be saved: " + ex.Message; }
+        live.Stage("complete", StepStatus.Passed, MemoryProblem ?? "the project is saved");
         return (null, summary);
     }
 
@@ -296,6 +330,19 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
 
     // Runs (or continues) the project from board.Project.Phase. The caller made board.Project.Status Running (BeginProject / ResumeProject).
     public async Task<ProjectResult> RunAsync(StepCallbacks cb, ExecutionRecorder recorder, AgentSessions sessions, PauseControl? pause, CancellationToken ct)
+    {
+        ProjectResult? result = null;
+        try { return result = await RunPhasesAsync(cb, recorder, sessions, pause, ct); }
+        finally
+        {
+            // however the run ends, a repair round that is shown ends with it
+            repairLive?.Finish(result?.Status switch { ProjectStatus.Completed => OperationOutcome.Done, ProjectStatus.Stopped => OperationOutcome.Stopped, _ => OperationOutcome.Failed },
+                result?.Status == ProjectStatus.Completed ? "The project is complete." : result?.Message ?? "The run ended before the repair round did.");
+            repairLive = null;
+        }
+    }
+
+    private async Task<ProjectResult> RunPhasesAsync(StepCallbacks cb, ExecutionRecorder recorder, AgentSessions sessions, PauseControl? pause, CancellationToken ct)
     {
         var p = board.Project;
         ProjectMemory? memory = null;   // loaded below, after the checks (see Save)
@@ -447,15 +494,25 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             var settings = p.Browser;
             var gate = settings is not { Enabled: true } ? null
                 : new BrowserGate(settings, workspace, new BrowserEvidence(checkpointStore!.BrowserPath(workflow, board.Workspace), checkpointStore.BrowserFolder(workflow, board.Workspace), workspace, p.CheckpointExcludes), BrowserDriver ?? new PlaywrightDriver(), cb.Changed);
+            // inside a repair round it is part of that round; otherwise an operation of its own
+            repairLive?.Stage("tasks", StepStatus.Passed);
+            var own = repairLive is null ? LiveOperations.TryBegin(workspace, OperationKind.Verification, "Verification by the Orchestrator", VerificationStages) : null;
             var service = new VerificationService(Sandbox ?? new CodexSandbox(), new VerificationStore(checkpointStore!.VerificationPath(workflow, board.Workspace)), workspace, p.CheckpointExcludes,
-                what => { VerificationActivity.Set(board.Workspace, what); _ = cb.Changed?.Invoke(); });
+                what => { VerificationActivity.Set(board.Workspace, what); _ = cb.Changed?.Invoke(); }) { Live = repairLive ?? own };
             VerifiedState verified;
             try
             {
                 verified = await FinalVerification.RunAsync(service, gate, board, workspace, ct);
-                if (verified.Infra is not null && Repairing()) verified = await FinalVerification.RunAsync(service, gate, board, workspace, ct);   // once more by itself
+                if (verified.Infra is not null && Repairing())
+                {
+                    service.Live?.Note("Verification could not run: it is tried once more.");
+                    verified = await FinalVerification.RunAsync(service, gate, board, workspace, ct);   // once more by itself
+                }
             }
-            catch (OperationCanceledException) { return null; }
+            catch (OperationCanceledException) { own?.Finish(OperationOutcome.Stopped, "Stopped by the user."); return null; }
+            catch (Exception ex) { own?.Finish(OperationOutcome.Failed, ex.Message); throw; }
+            own?.Finish(verified.Passed ? OperationOutcome.Done : OperationOutcome.Failed,
+                verified.Passed ? "Verification passed." : verified.Infra is { } environment ? "Verification could not run: " + environment : Cut("Verification failed: " + verified.Failure, 900));
             IssueRegistry.Observe(board, verified);
             lastVerified = verified.Commands;
             return verified;
@@ -511,6 +568,8 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             if (change is null) return await Intervene(new(HumanReasonKind.NoProgress, "The repair could not be planned: " + error));
             (round.ChangeId, round.Issues) = (change.Id, [.. change.Issues]);
             state.Rounds.Add(round);
+            repairLive?.Finish(OperationOutcome.Done, $"This round did not complete the project: round {round.Number} is planned.");
+            repairLive = null;
             (state.Reason, state.Text) = (null, null);
             if (change.Status == ChangeStatus.Planned) return await Intervene(Approval(change.Id));
             (p.Status, p.Phase, p.Message) = (ProjectStatus.Running, ProjectPhase.Execution, null);
@@ -539,6 +598,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 return await RepairOrEnd(verified, $"The final review was not repeated: neither the code nor the verification evidence changed since it. Its findings: {Cut(p.FinalFeedback, 600)}");
             if (OverRepairBudget() is { } over) return await Intervene(over);
 
+            repairLive?.Stage("review", StepStatus.Running, "the Reviewer is judging the verified code");
             var (ended, final) = await FinalReviewAsync(FinalPrompt(listed, board.Tasks, limits, contract: true) + FinalVerification.Note(verified, board, p.FinalAt) + IssueRegistry.PromptNote(board, verified: true), workspace, "final review: problems found");
             if (ended is not null) return ended;
             p.FinalAt = DateTime.UtcNow;
@@ -553,6 +613,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             // a rejection that names only known issues (low, violating nothing) does not keep the project from completing
             var accepted = final.Approved || (final.Problems.Count > 0 && IssueRegistry.Blocking(board).Count == 0);
             (p.FinalKey, p.FinalVerdict) = (key, accepted ? "approved" : "rejected");
+            repairLive?.Stage("review", accepted ? StepStatus.Passed : StepStatus.Failed, accepted ? "approved" : $"{final.Problems.Count} problem(s) reported");
             if (accepted)
             {
                 (p.FinalFeedback, p.FinalRequirements) = (null, []);
@@ -579,6 +640,15 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             if (Repairing() && p.Phase is ProjectPhase.Execution or ProjectPhase.FinalReview && p.RepairState?.Rounds.LastOrDefault() is { Open: true } unanswered
                 && ChangeFlow.Find(board, unanswered.ChangeId) is { Status: ChangeStatus.Planned } offered && board.Tasks.All(t => t.State is TaskState.Completed or TaskState.Proposed))
                 return await Intervene(Approval(offered.Id));
+            // a repair round that is approved and being built (also after a Continue)
+            if (repairLive is null && Repairing() && p.Phase == ProjectPhase.Execution && p.RepairState?.Rounds.LastOrDefault() is { Open: true } building
+                && ChangeFlow.Find(board, building.ChangeId) is { Status: not (ChangeStatus.Planned or ChangeStatus.Dismissed or ChangeStatus.Cancelled) }
+                && LiveOperations.TryBegin(workspace, OperationKind.Repair, $"Automatic repair, round {building.Number}", RepairStages) is { } shownRound)
+            {
+                repairLive = shownRound;
+                repairLive.Stage("plan", StepStatus.Passed, $"{building.ChangeId} for {string.Join(", ", building.Issues)}");
+                repairLive.Stage("tasks", StepStatus.Running, "the agents are working: their activity is shown with the agents");
+            }
 
             switch (p.Phase)
             {
@@ -692,6 +762,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                         var browserSettings = board.Project.Browser;
                         var browserGate = !waterfall || checkpointStore is null || browserSettings is not { Enabled: true } ? null
                             : new BrowserGate(browserSettings, workspace, new BrowserEvidence(checkpointStore.BrowserPath(workflow, board.Workspace), checkpointStore.BrowserFolder(workflow, board.Workspace), workspace, board.Project.CheckpointExcludes), BrowserDriver ?? new PlaywrightDriver(), cb.Changed);
+                        if (browserGate is not null) browserGate.Enclosing = () => repairLive;
                         var runner = new TaskRunner(board, agents, requirements, workspace, SaveAll, waterfall ? null : Manager, new TaskRunOptions(profile, models, Waterfall: waterfall, Contracts: true, Schemas: Schemas, Memory: memory, Checkpoint: checkpoints is null ? null : checkpoints.TakeAsync,
                             Evidence: evidence, Browser: browserGate,
                             BeforeTask: checkpointStore is null || !waterfall ? null : (next, token) => CheckOutsideChanges(next.Id, token),
