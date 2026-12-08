@@ -190,6 +190,9 @@ Console.WriteLine("7. the final review");
     Check(Contracts.ParseFinal(Final(true, "R1"), reqs).Error is { } e2 && e2.Contains("an approval lists problems"), "an approval with problems is contradictory");
     Check(Contracts.ParseFinal(Final(false, ""), reqs).Error is { } e3 && e3.Contains("a rejection must say what to fix"), "a rejection without problems or feedback is refused");
     Check(Contracts.ParseFinal(Final(true, ""), reqs).Error is null, "a plain approval is fine");
+    var assessed = Contracts.ParseFinal(J(new { approved = true, problems = Array.Empty<object>(), resolved = new[] { new { issue = "IS1", evidence = "the row is locked before it is read", files = new[] { "app/Cart.php" } } }, feedback = "" }), reqs);
+    Check(assessed.Value?.Resolved is [{ Issue: "IS1", Evidence: "the row is locked before it is read" } a] && a.Files.SequenceEqual(["app/Cart.php"]), "an assessment of an open issue is read: " + assessed.Error);
+    Check(Contracts.ParseFinal(Final(true, ""), reqs).Value!.Resolved.Count == 0 && Contracts.Schema(ContractKind.FinalReview).Contains("\"resolved\""), "an answer without it assesses nothing; the schema asks for it");
     Check(Contracts.ParseFinal(J(new { approved = false, problems = new[] { new { requirement = "", problem = "does not start" } }, feedback = "" }), reqs).Error is null, "a general problem (requirement \"\") is fine");
 
     // each finding says what it is (Autonomous Repair, Phase 1); an answer without these fields still parses, and then it BLOCKS

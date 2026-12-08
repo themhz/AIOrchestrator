@@ -47,12 +47,14 @@ const report = { status: "done", summary: "the shop is built", filesChanged: ["s
 const task = { key: "a", title: "Build the shop", description: "d", priority: "Medium", complexity: "normal", acceptanceCriteria: ["the shop works"], dependsOn: [], agent: "agent-2",
   requirements: ["R1"], components: ["C1"], files: [], tests: [], risk: "low", deliverables: [] };
 const approve = J({ approved: true });
+// a final review closes an issue only when it names it and says what shows the fix
+const fixed = J({ approved: true, problems: [], resolved: [{ issue: "IS1", evidence: "The code was read: the stock is read again inside the order.", files: ["src/shop.js"] }], feedback: "" });
 const reject = J({ approved: false, feedback: "", problems: [{ requirement: "R1", problem: "The stock goes stale after an order", title: "Stale stock", severity: "high", category: "defect", violates: "requirement", files: ["src/shop.js"], issue: "", pattern: "" }] });
 
 const name = "oldshop";
 {
   const dir = path.join(WS, name); fs.mkdirSync(dir, { recursive: true });
-  const answers = path.join(WS, name + "-reviews.jsonl"); fs.writeFileSync(answers, [approve, reject, approve, approve].join("\n"));
+  const answers = path.join(WS, name + "-reviews.jsonl"); fs.writeFileSync(answers, [approve, reject, approve, fixed].join("\n"));
   fs.writeFileSync(path.join(WDIR, name + ".json"), J({ version: 1, requirements: "- Users buy from the shop", workspace: dir, connections: [], nodes: [
     { id: "requirements", type: "requirements", x: 40, y: 100, slot: 0 },
     { id: "agent-1", type: "agent", x: 460, y: 100, slot: 1, name: "Architect", instructions: "ARCH\nSTUBFINAL " + J(ARCH) },

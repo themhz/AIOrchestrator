@@ -171,28 +171,24 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         // a recovery that could not look at the code would leave a half-filled list that cannot be made again
         if (verified.Infra is { } environment) return (Cut("Nothing was changed: verification could not run (a problem of the environment, not of the application). Fix it, then confirm again. " + environment, 900), null);
 
+        // no finding is closed here: that a change covered its requirement and the commands pass says nothing about that finding. The next final review does.
         RepairRecovery.Fill(board, preview, print);
         var settled = new List<string>();
-        var resolved = 0;
+        var waiting = preview.Fixed.Count + preview.Unconfirmed.Count;
         IssueRegistry.Observe(board, verified);
         if (verified.Passed)
         {
-            foreach (var issue in IssueRegistry.Blocking(board).Where(i => i.Status == IssueStatus.FixedUnverified && i.ChangeIds.Count > 0))
-            {
-                IssueRegistry.Resolve(board, issue, $"fixed by {issue.ChangeIds[^1]} and the project's verification passes");
-                resolved++;
-            }
             ChangeFlow.Establish(board, verified.Commands);
             settled.AddRange(ChangeFlow.Settle(board, memory, verified.Commands));
         }
 
         p.FinalOwed = true;       // the application has not passed its final review
         // then that review is not paid for again (adjustment: no repeated review of the same code) - unless it still has findings only it can judge
-        (p.FinalKey, p.FinalVerdict) = unchanged && verified.Passed && preview.Unconfirmed.Count == 0 ? (RepairRecovery.Reviewed + verified.Print!.Meaning, "rejected") : (null, null);
+        (p.FinalKey, p.FinalVerdict) = unchanged && verified.Passed && waiting == 0 ? (RepairRecovery.Reviewed + verified.Print!.Meaning, "rejected") : (null, null);
         var open = IssueRegistry.Blocking(board).Count;
         var unsettled = ChangeFlow.Fixing(board).Select(c => c.Id).ToList();
-        var summary = $"Recovered from {preview.Reviews} final review(s): {preview.Open.Count} open finding(s), {resolved} resolved by verification, {preview.Unconfirmed.Count} left for the next final review. "
-            + (verified.Passed ? "Verification passed." + (settled.Count > 0 ? " Closed: " + string.Join(", ", settled) + "." : "")
+        var summary = $"Recovered from {preview.Reviews} final review(s): {preview.Open.Count} open finding(s), {waiting} earlier one(s) that the next final review has to confirm with evidence. "
+            + (verified.Passed ? "Verification passed." + (settled.Count > 0 ? " Changes closed: " + string.Join(", ", settled) + "." : "")
                : "Verification fails, so nothing was closed: " + Cut(verified.Failure, 300))
             + (unsettled.Count > 0 ? " Still being fixed: " + string.Join(", ", unsettled) + "." : "")
             + $" {open} issue(s) are open. Continue goes on from here; a checkpoint from before the recovery undoes it.";
@@ -521,9 +517,10 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             await Save();
             return null;
         }
+        static string StillOpen(IReadOnlyList<Issue> still) => Cut("The application was approved, but these issues are still open, with no evidence that they are fixed (Repeat the final review, or answer each one in the dashboard): " + string.Join("; ", still.Select(i => $"{i.Id} {i.Title}")), 900);
         // Completed only with nothing open in the registry
         async Task<ProjectResult?> Approved(VerifiedState verified) => IssueRegistry.Blocking(board) is { Count: > 0 } still
-            ? await RepairOrEnd(verified, Cut("The application was approved, but these issues are still open: " + string.Join("; ", still.Select(i => $"{i.Id} {i.Title}")), 900))
+            ? await RepairOrEnd(verified, StillOpen(still))
             : await End(ProjectStatus.Completed, null);
         // A Waterfall project with authorized verification commands: the app verifies first, and the reviewer judges what was verified (FinalVerification.cs).
         // Never Completed without passing verification on the code that is there, and never reviewed twice while nothing changed.
@@ -552,8 +549,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 return await End(ProjectStatus.NeedsAttention, "Files changed while the final review ran, so its answer is not about the code that is there now: continue to verify and review again.");
             }
             var seen = IssueRegistry.Ingest(board, final!.Problems, verified.Print.Meaning, new HashSet<string>());
-            if (final.Approved) IssueRegistry.ResolveAll(board);
-            else if (final.Problems.Count > 0) IssueRegistry.ResolveUnreported(board, seen);
+            IssueRegistry.Assess(board, final.Resolved, seen);       // nothing else closes a finding: not silence, not the approval itself
             // a rejection that names only known issues (low, violating nothing) does not keep the project from completing
             var accepted = final.Approved || (final.Problems.Count > 0 && IssueRegistry.Blocking(board).Count == 0);
             (p.FinalKey, p.FinalVerdict) = (key, accepted ? "approved" : "rejected");
@@ -806,8 +802,12 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                     var (ended, final) = await FinalReviewAsync(FinalPrompt(Listed(), board.Tasks, limits, contract: true) + IssueRegistry.PromptNote(board, verified: false), workspace, "final review: problems found");
                     if (ended is not null) return ended;
                     // the findings are recorded; without the app's own verification nothing is closed by a rejection
-                    IssueRegistry.Ingest(board, final!.Problems, WorkspacePrint.Of(workspace, p.CheckpointExcludes).Print?.Meaning ?? "", new HashSet<string>());
-                    if (final.Approved) { IssueRegistry.ResolveAll(board); return await End(ProjectStatus.Completed, null); }
+                    var seen = IssueRegistry.Ingest(board, final!.Problems, WorkspacePrint.Of(workspace, p.CheckpointExcludes).Print?.Meaning ?? "", new HashSet<string>());
+                    if (final.Approved)
+                    {
+                        IssueRegistry.Assess(board, final.Resolved, seen);
+                        return IssueRegistry.Blocking(board) is { Count: > 0 } still ? await End(ProjectStatus.NeedsAttention, StillOpen(still)) : await End(ProjectStatus.Completed, null);
+                    }
                     return await End(ProjectStatus.NeedsAttention, $"The final review found problems: {Cut(p.FinalFeedback, 600)}");
                 }
                 case ProjectPhase.FinalReview:

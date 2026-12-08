@@ -6,8 +6,8 @@ using System.Text.RegularExpressions;
 // final reviews become the registry, the app verifies (no agent), and the project stops, ready to Continue (see ProjectDirector.RecoverAsync).
 public sealed record RecoveredFinding(string Requirement, string Problem, string Category, DateTime At, string? CoveredBy);
 
-// Open: the latest review's findings. Fixed: earlier ones with a reviewed fix made after them. Unconfirmed: earlier ones no later change covers (the next
-// final review judges them). Changes: the changes that are still being fixed. Blocker: why it cannot be applied (null: it can).
+// Open: the latest review's findings. Fixed: earlier ones with a reviewed fix made after them. Unconfirmed: earlier ones no later change covers. Neither
+// is closed by the recovery: the next final review judges them, with evidence. Changes: the changes that are still being fixed. Blocker: why it cannot be applied (null: it can).
 public sealed record RecoveryPreview(int Reviews, IReadOnlyList<RecoveredFinding> Open, IReadOnlyList<RecoveredFinding> Fixed, IReadOnlyList<RecoveredFinding> Unconfirmed,
     IReadOnlyList<string> Changes, string? Blocker)
 {

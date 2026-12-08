@@ -1,5 +1,6 @@
 // Verification the ORCHESTRATOR runs itself (Autonomous Repair, Phase 1): no agent, no AI call. The person authorizes the exact build and test commands of a
-// project; the app runs them in Codex's own command sandbox (CodexSandbox.cs: writes only inside the project, no network) and records what happened.
+// project; the app runs them in Codex's own command sandbox (CodexSandbox.cs: writes only inside the project, outgoing connections refused) and records
+// what happened. A sandbox that cannot show that refusal runs nothing.
 //   - A result holds only for the code it ran on (CodePrint). Only a PASSED result is ever reused, and only for exactly the same code.
 //   - A command that exits with an error is a failure of the APPLICATION. A sandbox that cannot be confirmed, a missing tool, a download that cannot happen
 //     or a run that does not finish is a failure of the ENVIRONMENT: nothing is learned about the application.
@@ -118,7 +119,10 @@ public static class WorkspacePrint
     }
 }
 
-public sealed record SandboxRun(int? Exit, string Output, string? Infra, long Ms);
+public sealed record SandboxRun(int? Exit, string Output, string? Infra, long Ms)
+{
+    public bool Refused { get; init; }        // the required restrictions could not be confirmed, so the command was NOT started (Infra says why)
+}
 
 // Runs one authorized command confined to the project folder. The tests give a fake.
 public interface ICommandSandbox
@@ -240,6 +244,7 @@ public sealed partial class VerificationService(ICommandSandbox sandbox, Verific
             SandboxRun run;
             try { run = await sandbox.RunAsync(command.Command, workspace, TimeSpan.FromSeconds(command.TimeoutSeconds), ct); }
             finally { running?.Invoke(null); }
+            if (run.Refused) return (new(before, [], "Verification commands cannot be run safely here: " + run.Infra), false);
             var tail = Redaction.Redact(run.Output.Length <= VerificationStore.MaxTail ? run.Output : run.Output[^VerificationStore.MaxTail..]);
             var outcome = run.Infra is not null || run.Exit is null ? VerificationOutcome.Infrastructure
                 : run.Exit == 0 ? VerificationOutcome.Passed

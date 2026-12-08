@@ -81,7 +81,7 @@ Final review phase (Waterfall, repair policy saved)
 
 Decisions:
 
-1. **Verification is the app's job.** `codex sandbox` runs a command under the same restrictions as a workspace-write agent, with no model and no tokens. Checked on this machine (codex-cli 0.172.0): writing inside the folder works, writing outside is denied, external network is blocked, the exit code comes through. The app probes this before use and refuses to run commands if the probe fails.
+1. **Verification is the app's job.** `codex sandbox` runs a command under the same restrictions as a workspace-write agent, with no model and no tokens. Checked on this machine (codex-cli 0.172.0): writing inside the folder works, writing outside is denied, external network is blocked, the exit code comes through. The app probes this before use and refuses to run commands if the probe fails. (Changed before the merge: "external network is blocked" held only for the `elevated` Windows sandbox, so every run now proves the refusal itself before its command starts. Also changed: a finding is never closed because a later review does not mention it.)
 2. **Evidence is bound to a code fingerprint** (hash of every captured file). A result is valid only for the fingerprint it ran on. The final gate never reuses a result from other code.
 3. **The registry is on the board** (`ProjectInfo.Issues`), so it is saved, validated, checkpointed and restored with everything else.
 4. **Matching findings:** the reviewer is shown the registry and names the issue id when it is the same problem. The app also matches identical text. It never guesses from similar words.

@@ -9,6 +9,7 @@ const script = process.argv[process.argv.length - 1];
 const line = fs.readFileSync(script, "utf8").split(/\r?\n/).find(l => l.startsWith("call ")) ?? "";
 const command = line.slice(5).trim();
 if (process.env.STUBWRITELOG) fs.appendFileSync(process.env.STUBWRITELOG, JSON.stringify({ sandbox: command }) + "\n");
+console.log("AIO-NETWORK-BLOCKED");   // what the script's own check prints first in a sandbox that refuses connections; without it the app runs nothing
 if (command.startsWith("echo x>")) { console.error("Access is denied."); process.exit(1); }
 const test = /^stubtest (\S+)(?: (\S+))?$/.exec(command);
 if (test) {

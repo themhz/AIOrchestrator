@@ -83,19 +83,47 @@ try
         Check(seen.New.SequenceEqual(["IS1"]) && board.Project.Issues[0] is { Source: Issue.Verification, Status: IssueStatus.Open } i && i.RegressionTests.SequenceEqual(["php artisan test"]) && i.Title.Contains("php artisan test"), "one issue for the failing command, with the command as its regression test");
         Check(IssueRegistry.Observe(board, failed).Repeated.SequenceEqual(["IS1"]) && board.Project.Issues.Count == 1, "failing again is the same issue");
         var passed = new VerifiedState(new VerificationReport(new CodePrint("b", "b"), [Run("npm run build", VerificationOutcome.Passed), Run("php artisan test", VerificationOutcome.Passed)], null), null, null);
-        var closed = IssueRegistry.Observe(board, passed);
+        var closed = IssueRegistry.Observe(board, passed);   // (the passing run of the issue's own check)
         Check(closed.Resolved.SequenceEqual(["IS1"]) && board.Project.Issues[0].Status == IssueStatus.Resolved, "the command passes: the issue is resolved");
         var infra = new VerifiedState(new VerificationReport(new CodePrint("c", "c"), [Run("php artisan test", VerificationOutcome.Infrastructure)], "no network"), null, "no network");
         Check(IssueRegistry.Observe(board, infra) is { New.Count: 0, Reopened.Count: 0 } && board.Project.Issues[0].Status == IssueStatus.Resolved, "an environment failure is never an issue of the application");
     }
 
-    Console.WriteLine("5. after a review: what it no longer reports");
+    Console.WriteLine("5. a review closes an issue only with evidence: saying nothing about it says nothing");
     {
-        var board = new TaskBoard("flow", Folder());
-        IssueRegistry.Ingest(board, [Problem("R1", "one"), Problem("R2", "two")], "p1", none);
-        var later = IssueRegistry.Ingest(board, [Problem("R2", "two", issue: "IS2")], "p2", none);
-        Check(IssueRegistry.ResolveUnreported(board, later).SequenceEqual(["IS1"]) && board.Project.Issues[0].Status == IssueStatus.Resolved && board.Project.Issues[1].Status == IssueStatus.Open,
-              "an open review issue the verified review no longer reports is resolved; the reported one stays open");
+        var ws = Folder(); Write(ws, "app/Cart.php", "locked");
+        TaskBoard Two()
+        {
+            var b = new TaskBoard("flow", ws);
+            IssueRegistry.Ingest(b, [Problem("R1", "one"), Problem("R2", "two")], "p1", none);
+            return b;
+        }
+        IssueAssessment Seen(string issue, string evidence = "The row is locked before the stock is read.", params string[] files) => new(issue, evidence, files.Length > 0 ? files : ["app/Cart.php"]);
+        var board = Two();
+        var silent = IssueRegistry.Ingest(board, [Problem("R2", "two", issue: "IS2")], "p2", none);
+        Check(IssueRegistry.Assess(board, [], silent).Count == 0 && board.Project.Issues.All(i => i.Blocks), "a later review that does not mention IS1 leaves it open");
+        var closed = IssueRegistry.Assess(board, [Seen("IS1"), Seen("IS2")], silent);
+        Check(closed.SequenceEqual(["IS1"]) && board.Project.Issues[0] is { Status: IssueStatus.Resolved } r && r.Resolution!.Contains("locked") && r.Resolution.Contains("app/Cart.php") && r.ResolvedFiles.ContainsKey("app/Cart.php"),
+              "an assessment with evidence and its files closes it, and says why: " + board.Project.Issues[0].Resolution);
+        Check(board.Project.Issues[1].Blocks, "one that the same review reports again stays open, whatever its assessment says");
+        foreach (var (bad, what) in new[] { (Seen("IS1", "ok"), "no real evidence"), (new IssueAssessment("IS1", "The row is locked before the stock is read.", []), "no file"),
+                 (Seen("IS1", files: ["app/Nothing.php"]), "a file that is not there"), (Seen("IS1", files: ["../outside.php"]), "a file outside the project"), (Seen("IS9"), "an unknown issue") })
+        {
+            board = Two();
+            Check(IssueRegistry.Assess(board, [bad], new IssueChanges()).Count == 0 && board.Project.Issues[0].Blocks, $"{what}: nothing is closed");
+        }
+        board = Two(); board.Project.Issues[0].Status = IssueStatus.NeedsPerson;
+        Check(IssueRegistry.Assess(board, [Seen("IS1")], new IssueChanges()).Count == 0, "what waits for the person's decision is not closed by a reviewer");
+
+        board = new TaskBoard("flow", ws);
+        VerificationRecord Run(string command, VerificationOutcome outcome) => new() { Command = command, Kind = "test", Outcome = outcome, Exit = outcome == VerificationOutcome.Passed ? 0 : 1 };
+        VerifiedState State(params VerificationRecord[] runs) => new(new VerificationReport(new CodePrint("a", "a"), runs, null), null, null);
+        IssueRegistry.Observe(board, State(Run("php artisan test", VerificationOutcome.Failed)));
+        Check(IssueRegistry.Assess(board, [Seen("IS1")], new IssueChanges()).Count == 0 && board.Project.Issues[0].Blocks, "a failing check is closed by the check, never by an opinion");
+        Check(IssueRegistry.Dismiss(board, "IS1") is not null, "and cannot be dismissed while it is run");
+        IssueRegistry.Observe(board, State(Run("npm run build", VerificationOutcome.Passed)));
+        Check(board.Project.Issues[0] is { Status: IssueStatus.NeedsPerson, CheckGone: true }, "a command taken off the list is not a fix: the issue stays, for the person");
+        Check(IssueRegistry.Dismiss(board, "IS1") is null && board.Project.Issues[0].Status == IssueStatus.Dismissed, "who can then dismiss it");
     }
 
     Console.WriteLine("6. stored with the board");

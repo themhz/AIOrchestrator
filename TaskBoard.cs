@@ -1145,6 +1145,9 @@ public sealed class TaskBoard
         return null;
     }
 
+    // also after an approval that left issues open: it may not have said anything about them
+    public bool CanRepeatFinalReview => Project.FinalVerdict == "rejected" || Project.FinalVerdict == "approved" && IssueRegistry.Blocking(this).Count > 0;
+
     // The person asks for the final review again although the code and the evidence have not changed.
     public string? RepeatFinalReview()
     {

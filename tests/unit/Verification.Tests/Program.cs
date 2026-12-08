@@ -109,6 +109,12 @@ try
         Check(unstable is { Passed: false, Records.Count: 0, Infra: not null } && unstable.Infra.Contains("excluded") && store.Passed(commands[0].Command, Print(ws)!.Strict) is null,
             "files that keep changing: no result counts and none is stored");
         Check((await new VerificationService(fake, store, ws, []).RunAsync([], CancellationToken.None)) is { Passed: false, Records.Count: 0 }, "no authorized command: nothing is verified");
+
+        Write(ws, "src/a.php", "v6");
+        var refusing = new FakeSandbox { Answer = _ => new SandboxRun(null, "", "outgoing connections are not blocked", 1) { Refused = true } };
+        var closed = await new VerificationService(refusing, store, ws, []).RunAsync(commands, CancellationToken.None);
+        Check(closed is { Passed: false, Records.Count: 0, Infra: not null } && closed.Infra.Contains("cannot be run safely") && closed.Infra.Contains("not blocked") && refusing.Ran.Count == 1,
+            $"a run the sandbox refuses ends the verification: nothing else is started and nothing is recorded ({refusing.Ran.Count} runs, {closed.Infra})");
     }
 
     Console.WriteLine("4. what the evidence says (for the review key)");
@@ -118,6 +124,21 @@ try
         var c = VerificationSignature.Of([new VerificationRecord { Command = "t", Outcome = VerificationOutcome.Failed, Exit = 1 }], []);
         var d = VerificationSignature.Of([new VerificationRecord { Command = "t", Outcome = VerificationOutcome.Passed, Exit = 0 }, new VerificationRecord { Command = "u", Outcome = VerificationOutcome.Passed, Exit = 0 }], []);
         Check(a == b && a != c && a != d, "timings and wording do not change it; another outcome or another check does");
+    }
+
+    Console.WriteLine("4b. the command starts only after the network check confirmed the block (no Codex)");
+    {
+        foreach (var (check, starts, what) in new[] { ("exit 0", false, "a check that ends well without confirming"), ("this is { not powershell", false, "a broken check"),
+                 ("exit 1", false, "a check that found the network open"), ("exit 42", true, "only the check's own confirmation") })
+        {
+            var ws = Fresh();
+            var folder = Path.Combine(ws, "run"); Directory.CreateDirectory(Path.Combine(folder, "t"));
+            File.WriteAllText(Path.Combine(folder, "run.cmd"), CodexSandbox.Script("echo ran> ran.txt"));
+            File.WriteAllText(Path.Combine(folder, "net.ps1"), check);
+            using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", "/d /c run\\run.cmd") { WorkingDirectory = ws, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false })!;
+            p.StandardOutput.ReadToEnd(); p.StandardError.ReadToEnd(); p.WaitForExit();
+            Check(File.Exists(Path.Combine(ws, "ran.txt")) == starts, $"{what}: the command {(starts ? "starts" : "is not started")}");
+        }
     }
 
     Console.WriteLine("5. the real command sandbox");
@@ -133,8 +154,16 @@ try
             Check(seven is { Exit: 7, Infra: null }, $"the exit code comes through ({seven.Exit} {seven.Infra} {seven.Output})");
             var temporary = await sandbox.RunAsync("echo %TEMP%", ws, TimeSpan.FromSeconds(60), CancellationToken.None);
             Check(temporary.Exit == 0 && temporary.Output.Contains(".aio-tmp") && !Directory.Exists(Path.Combine(ws, ".aio-tmp")), "TEMP is a folder inside the project, removed afterwards: " + temporary.Output.Trim());
-            var net = await sandbox.RunAsync("curl.exe -s -m 8 -o NUL https://example.com", ws, TimeSpan.FromSeconds(60), CancellationToken.None);
-            Check(net.Exit != 0, "there is no external network");
+            var net = await sandbox.RunAsync("curl.exe --noproxy * -s -m 8 -o NUL http://example.com", ws, TimeSpan.FromSeconds(60), CancellationToken.None);
+            Check(net is { Exit: not 0, Refused: false } && net.Exit is not null, $"a direct connection (no proxy) cannot leave the computer ({net.Exit} {net.Output.Trim()})");
+            Check(!temporary.Output.Contains("AIO-NETWORK"), "the check's own line is not part of a command's output");
+
+            // the other Windows sandbox mode only points tools at a dead proxy: a direct connection leaves. It must be refused.
+            var weak = new CodexSandbox(SecurityConfig.Overrides(SandboxMode.WorkspaceWrite) + " -c windows.sandbox=unelevated");
+            var refused = await weak.ProbeAsync(ws, CancellationToken.None);
+            Check(refused is not null && refused.Contains("not blocked") && refused.Contains("elevated"), "a sandbox that does not block connections is refused, and the message says what to set: " + refused);
+            var held = await weak.RunAsync("echo ran> ran.txt", ws, TimeSpan.FromSeconds(60), CancellationToken.None);
+            Check(held is { Refused: true, Exit: null, Infra: not null } && !File.Exists(Path.Combine(ws, "ran.txt")), $"and the command itself is never started there ({held.Refused} {held.Exit})");
             var slow = await sandbox.RunAsync("ping -n 30 127.0.0.1 >nul", ws, TimeSpan.FromSeconds(3), CancellationToken.None);
             Check(slow.Infra is not null && slow.Infra.Contains("timed out"), "a command that runs too long is stopped");
         }

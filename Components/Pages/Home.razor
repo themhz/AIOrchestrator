@@ -2262,14 +2262,14 @@
         {
             <details class="proj-verification">
                 <summary>Verification - build and test commands run by the Orchestrator (@(vp.VerifyCommands.Count > 0 ? vp.VerifyCommands.Count + " authorized" : "none authorized"))</summary>
-                <p class="mcp-meta">Before the final review the app itself runs these commands, in Codex's command sandbox: they write only inside the project folder, have no network and get no secrets of your environment. One per line, <code>build: ...</code> or <code>test: ...</code>. Saving them is your authorization; until then nothing runs.</p>
+                <p class="mcp-meta">Before the final review the app itself runs these commands, in Codex's command sandbox: they write only inside the project folder, cannot connect to the internet (services on this computer and name lookups stay reachable) and get no secrets of your environment. If the sandbox cannot show that the connection is refused, nothing runs. One per line, <code>build: ...</code> or <code>test: ...</code>. Saving them is your authorization; until then nothing runs.</p>
                 <textarea class="vf-commands" rows="4" @bind="vfText" disabled="@ProjectSettingsLocked" spellcheck="false" aria-label="Verification commands" placeholder="build: npm run build&#10;test: php artisan test"></textarea>
                 @if (vfError is not null) { <p class="hint vf-error">@vfError</p> }
                 @if (vfNotice is not null) { <p class="mcp-meta vf-notice">@vfNotice</p> }
                 <div class="form-actions">
                     <button class="vf-save" @onclick="SaveVerification" disabled="@ProjectSettingsLocked">Save and authorize</button>
                     <button class="secondary vf-suggest" @onclick="SuggestVerification" disabled="@ProjectSettingsLocked">Suggest from the plan</button>
-                    @if (vp.FinalVerdict == "rejected") { <button class="secondary vf-again" @onclick="RepeatFinalReview" disabled="@ProjectSettingsLocked" title="Ask the Reviewer again although the code and the evidence have not changed">Repeat the final review</button> }
+                    @if (board.CanRepeatFinalReview) { <button class="secondary vf-again" @onclick="RepeatFinalReview" disabled="@ProjectSettingsLocked" title="Ask the Reviewer again although the code and the evidence have not changed">Repeat the final review</button> }
                 </div>
             </details>
             <details class="proj-verification proj-repair">
@@ -2309,7 +2309,7 @@
                                 }
                                 @if (rc.Fixed.Count > 0)
                                 {
-                                    <p><strong>Fixed since: closed only if verification passes</strong></p>
+                                    <p><strong>A change worked on these since: the next final review has to confirm each one</strong></p>
                                     <ul class="rc-fixed">@foreach (var f in rc.Fixed) { <li>@f.Requirement @f.Problem <span class="mcp-meta">(@f.CoveredBy)</span></li> }</ul>
                                 }
                                 @if (rc.Unconfirmed.Count > 0)

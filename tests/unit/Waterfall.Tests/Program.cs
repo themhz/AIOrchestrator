@@ -1200,7 +1200,8 @@ try
 
         var finals = 0;
         (ProjectDirector Dir, TaskBoard Board, string Folder) Shop(ProjectMemoryStore store, TaskBoard? board = null, string? folder = null) =>
-            Team(pm: _ => shop, dev: _ => DevJson("built"), review: p => ReviewJson(p), final: _ => ++finals == 1 ? FinalJson(false, ("R1", "stock is not restored")) : FinalJson(true), strict: true,
+            Team(pm: _ => shop, dev: _ => DevJson("built"), review: p => ReviewJson(p), final: _ => ++finals == 1 ? FinalJson(false, ("R1", "stock is not restored")) : JsonSerializer.Serialize(new { approved = true, problems = Array.Empty<object>(), feedback = "",
+                     resolved = new[] { new { issue = "IS1", evidence = "The code was read: cancelling restores the stock once.", files = new[] { "task-1.txt" } } } }), strict: true,
                  requirements: "- The shop lists its products\n- Customers pay at checkout", memory: store, devRan: _ => [("npm test", 0)], board: board, folder: folder);
 
         // the state of the real project: every task done, the final review rejected it, the report approved automatically, the dependent's Re-check chosen before Continue
@@ -1420,6 +1421,9 @@ try
             return (dir, board, f, sandbox);
         }
         async Task<ProjectResult> Continue(ProjectDirector dir, TaskBoard board) { if (board.ResumeProject() is { } no) throw new Exception(no); return await Run(dir); }
+        // an approval that says, issue by issue, what shows it is fixed
+        string Fixed(params string[] issues) => JsonSerializer.Serialize(new { approved = true, problems = Array.Empty<object>(), feedback = "",
+            resolved = issues.Select(i => new { issue = i, evidence = "The code was read: the row is locked before the stock is used.", files = new[] { "task-1.txt" } }) });
 
         {
             var (dir, board, _, sandbox) = await Setup(commands: "");
@@ -1507,8 +1511,27 @@ try
             File.AppendAllText(Path.Combine(folder, "task-1.txt"), "locked");
             verdict = FinalJson(true);
             var r = await Continue(dir, board);
-            Check(LastFinal().Contains("issue registry") && LastFinal().Contains("IS1"), "the next review is told what is open, by id");
-            Check(r.Status == ProjectStatus.Completed && board.Project.Issues[0].Status == IssueStatus.Resolved, "an approval of the verified application resolves it: " + r.Message);
+            Check(LastFinal().Contains("issue registry") && LastFinal().Contains("IS1") && LastFinal().Contains("\"resolved\""), "the next review is told what is open, by id, and how to say it is fixed");
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.Issues[0].Blocks && r.Message!.Contains("IS1") && r.Message.Contains("evidence"),
+                "an approval that says nothing about the issue does not close it, and the project is not Completed: " + r.Status + " " + r.Message);
+            var finals = Finals();
+            Check((await Continue(dir, board)).Status == ProjectStatus.NeedsAttention && Finals() == finals, "Continue does not pay for another review by itself");
+            Check(board.CanRepeatFinalReview, "and the person is offered to repeat the review, although it approved");
+            verdict = Fixed("IS1");
+            Check(board.RepeatFinalReview() is null, "the person asks for the review again");
+            var after = await Continue(dir, board);
+            Check(after.Status == ProjectStatus.Completed && board.Project.Issues[0].Status == IssueStatus.Resolved, "an evidence-backed assessment closes it: " + after.Message);
+        }
+        {
+            var verdict = Found(("R1", "the stock goes stale", "defect"));
+            var (dir, board, _, _) = await Setup(final: _ => verdict, commands: "");
+            await Run(dir);
+            verdict = FinalJson(true);
+            var r = await Continue(dir, board);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.Issues is [{ Blocks: true }], "without verification commands too, an approval alone closes nothing: " + r.Status + " " + r.Message);
+            verdict = Fixed("IS1");
+            var after = await Continue(dir, board);
+            Check(after.Status == ProjectStatus.Completed && board.Project.Issues[0].Status == IssueStatus.Resolved, "and an assessment does: " + after.Message);
         }
         {
             var (dir, board, folder, sandbox) = await Setup();
@@ -1558,7 +1581,7 @@ try
         }
         {
             var finals = 0;
-            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : FinalJson(true));
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : Fixed("IS1"));
             Repair(board);
             var r = await Run(dir);
             var change = board.Project.Changes.SingleOrDefault();
@@ -1590,7 +1613,7 @@ try
         }
         {
             var finals = 0;
-            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : FinalJson(true));
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : Fixed("IS1"));
             Repair(board, credits: 1);
             var r = await Run(dir);
             Check(r.Status == ProjectStatus.NeedsAttention && board.Project.RepairState!.Reason == "Budget" && Devs("task-2") == 1 && Reviews("task-2") == 0, $"the credit limit stops before the next agent run: {r.Message}");
@@ -1602,14 +1625,16 @@ try
         }
         {
             var finals = 0;
-            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect"), ("R1", "should guests order?", "decision")) : Found(("R1", "should guests order?", "decision")));
+            var second = JsonSerializer.Serialize(new { approved = false, feedback = "", problems = new[] { new { requirement = "R1", problem = "should guests order?", category = "decision" } },
+                resolved = new[] { new { issue = "IS1", evidence = "The code was read: the row is locked before the stock is used.", files = new[] { "task-1.txt" } } } });
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect"), ("R1", "should guests order?", "decision")) : second);
             Repair(board);
             var r = await Run(dir);
             Check(r.Status == ProjectStatus.NeedsAttention && board.Count == 2 && board.Project.RepairState!.Reason == "Decision" && r.Message!.Contains("guests"), $"the defect is fixed by itself; the business decision waits for the person: {r.Message}");
         }
         {
             var finals = 0;
-            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : FinalJson(true));
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : Fixed("IS1"));
             Repair(board, mode: ApprovalMode.Supervised);
             var r = await Run(dir);
             var change = board.Project.Changes.Single();
@@ -1635,6 +1660,14 @@ try
             var r = await Run(dir);
             Check(r.Status == ProjectStatus.NeedsAttention && board.Project.RepairState!.Reason == "NoProgress" && r.Message!.Contains("browser task-1/task-1.json") && board.Project.RepairState.Rounds.Count <= 3,
                 $"a browser check that only fails later gets the guarded rounds and ends with a question naming it: {r.Status} {r.Message}");
+        }
+        {
+            var finals = 0;
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Found(("R1", "the stock goes stale", "defect")) : FinalJson(true));
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.Issues is [{ Status: IssueStatus.FixedUnverified }] && board.Project.RepairState is { Reason: "Evidence", Rounds.Count: 1 } && Finals() == 2,
+                $"a repair the next review says nothing about stays unconfirmed: no further round, the person is told evidence is missing: {r.Status} {board.Project.RepairState?.Reason} {r.Message}");
         }
         Fake.Priced = false;
 
@@ -1690,6 +1723,45 @@ try
                     $"an agent run that fails during a repair is an infrastructure problem for the person, and is not repeated by itself: {r.Status} {r.Message}");
             }
             Fake.Priced = false;
+            {
+                // an earlier review found something that a reviewed change about the same requirement worked on afterwards
+                Fake.Priced = true;
+                var verdict = "";
+                var (dir, board, folder, sandbox) = await Setup(final: _ => verdict.Length > 0 ? verdict : Found(("R1", "the stock goes stale", "defect")), commands: "");
+                var recorder = new ExecutionRecorder("flow", "Build the shop");
+                await dir.RunAsync(new StepCallbacks(), recorder, new AgentSessions(), null, CancellationToken.None);
+                var record = recorder.Finish();
+                var done = board.Get("task-1")!.CompletedAt!.Value;
+                record.Steps.Insert(0, new StepRecord { TaskPhase = "final-review", Status = "Completed", StartedAt = done.AddMinutes(-5), Output = Found(("R1", "prices are rounded twice", "defect")) });
+                ChangeFlow.Add(board, new Change { Kind = ChangeKind.Bug, Status = ChangeStatus.Verified, Text = "round once", Requirements = ["R1"], Corrective = ["task-1"], Settled = true });
+                board.Project.Issues = [];
+                board.SetVerifyCommands(Commands);
+                Repair(board);
+                var (error, summary) = await dir.RecoverAsync(record, CancellationToken.None);
+                var earlier = board.Project.Issues.FirstOrDefault(i => i.Problem.Contains("rounded twice"));
+                Check(error is null && earlier is { Status: IssueStatus.FixedUnverified } && earlier.ChangeIds.Count == 1 && summary!.Contains("final review") && !summary.Contains("resolved by verification"),
+                    $"a change that covered it and passing commands are not evidence for that finding: it waits for the review: {error} {earlier?.Status} {summary}");
+                verdict = Found(("R1", "the stock goes stale", "defect"));
+                var from = calls.Count;
+                await Continue(dir, board);
+                Check(calls[from].Agent == "Reviewer" && calls[from].Prompt.Contains("prices are rounded twice") && board.Project.Issues.First(i => i.Problem.Contains("rounded twice")).Blocks,
+                    $"so Continue has it reviewed first, with the finding spelled out, and silence leaves it open: {calls[from].Agent}");
+                verdict = JsonSerializer.Serialize(new { approved = false, feedback = "", problems = new[] { new { requirement = "R1", problem = "the stock goes stale" } },
+                    resolved = new[] { new { issue = earlier!.Id, evidence = "The code was read: the total is rounded once, at the end.", files = new[] { "task-1.txt" } } } });
+                File.AppendAllText(Path.Combine(folder, "task-1.txt"), "more");
+                board.RepeatFinalReview();
+                var last = await Continue(dir, board);
+                Check(board.Project.Issues.First(i => i.Id == earlier.Id).Status == IssueStatus.Resolved, $"an evidence-backed assessment closes it: {last.Status} {last.Message} | {board.Project.Issues.First(i => i.Id == earlier.Id).Status} reviews {Finals()}");
+                Fake.Priced = false;
+            }
+            {
+                var (dir, board, sandbox, record, _) = await OldProject();
+                sandbox.Answer = _ => new SandboxRun(null, "", "outgoing connections are not blocked by Codex's sandbox", 5) { Refused = true };
+                var status = board.Project.Status;
+                var (error, summary) = await dir.RecoverAsync(record, CancellationToken.None);
+                Check(error is not null && error.Contains("Nothing was changed") && error.Contains("not blocked") && summary is null && board.Project.Issues.Count == 0 && board.Project.Status == status && sandbox.Ran.Count == 1,
+                    $"a sandbox that cannot block the network: the recovery runs nothing further and changes nothing: {error}");
+            }
             {
                 var (dir, board, sandbox, record, _) = await OldProject();
                 sandbox.Answer = _ => new SandboxRun(1, "Tests: 1 failed", null, 5);

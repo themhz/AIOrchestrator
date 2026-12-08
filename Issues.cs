@@ -7,6 +7,8 @@ using System.Text.RegularExpressions;
 //   - The same problem is one issue: the reviewer names its id, or the text is the same. Similar words are never guessed to be the same.
 //   - A resolved issue re-opens only on evidence: one of its files changed since it was resolved, or its regression test fails. Without that the claim is
 //     "disputed" (one attempt to reproduce it), and claimed again it is the person's decision.
+//   - Nothing is closed by silence: not by a review that does not mention it, not by an approval, not by a check that is no longer run. An issue is closed
+//     by its own check passing, by a reviewer's assessment that names it and shows what was seen in files that are there, or by the person.
 //   - A low finding that violates nothing is a "known issue": recorded, and it does not block completion. Everything else does until it is resolved.
 //   - A failure of the environment is never an issue of the application.
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -45,6 +47,7 @@ public sealed class Issue
     public DateTime? ResolvedAt { get; set; }
     public string? Resolution { get; set; }
     public Dictionary<string, string> ResolvedFiles { get; set; } = [];   // path → content hash when it was resolved
+    public bool CheckGone { get; set; }                      // the check that failed is not run any more: that is not a fix, and the person says what it means
 
     [JsonIgnore] public bool Blocks => Status is IssueStatus.Open or IssueStatus.Fixing or IssueStatus.FixedUnverified or IssueStatus.Reopened or IssueStatus.Disputed or IssueStatus.NeedsPerson;
 }
@@ -62,7 +65,7 @@ public sealed class IssueChanges
 
 public static partial class IssueRegistry
 {
-    public const int MaxIssues = 200, MaxSightings = 20, MaxTitle = 200, MaxText = 1200, MaxFiles = 20;
+    public const int MaxIssues = 200, MaxSightings = 20, MaxTitle = 200, MaxText = 1200, MaxFiles = 20, MinEvidence = 20;
 
     [GeneratedRegex(@"\AIS[1-9]\d{0,5}\z")] private static partial Regex IdPattern();
     [GeneratedRegex(@"\s+")] private static partial Regex Spaces();
@@ -152,22 +155,24 @@ public static partial class IssueRegistry
         foreach (var f in files) if (issue.Files.Count < MaxFiles && !issue.Files.Contains(f, StringComparer.OrdinalIgnoreCase)) issue.Files.Add(f);
     }
 
-    // A verified review that was shown the open issues and no longer reports one: it is fixed.
-    public static IReadOnlyList<string> ResolveUnreported(TaskBoard board, IssueChanges review)
+    // The reviewer's assessments: the only way a review closes an issue. It must be an open finding of a review (a check is closed by the check, what waits
+    // for the person by the person), not reported again by the same review, with real words about what was seen and at least one file that is there.
+    public static IReadOnlyList<string> Assess(TaskBoard board, IReadOnlyList<IssueAssessment> assessments, IssueChanges review)
     {
         var resolved = new List<string>();
-        foreach (var issue in board.Project.Issues.Where(i => i.Source == Issue.Review && i.Blocks && i.Status != IssueStatus.NeedsPerson && !review.Reported.Contains(i.Id)))
+        foreach (var a in assessments)
         {
-            Resolve(board, issue, "verification passed and the final review no longer reports it");
+            if (board.Project.Issues.FirstOrDefault(i => i.Id == a.Issue) is not { Blocks: true, Source: Issue.Review or Issue.Person, Status: not IssueStatus.NeedsPerson } issue) continue;
+            if (review.Reported.Contains(issue.Id)) continue;
+            var evidence = Spaces().Replace(a.Evidence, " ").Trim();
+            var shown = Files(board.Workspace, a.Files).Where(f => Hash(board.Workspace, f) is not ("missing" or "unknown")).ToList();
+            if (evidence.Length < MinEvidence || shown.Count == 0) continue;
+            lock (board.Project.ExtrasGate)      // what shows the fix is watched too: a change there is a reason to look again
+                foreach (var f in shown) if (issue.Files.Count < MaxFiles && !issue.Files.Contains(f, StringComparer.OrdinalIgnoreCase)) issue.Files.Add(f);
+            Resolve(board, issue, $"the final review confirmed it in {string.Join(", ", shown.Take(3))}: {evidence}");
             resolved.Add(issue.Id);
         }
         return resolved;
-    }
-
-    // The whole application was approved: none of the reviews' findings is open. (A check's own issue is closed by the check.)
-    public static void ResolveAll(TaskBoard board)
-    {
-        foreach (var issue in Blocking(board).Where(i => i.Source is Issue.Review or Issue.Person)) Resolve(board, issue, "the final review approved the application");
     }
 
     public static void Resolve(TaskBoard board, Issue issue, string how)
@@ -197,7 +202,7 @@ public static partial class IssueRegistry
     {
         if (board.Project.Status == ProjectStatus.Running) return "The project is running: stop it first.";
         if (board.Project.Issues.FirstOrDefault(i => i.Id == id) is not { Blocks: true } issue) return $"{id} is not open.";
-        if (issue.Source is Issue.Verification or Issue.Browser) return $"{id} is a failing check: fix it, change the check, or remove the command.";
+        if (issue.Source is Issue.Verification or Issue.Browser && !issue.CheckGone) return $"{id} is a failing check: fix it, change the check, or remove the command.";
         Resolve(board, issue, "dismissed by you");
         lock (board.Project.ExtrasGate) issue.Status = IssueStatus.Dismissed;
         return null;
@@ -227,9 +232,9 @@ public static partial class IssueRegistry
             foreach (var issue in Blocking(board).Where(i => i.Source is Issue.Verification or Issue.Browser && !changes.Reported.Contains(i.Id)))
             {
                 var test = issue.RegressionTests.FirstOrDefault() ?? "";
-                if (issue.Source == Issue.Verification) { Resolve(board, issue, "the command is no longer on the project's verification list"); changes.Resolved.Add(issue.Id); }
-                else if (verified.Browser is { } sweep && sweep.Waived.Any(t => test.StartsWith($"browser {t}/", StringComparison.Ordinal))) issue.Status = IssueStatus.Dismissed;
-                else if (verified.Browser is not null) issue.Status = IssueStatus.NeedsPerson;    // the check itself is gone: that is not a fix
+                if (issue.Source == Issue.Browser && verified.Browser is null) continue;
+                if (issue.Source == Issue.Browser && verified.Browser!.Waived.Any(t => test.StartsWith($"browser {t}/", StringComparison.Ordinal))) issue.Status = IssueStatus.Dismissed;
+                else (issue.Status, issue.CheckGone) = (IssueStatus.NeedsPerson, true);    // the check itself is gone: that is not a fix
             }
         return changes;
     }
@@ -260,7 +265,7 @@ public static partial class IssueRegistry
                 if (issue.Status is IssueStatus.Fixing or IssueStatus.FixedUnverified or IssueStatus.Disputed) issue.Status = IssueStatus.Open;
                 changes.Repeated.Add(issue.Id);
             }
-            (issue.Problem, issue.Category) = (text, category);
+            (issue.Problem, issue.Category, issue.CheckGone) = (text, category, false);
             Sight(issue, "", text, print);
         }
         changes.Reported.Add(issue.Id);
@@ -273,10 +278,13 @@ public static partial class IssueRegistry
         var all = board.Project.Issues;
         if (all.Count == 0) return "";
         string Line(Issue i) => $"- {i.Id} [{i.Severity}] {(i.Requirements.Count > 0 ? string.Join(", ", i.Requirements.Take(4)) + " " : "")}{i.Title}{(i.Files.Count > 0 ? " (" + string.Join(", ", i.Files.Take(3)) + ")" : "")}";
-        var open = all.Where(i => i.Blocks && i.Source == Issue.Review).Take(40).ToList();
+        var open = all.Where(i => i.Blocks && i.Source == Issue.Review).OrderBy(i => i.Status == IssueStatus.FixedUnverified ? 0 : 1).Take(Contracts.MaxList).ToList();   // what waits for evidence first
         var closed = all.Where(i => i.Status is IssueStatus.Resolved or IssueStatus.Known or IssueStatus.Dismissed && i.Source == Issue.Review).TakeLast(30).ToList();
         var note = "\n\nThe project's issue registry. When you report one of these again, put its id in \"issue\"; for a new problem leave \"issue\" empty.";
-        if (open.Count > 0) note += (verified ? "\nOpen - report each one that is still there; one you do not report is taken as fixed:\n" : "\nOpen - report each one that is still there:\n") + string.Join("\n", open.Select(Line));
+        if (open.Count > 0)
+            note += "\nOpen - check EVERY one of these. Still there: report it in \"problems\". Fixed: list it in \"resolved\" with its id, what you saw in the code that shows it"
+                  + (verified ? " (and which of the results above exercises it)" : "") + ", and the files concerned. One you leave out of both stays open, also when you approve:\n"
+                  + string.Join("\n", open.Select(i => Line(i) + "\n    " + Cut(Spaces().Replace(i.Problem, " "), 300) + (i.ChangeIds.Count > 0 ? $" (a fix was made: {i.ChangeIds[^1]})" : "")));
         if (closed.Count > 0) note += "\nClosed - report one again only if you can point to what is wrong in the code now:\n" + string.Join("\n", closed.Select(Line));
         return note;
     }

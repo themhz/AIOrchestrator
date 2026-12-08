@@ -46,7 +46,11 @@ public sealed record CriterionResult(string Id, bool Met, string Details);
 public sealed record TestResult(string Id, string Result, string Details);
 public sealed record ReviewProblem(string Criterion, string File, string Problem);
 
-public sealed record FinalReport(bool Approved, IReadOnlyList<RequirementProblem> Problems, string Feedback);
+public sealed record FinalReport(bool Approved, IReadOnlyList<RequirementProblem> Problems, string Feedback)
+{
+    public IReadOnlyList<IssueAssessment> Resolved { get; init; } = [];     // open issues of the registry the reviewer found fixed, with what shows it
+}
+public sealed record IssueAssessment(string Issue, string Evidence, IReadOnlyList<string> Files);
 public sealed record RequirementProblem(string Requirement, string Problem)
 {
     // What the finding is (Autonomous Repair). An answer without these reads cautiously: a high application defect, with nothing saying it violates nothing.
@@ -140,6 +144,7 @@ public static partial class Contracts
             ("problems", new Arr(new Obj(("requirement", Id), ("problem", Item),
                 ("title", new Opt(Name)), ("severity", new Opt(new Str(20, RequirementProblem.Severities))), ("category", new Opt(new Str(20, RequirementProblem.Categories))),
                 ("violates", new Opt(new Str(20, RequirementProblem.Violations))), ("files", new Opt(new Arr(Name, MaxTaskList))), ("issue", new Opt(Id)), ("pattern", new Opt(Item))), MaxList)),
+            ("resolved", new Opt(new Arr(new Obj(("issue", Id), ("evidence", Item), ("files", new Arr(Name, MaxTaskList))), MaxList))),
             ("feedback", Long)),
     };
 
@@ -534,7 +539,11 @@ public static partial class Contracts
                 Title = Optional(p, "title"), Severity = Optional(p, "severity", "high"), Category = Optional(p, "category", RequirementProblem.Defect), Violates = Optional(p, "violates"),
                 Issue = Optional(p, "issue"), Pattern = Optional(p, "pattern"),
                 Files = p.TryGetProperty("files", out var files) && files.ValueKind == JsonValueKind.Array ? [.. files.EnumerateArray().Select(f => Redaction.Redact(f.GetString() ?? "").Trim()).Where(f => f.Length > 0)] : [],
-            })], S(r, "feedback"));
+            })], S(r, "feedback"))
+            {
+                Resolved = r.TryGetProperty("resolved", out var resolved) && resolved.ValueKind == JsonValueKind.Array
+                    ? [.. resolved.EnumerateArray().Select(a => new IssueAssessment(S(a, "issue"), S(a, "evidence"), L(a, "files")))] : [],
+            };
             for (var i = 0; i < report.Problems.Count; i++)
             {
                 var p = report.Problems[i];

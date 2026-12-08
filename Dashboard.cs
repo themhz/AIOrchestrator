@@ -97,14 +97,14 @@ public sealed class DashboardModel
                 IssueStatus.Resolved => "Resolved", IssueStatus.Dismissed => "Dismissed", IssueStatus.Known => "Known issue",
                 _ when yours => "Needs your decision",
                 IssueStatus.Fixing => running ? "Being fixed" : "Repair planned",
-                IssueStatus.FixedUnverified => "Fixed, not verified yet",
+                IssueStatus.FixedUnverified => i.ChangeIds.Count > 0 ? "Fixed, not verified yet" : "Not confirmed yet",
                 IssueStatus.Reopened => "Back again",
                 IssueStatus.Disputed => "Reported again, not confirmed",
                 _ => i.Category == RequirementProblem.Unverified ? "Not verified yet" : "Open",
             };
             var why = i.Requirements.Where(text.ContainsKey).Select(r => text[r]).FirstOrDefault();
             return new IssueRow(i.Id, Cut(i.Title, 200), why is null ? "" : "Required: " + Cut(why, 160), Cut(i.Status == IssueStatus.Resolved ? i.Resolution : i.Problem, 300), i.Severity, state,
-                i.Blocks && yours && !running, i.Blocks && !running && i.Source is Issue.Review or Issue.Person);
+                i.Blocks && !running && (yours || i.Status == IssueStatus.FixedUnverified), i.Blocks && !running && (i.Source is Issue.Review or Issue.Person || i.CheckGone));
         }
 
         var features = requirements.Select(r =>

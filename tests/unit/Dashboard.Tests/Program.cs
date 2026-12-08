@@ -200,6 +200,12 @@ Console.WriteLine("Repair and verification as a person reads it (Autonomous Repa
     var issues = b.Project.Issues;
     issues[1].Status = IssueStatus.Fixing;
     IssueRegistry.Resolve(b, issues[4], "verified");
+    {
+        var other = new TaskBoard("flow", b.Workspace);
+        IssueRegistry.Ingest(other, [new RequirementProblem("R1", "waits for evidence")], "p", new HashSet<string>());
+        other.Project.Issues[0].Status = IssueStatus.FixedUnverified;
+        Check(DashboardModel.Build(other, null, [], [], []).Repair?.Remaining is [{ CanConfirm: true, CanDismiss: true }], "an issue nothing confirmed as fixed can be answered: Fix it or Dismiss");
+    }
     (b.Project.Status, b.Project.Phase, b.Project.Message) = (ProjectStatus.NeedsAttention, ProjectPhase.FinalReview, "stopped");
     b.Project.Repair = new RepairPolicy { Enabled = true, MaxRounds = 3, MaxCredits = 120 };
     b.Project.RepairState = new RepairState { Reason = "Decision", Text = "Your decision is needed: IS3 Guests or members only?.", Rounds = [new RepairRound { Number = 1, CreditsAtStart = 1, CreditsAtEnd = 4.5, Issues = ["IS2"] }] };

@@ -47,6 +47,8 @@ const report = { status: "done", summary: "the shop is built", filesChanged: ["s
 const task = { key: "a", title: "Build the shop", description: "d", priority: "Medium", complexity: "normal", acceptanceCriteria: ["the shop works"], dependsOn: [], agent: "agent-2",
   requirements: ["R1"], components: ["C1"], files: [], tests: [], risk: "low", deliverables: [] };
 const approve = J({ approved: true });
+// a final review closes an issue only when it names it and says what shows the fix
+const fixed = J({ approved: true, problems: [], resolved: [{ issue: "IS1", evidence: "The code was read: the stock is read again inside the order.", files: ["src/shop.js"] }], feedback: "" });
 const reject = J({ approved: false, feedback: "", problems: [{ requirement: "R1", problem: "The stock goes stale after an order", title: "Stale stock", severity: "high", category: "defect", violates: "requirement", files: ["src/shop.js"], issue: "", pattern: "" }] });
 
 // the Reviewer answers its n-th run with the n-th line: task review, final review, task review, final review, ...
@@ -75,7 +77,7 @@ const authorize = async rounds => {
 
 console.log("-- 1: authorize, start, and the project repairs itself until it is complete");
 {
-  await setup("selfrepair", [approve, reject, approve, approve]);
+  await setup("selfrepair", [approve, reject, approve, fixed]);
   await open(".proj-repair"); await sleep(300);
   await click(".rp-on"); await sleep(400);
   await click(".rp-save"); await sleep(600);

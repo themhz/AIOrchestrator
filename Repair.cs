@@ -36,7 +36,7 @@ public sealed class RepairRound
     [JsonIgnore] public bool Open => CreditsAtEnd is null;
 }
 
-public enum HumanReasonKind { Budget, RoundLimit, NoProgress, Decision, Permission, Architecture, Infrastructure }
+public enum HumanReasonKind { Budget, RoundLimit, NoProgress, Decision, Permission, Architecture, Infrastructure, Evidence }
 
 public sealed record HumanReason(HumanReasonKind Kind, string Text);
 
@@ -118,6 +118,8 @@ public static class RepairPlanner
             return new(HumanReasonKind.Architecture, $"These need a change of the approved architecture, which is yours to decide: {Names(architecture)}.");
         if (blocking.Where(i => i.Category == RequirementProblem.Decision || i.Status == IssueStatus.NeedsPerson).ToList() is { Count: > 0 } decide)
             return new(HumanReasonKind.Decision, $"Your decision is needed: {Names(decide)}.");
+        if (blocking.Where(i => i.Status == IssueStatus.FixedUnverified).ToList() is { Count: > 0 } unconfirmed)
+            return new(HumanReasonKind.Evidence, $"Nothing shows yet that these are fixed (the final review did not say): {Names(unconfirmed)}. Press Repeat the final review, or say Fix it / Dismiss for each.");
         return new(HumanReasonKind.NoProgress, $"Nothing is left that the app can repair by itself. Still open: {Names(blocking)}.");
     }
 
