@@ -9,7 +9,7 @@
 
   <!-- the application class under test -->
   <ItemGroup>
-    <Compile Include="../../../SharedMemory.cs" />
+    <Compile Include="../../../Execution/SharedMemory.cs" />
   </ItemGroup>
 
 </Project>

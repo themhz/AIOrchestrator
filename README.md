@@ -409,30 +409,28 @@ or with `--urls`. Only loopback addresses are accepted, and only the browser tha
 ```
 AIOrchestrator.csproj        the web app
 Program.cs                   host setup
-LocalAccess.cs               who may use the app: loopback only, Host / Origin checks, the single-use sign-in link and the session cookie
-ProcessJob.cs                the Windows Job Object that ends every process the app started when the app ends (also on a crash)
-Redaction.cs                 the one set of credential-redaction rules for the history, activity, memory and Task Board
+
 Components/Pages/Home.*      the single page: canvas, run/retry/continue, history, memory, MCP, usage (partial classes); Home.LiveRun.cs keeps runs
                              independent of the browser (shared run state, the registry of runs in progress)
-WorkflowExecutor.cs          runs a graph: parallel branches, IF, Loop, pause/stop, retry, continue loop
-RetryState.cs                what is kept to retry a failed agent or continue an exhausted loop
-Agent.cs                     one `codex exec` run, with every security check
-ExecEvents.cs, AgentActivity.cs   the `codex exec --json` event stream: tokens, MCP calls and the live agent activity (redaction, limits)
-TaskBoard.cs                 the Task Board: tasks, dependency rules, storage per workflow + workspace
-ProjectManager.cs, TaskRunner.cs   the Project Manager agent (plan validation) and the task runner (scheduling, review, limits)
-Changes.cs   bug reports and change requests (Phase 6): impact analysis, corrective tasks, invalidation, re-check and verification
-Dashboard.cs, Components/Dashboard/   the Live Dashboard (Phase 7): the pure snapshot (DashboardModel) and the components that draw it (report, ring, graph, inspector, cost)
-ProjectReport.cs, Navigation.cs   what the dashboard tells a person (features, problems, why it stopped, next steps) and where each of its buttons leads
-Approval.cs, Interventions.cs, ProjectChat.cs, ChatStore.cs, ProjectMemoryPerson.cs   approval modes, the person's requests, external-action authorizations, the Project Chat and the person's blueprint revisions (Phase 5)
-CheckpointService.cs, CheckpointRestore.cs, CheckpointStore.cs, ShadowRepo.cs, FileSnapshots.cs, RestoreWriter.cs, CheckpointPolicy.cs, TestEvidence.cs, ProgressTracker.cs   checkpoints, restore, test evidence and no-progress detection (Phase 4)
-ProjectDirector.cs, AgentSteps.cs   the autonomous team (phases, correction limits, the approval merge) and the shared "run an agent as a step"
-GitWorktrees.cs               Git worktree isolation: the guarded Git command runner (verified metadata, no hooks or repository programs) and the worktree / integration manager
-ExecutionProfiles.cs          the token economy of projects: reasoning efforts, focused prompts, review-only tasks, cost per task and phase
-UsageBudget.cs                the usage budget: the arithmetic and the gate that pauses new agent runs (see also PauseControl.cs)
-SecurityConfig.cs, ProjectWorkspace.cs, McpServers.cs, CodexModels.cs, ...   enforcement and verification
-ExecutionHistory.cs, WorkflowFile.cs, SharedMemory.cs, AgentMemory.cs        local storage and validation
+Components/Dashboard/        the components of the Live Dashboard (report, ring, graph, inspector, cost)
+Components/History/          the Execution History panel
+
+Codex/                       talking to the Codex CLI: one `codex exec` run with every security check (Agent.cs), its event stream and live
+                             activity, models, limits, prices, the command sandbox, MCP servers
+Execution/                   running a workflow graph (parallel branches, IF, Loop, pause/stop, retry), the usage budget, workflow files,
+                             execution history, shared and agent memory
+Tasks/                       the Task Board, the Project Manager agent and the task runner, agent contracts, Git worktree isolation (the guarded
+                             Git command runner)
+Projects/                    the autonomous team (ProjectDirector.cs), project memory and Blueprint, context builder, execution profiles,
+                             approval modes, interventions, change requests, Project Chat, notifications
+Verification/                the build and test commands the app runs itself, test evidence, browser testing
+Repair/                      the issue list, automatic repair and the recovery of older projects
+Checkpoints/                 checkpoints, restore, file snapshots and no-progress detection
+Reporting/                   what the dashboard shows: the snapshot, the plain-words report, where its buttons lead, live progress
+Security/                    who may use the app, workspace rules, credential redaction, the Windows Job Object, atomic saves
+
 wwwroot/                     app.css and canvas.js
-tests/unit                   unit tests (executor, retry, Continue Loop, history, shared memory, live activity, task board, project manager, usage budget, git worktrees, execution profiles, checkpoints, approval modes)
+tests/unit                   unit tests, one project per area (no Codex, no network, no AI requests)
 tests/e2e                    55 browser end-to-end suites, their runners and one diagnostic script (tests/e2e/diagnostics)
 tests/fake-codex             the fake Codex CLI the e2e suites run against (no AI requests)
 tests/live                   opt-in tests that use the real Codex

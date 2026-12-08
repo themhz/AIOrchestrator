@@ -14,7 +14,8 @@
     <Using Include="Microsoft.AspNetCore.Http" />
     <Using Include="Microsoft.Extensions.Configuration" />
     <Using Include="Microsoft.Extensions.Hosting" />
-    <Compile Include="../../../*.cs" Exclude="../../../Program.cs" />
+    <Compile Include="../../../Codex/*.cs;../../../Execution/*.cs;../../../Tasks/*.cs;../../../Projects/*.cs;../../../Verification/*.cs;../../../Repair/*.cs;../../../Checkpoints/*.cs;../../../Reporting/*.cs;../../../Security/*.cs" />
+    <PackageReference Include="Microsoft.Playwright" Version="1.65.2" />
   </ItemGroup>
 
 </Project>
