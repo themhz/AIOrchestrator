@@ -36,7 +36,7 @@ public sealed class RepairRound
     [JsonIgnore] public bool Open => CreditsAtEnd is null;
 }
 
-public enum HumanReasonKind { Budget, RoundLimit, NoProgress, Decision, Permission, Architecture, Infrastructure, Evidence }
+public enum HumanReasonKind { Budget, RoundLimit, NoProgress, Decision, Permission, Architecture, Infrastructure, Evidence, Planning }
 
 public sealed record HumanReason(HumanReasonKind Kind, string Text);
 
@@ -104,7 +104,8 @@ public static class LoopGuard
 public static class RepairPlanner
 {
     public const string AutoBy = "automatically (Autonomous repair)";
-    public const int MaxTasks = 5;
+    public const int MaxTasks = 5;                           // groups of issues in a round
+    public const int MaxRoundTasks = 10;                     // tasks in a round, after a group is split to fit the limits of a task
     private const int MaxPerRound = 19;                          // (a task holds at most 20 criteria)
 
     public static IReadOnlyList<Issue> Repairable(IReadOnlyList<Issue> blocking) =>
@@ -146,16 +147,58 @@ public static class RepairPlanner
         return groups;
     }
 
+    // What a round of the planner is made of: a task covers these issues and names these files (at most what the board allows a task to name). An issue with more files
+    // than that is shared out in several parts, which run in order; the last one holds the criterion of the whole issue.
+    private sealed record Part(List<Issue> Issues, List<string> Files, int Chunk = 1, int Chunks = 1);
+
+    private static List<string> Named(Issue issue) => [.. issue.Files.Where(f => Contracts.PathProblem(f) is null).Distinct(StringComparer.OrdinalIgnoreCase)];
+
+    // The tasks of one group, each within the limits of a task: issues stay together while their files fit, the rest is a task of its own.
+    private static List<Part> Parts(IReadOnlyList<Issue> group)
+    {
+        var parts = new List<Part>();
+        foreach (var issue in group)
+        {
+            var files = Named(issue);
+            if (files.Count > Contracts.MaxTaskList)
+            {
+                var chunks = (files.Count + Contracts.MaxTaskList - 1) / Contracts.MaxTaskList;
+                for (var c = 0; c < chunks; c++) parts.Add(new([issue], [.. files.Skip(c * Contracts.MaxTaskList).Take(Contracts.MaxTaskList)], c + 1, chunks));
+                continue;
+            }
+            var fits = parts.Where(p => p.Chunks == 1 && p.Files.Union(files, StringComparer.OrdinalIgnoreCase).Count() <= Contracts.MaxTaskList).ToList();
+            var home = fits.FirstOrDefault(p => p.Issues.Any(o => Linked(o, issue))) ?? fits.MinBy(p => p.Issues.Count);
+            if (home is null) parts.Add(new([issue], files));
+            else { home.Issues.Add(issue); foreach (var f in files) if (!home.Files.Contains(f, StringComparer.OrdinalIgnoreCase)) home.Files.Add(f); }
+        }
+        return parts;
+    }
+
     // The change of one round with its corrective tasks. In Autonomous mode the app approves it; otherwise it waits for the person like any change.
+    // A structural limit never refuses the round: what does not fit a task is split into more tasks, and what does not fit the round waits, still open, for the next one.
     public static (Change? Change, string? Error) Plan(TaskBoard board, ProjectMemory? memory, TestEvidence? evidence, IReadOnlyList<Issue> open, int round)
     {
         static int Rank(string severity) => severity switch { "critical" => 0, "high" => 1, "medium" => 2, _ => 3 };
-        var chosen = open.OrderBy(i => Rank(i.Severity)).Take(MaxPerRound).ToList();
-        chosen = [.. open.Where(chosen.Contains)];
-        if (chosen.Count == 0) return (null, "there is no issue to repair.");
-        var groups = Group(chosen);
+        var ranked = open.OrderBy(i => Rank(i.Severity)).Take(MaxPerRound).ToList();
+        if (ranked.Count == 0) return (null, "there is no issue to repair.");
+        List<Issue> chosen; List<Part> parts;
+        while (true)
+        {
+            chosen = [.. open.Where(ranked.Contains)];
+            parts = [.. Group(chosen).SelectMany(Parts)];
+            if (parts.Count <= MaxRoundTasks || ranked.Count == 1) break;
+            ranked.RemoveAt(ranked.Count - 1);
+        }
         var number = board.Project.Changes.Count(c => c.Issues.Count > 0) + 1;     // (titles stay unique across authorizations)
-        var planned = groups.Select((g, i) => Task(board, g, number, i + 1)).ToList();
+        var planned = new List<ProjectManager.PlannedTask>();
+        for (var i = 0; i < parts.Count; i++)
+        {
+            var previous = parts[i].Chunk > 1 ? $"repair{i}" : null;       // the part before it, of the same issue
+            planned.Add(Task(board, parts[i], number, i + 1, previous));
+        }
+        // the same rules the board applies, asked before anything is added: a failure names the task and the rule
+        foreach (var task in planned)
+            if (ProjectManager.Problem(task) is { } why) return (null, $"{task.Title}: {why}");
         var outcome = ProjectManager.Apply(board, planned, board.Project.DeveloperIds.ToHashSet(), initialState: TaskState.Proposed);
         if (!outcome.Ok || outcome.Created.Count != planned.Count)
         {
@@ -172,7 +215,9 @@ public static class RepairPlanner
             Issues = [.. chosen.Select(i => i.Id)],
             Corrective = [.. outcome.Created.Select(t => t.Id)],
         });
-        change.Note = $"Repair of {chosen.Count} issue(s) in {change.Corrective.Count} task(s) ({string.Join(", ", change.Corrective)}), waiting for your approval.";
+        var later = open.Count(i => !chosen.Contains(i));
+        change.Note = $"Repair of {chosen.Count} issue(s) in {change.Corrective.Count} task(s) ({string.Join(", ", change.Corrective)}), waiting for your approval."
+            + (later > 0 ? $" {later} more issue(s) stay open for the next round." : "");
         foreach (var issue in chosen)
         {
             if (issue.Status != IssueStatus.Disputed) issue.Status = IssueStatus.Fixing;
@@ -184,14 +229,19 @@ public static class RepairPlanner
         return (change, null);
     }
 
-    private static ProjectManager.PlannedTask Task(TaskBoard board, IReadOnlyList<Issue> group, int number, int index)
+    private static ProjectManager.PlannedTask Task(TaskBoard board, Part part, int number, int index, string? after)
     {
+        var group = part.Issues;
+        var split = part.Chunks > 1;
         var each = Math.Max(150, 3000 / group.Count);
         var text = new System.Text.StringBuilder("Fix these problems, found by the project's verification and final review.\n");
+        if (split)
+            text.Append($"\nThis is part {part.Chunk} of {part.Chunks} of one repair: it covers these files only: {string.Join(", ", part.Files)}."
+                + (part.Chunk > 1 ? " The earlier part is done before it: build on it." : "") + (part.Chunk < part.Chunks ? " The next part covers the other files of the same problem." : " As the last part, make sure the problem is fixed as a whole.") + "\n");
         foreach (var i in group)
         {
             text.Append($"\n{i.Id} [{i.Severity}] {i.Title}{(i.Requirements.Count > 0 ? " (" + string.Join(", ", i.Requirements.Take(6)) + ")" : "")}\n{Cut(i.Problem, each)}\n");
-            if (i.Files.Count > 0) text.Append($"Files: {string.Join(", ", i.Files.Take(5))}\n");
+            if (i.Files.Count > 0) text.Append($"Files: {string.Join(", ", (split ? part.Files : i.Files.ToList()).Take(split ? Contracts.MaxTaskList : 5))}\n");
             if (i.RegressionTests.Count > 0) text.Append($"Check that fails: {i.RegressionTests[0]}\n");
             if (i.Category == RequirementProblem.Unverified) text.Append("This is missing evidence, not a confirmed defect: add a test or browser check that shows the behaviour, and change the application only if it shows a defect.\n");
             if (i.Status == IssueStatus.Disputed) text.Append("It was fixed and verified before: first reproduce it with a test. If you cannot, change nothing and say so.\n");
@@ -204,17 +254,18 @@ public static class RepairPlanner
             3. Add or extend regression tests, covering boundary values, concurrent requests, authorization and data integrity where they apply.
             4. Keep unrelated behaviour as it is.
             """);
-        var criteria = group.Select(i => Cut((i.Category == RequirementProblem.Unverified ? $"{i.Id} is shown by a test or browser check, and fixed if that shows a defect: " : $"{i.Id} is fixed: ") + i.Title, TaskBoard.MaxCriterion))
+        string Whole(Issue i) => Cut((i.Category == RequirementProblem.Unverified ? $"{i.Id} is shown by a test or browser check, and fixed if that shows a defect: " : $"{i.Id} is fixed: ") + i.Title, TaskBoard.MaxCriterion);
+        var criteria = group.Select(i => !split || part.Chunk == part.Chunks ? Whole(i) : Cut($"{i.Id} is fixed in these files (part {part.Chunk} of {part.Chunks}): {string.Join(", ", part.Files)}", TaskBoard.MaxCriterion))
             .Append("Every other place with the same mistake was checked, and the places are listed").ToList();
         var priority = group.Any(i => i.Severity == "critical") ? "Critical" : group.Any(i => i.Severity == "high") ? "High" : group.Any(i => i.Severity == "medium") ? "Medium" : "Low";
         var related = group.SelectMany(i => i.Requirements).ToHashSet();
-        var title = Cut($"Repair {number}{(index > 1 ? "." + index : "")}: {group[0].Title}{(group.Count > 1 ? $" (+{group.Count - 1})" : "")}", TaskBoard.MaxTitle);
+        var title = Cut($"Repair {number}{(index > 1 ? "." + index : "")}: {group[0].Title}{(split ? $" (part {part.Chunk} of {part.Chunks})" : "")}{(group.Count > 1 ? $" (+{group.Count - 1})" : "")}", TaskBoard.MaxTitle);
         var agent = CorrectiveTasks.Agent(board, board.Tasks.Where(t => t.State == TaskState.Completed && t.Requirements.Any(related.Contains)));
-        return new ProjectManager.PlannedTask($"repair{index}", title, Cut(text.ToString(), TaskBoard.MaxDescription), priority, criteria, [], agent, "complex")
+        return new ProjectManager.PlannedTask($"repair{index}", title, Cut(text.ToString(), TaskBoard.MaxDescription), priority, criteria, after is null ? [] : [after], agent, "complex")
         {
             Requirements = [.. group.SelectMany(i => i.Requirements).Distinct().Take(20)],
             Components = [.. group.SelectMany(i => i.Components).Distinct().Take(20)],
-            Files = [.. group.SelectMany(i => i.Files).Distinct(StringComparer.OrdinalIgnoreCase).Take(20)],
+            Files = [.. part.Files],
         };
     }
 

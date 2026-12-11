@@ -608,7 +608,7 @@ public sealed partial class ProjectDirector(TaskBoard board, IReadOnlyDictionary
             var round = new RepairRound { Number = state.Rounds.Count + 1, Print = print, Failure = failure, CreditsAtStart = credits, UnpricedAtStart = uncosted, At = DateTime.UtcNow };
             Change? change; string? error;
             lock (memoryGate) { (change, error) = RepairPlanner.Plan(board, memory, null, repairable, round.Number); if (memory is not null) unsaved = true; }
-            if (change is null) return await Intervene(new(HumanReasonKind.NoProgress, "The repair could not be planned: " + error));
+            if (change is null) return await Intervene(new(HumanReasonKind.Planning, "The repair could not be planned: " + error));
             (round.ChangeId, round.Issues) = (change.Id, [.. change.Issues]);
             state.Rounds.Add(round);
             repairLive?.Finish(OperationOutcome.Done, $"This round did not complete the project: round {round.Number} is planned.");

@@ -201,6 +201,57 @@ try
         Check(RepairPlanner.Group(IssueRegistry.Blocking(many)).Count == 5 && RepairPlanner.Group(IssueRegistry.Blocking(many)).Sum(g => g.Count) == 9, "never more than five tasks a round");
     }
 
+    Console.WriteLine("8c. a repair that is over a structural limit is split into smaller tasks, never rejected");
+    {
+        TaskBoard Board()
+        {
+            var b = new TaskBoard("flow", Folder());
+            b.Project.DeveloperIds = ["agent-1"];
+            (b.Project.Approval, b.Project.Status, b.Project.Phase) = (ApprovalMode.Autonomous, ProjectStatus.Running, ProjectPhase.FinalReview);
+            return b;
+        }
+        string[] Files(string stem, int count) => [.. Enumerable.Range(1, count).Select(i => $"app/{stem}{i}.php")];
+        string Criteria(TaskBoard b, Change c) => string.Join("\n", c.Corrective.Select(id => string.Join("\n", b.Get(id)!.AcceptanceCriteria)));
+
+        // what stopped the real project: two issues that share a file, 12 files together (the limit of a task is 10)
+        var board = Board();
+        IssueRegistry.Ingest(board,
+        [
+            Problem("R21", "An overlapping cart request discards the session.", [.. Files("a", 9)], title: "Cart session"),
+            Problem("R42", "The seeder keeps a known password.", ["app/a9.php", "app/b1.php", "app/b2.php", "app/b3.php"], title: "Seeder password"),
+        ], "p", none);
+        var repairable = RepairPlanner.Repairable(IssueRegistry.Blocking(board));
+        Check(RepairPlanner.Group(repairable).Count == 1, "the two issues are one group: they share a file");
+        var (change, error) = RepairPlanner.Plan(board, null, null, repairable, 1);
+        var tasks = change?.Corrective.Select(id => board.Get(id)!).ToList() ?? [];
+        Check(error is null && change is not null && tasks.Count == 2 && tasks.All(t => t.Files.Count <= 10), "split in two tasks of at most 10 files: " + error);
+        Check(tasks.SelectMany(t => t.Files).Distinct().Count() == 12 && change!.Issues.SequenceEqual(["IS1", "IS2"]) && board.Project.Issues.All(i => i.Status == IssueStatus.Fixing), "every file and every issue is in the round");
+        var all = change is null ? "" : Criteria(board, change);
+        Check(all.Split("IS1 is fixed").Length == 2 && all.Split("IS2 is fixed").Length == 2 && tasks.All(t => t.AcceptanceCriteria.Any(c => c.Contains("same mistake"))), "each issue's criterion is in exactly one task, and each task keeps the sweep criterion");
+        Check(tasks.Select(t => t.Title).Distinct().Count() == 2 && tasks.All(t => t.State == TaskState.Pending), "distinct titles; Autonomous approved them");
+
+        // one issue with more files than a task may name: its files are shared out, the parts run in order, and the last one holds the whole criterion
+        var one = Board();
+        IssueRegistry.Ingest(one, [Problem("R1", "The checkout validates nothing.", [.. Files("c", 15)], title: "Checkout validation")], "p", none);
+        var (split, splitError) = RepairPlanner.Plan(one, null, null, RepairPlanner.Repairable(IssueRegistry.Blocking(one)), 1);
+        var parts = split?.Corrective.Select(id => one.Get(id)!).ToList() ?? [];
+        Check(splitError is null && parts.Count == 2 && parts.All(t => t.Files.Count <= 10) && parts.SelectMany(t => t.Files).Distinct().Count() == 15, "an issue of 15 files: two tasks that together name all of them: " + splitError);
+        Check(parts.Count == 2 && parts[1].Dependencies.SequenceEqual([parts[0].Id]) && parts[0].Dependencies.Count == 0, "the second part depends on the first");
+        Check(parts.Count == 2 && parts.All(t => t.AcceptanceCriteria.Any(c => c.Contains("IS1"))) && parts[1].AcceptanceCriteria.Any(c => c.StartsWith("IS1 is fixed: Checkout validation")), "every part says what of IS1 it fixes; the last holds the whole criterion");
+
+        // a round is never more than the cap: what does not fit waits for the next round, open
+        var many = Board();
+        IssueRegistry.Ingest(many, [.. Enumerable.Range(1, 8).Select(i => Problem("R" + i, "problem number " + i, [.. Files("m" + i + "_", 12)], title: "Big " + i))], "p", none);
+        var (capped, cappedError) = RepairPlanner.Plan(many, null, null, RepairPlanner.Repairable(IssueRegistry.Blocking(many)), 1);
+        var inRound = capped?.Issues ?? [];
+        Check(cappedError is null && capped!.Corrective.Count is > 0 and <= RepairPlanner.MaxRoundTasks && inRound.Count is > 0 and < 8, $"a round of big issues holds at most {RepairPlanner.MaxRoundTasks} tasks: {capped?.Corrective.Count} tasks for {inRound.Count} issue(s) {cappedError}");
+        Check(many.Project.Issues.Where(i => !inRound.Contains(i.Id)).All(i => i.Status == IssueStatus.Open && i.Attempts == 0), "the issues left out are still open, not lost, and no attempt is counted for them");
+
+        // the check the planner makes before anything is added is the one the board makes
+        var eleven = new ProjectManager.PlannedTask("repair1", "Repair 1: x", "d", "High", ["IS1 is fixed"], [], "agent-1") { Files = [.. Files("z", 11)] };
+        Check(ProjectManager.Problem(eleven) == "files: at most 10." && ProjectManager.Problem(eleven with { Files = [.. Files("z", 10)] }) is null, "the same rule, asked before the tasks are made: " + ProjectManager.Problem(eleven));
+    }
+
     Console.WriteLine("8b. closing a round");
     {
         IssueStatus After(string now)

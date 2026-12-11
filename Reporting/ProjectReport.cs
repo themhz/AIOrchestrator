@@ -344,6 +344,8 @@ public sealed partial class ProjectReport
         var answered = p.Status == ProjectStatus.NeedsAttention && p.Phase == ProjectPhase.FinalReview && board.FinalFindingsAnswered && tasks.All(t => t.State == TaskState.Completed);
         var dismissed = p.Issues.Count(i => i.Source == Issue.Review && i.Status == IssueStatus.Dismissed);
         var reason = stopped && !answered && Enum.TryParse<HumanReasonKind>(p.RepairState?.Reason, out var kind) ? kind : (HumanReasonKind?)null;
+        // (a project of the previous version stored a failure to plan the repair as "no progress")
+        if (reason == HumanReasonKind.NoProgress && p.RepairState?.Text?.StartsWith("The repair could not be planned", StringComparison.Ordinal) == true) reason = HumanReasonKind.Planning;
         var blocked = tasks.Where(t => t.State == TaskState.Blocked).ToList();
         var byUser = p.Status == ProjectStatus.Stopped && p.Message == "Stopped by the user.";
         var (spent, unpriced) = RepairSpend.Of(board);
@@ -368,6 +370,7 @@ public sealed partial class ProjectReport
                 HumanReasonKind.Budget => "Stopped: the repair budget is used up",
                 HumanReasonKind.RoundLimit => "Stopped: all repair rounds are used",
                 HumanReasonKind.NoProgress => "Stopped: another repair would not help",
+                HumanReasonKind.Planning => "Stopped: the repair could not be planned",
                 HumanReasonKind.Decision or HumanReasonKind.Architecture => "Stopped: your decision is needed",
                 HumanReasonKind.Permission => "Stopped: your permission is needed",
                 HumanReasonKind.Evidence => "Stopped: a fix is not confirmed yet",

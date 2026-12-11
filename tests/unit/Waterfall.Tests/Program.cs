@@ -1648,6 +1648,34 @@ try
             Check(again.Status == ProjectStatus.NeedsAttention && board.Count == 2 && Finals() == 2, "Continue does not start another round or review by itself: " + again.Message);
         }
         {
+            // two findings that share a file and name 12 files together: one task could not hold them (10 files at most), and the repair used to be refused as a whole
+            string Wide(bool both) => JsonSerializer.Serialize(new { approved = false, feedback = "", problems = new object[]
+            {
+                new { requirement = "R1", problem = "the stock goes stale", title = "Stale stock", severity = "high", category = "defect", violates = "requirement", files = Enumerable.Range(1, 9).Select(i => $"app/w{i}.php").ToArray(), issue = "", pattern = "" },
+                new { requirement = "R1", problem = "the invoice rounds twice", title = "Invoice rounding", severity = "high", category = "defect", violates = "requirement", files = new[] { "app/w9.php", "app/x1.php", "app/x2.php", "app/x3.php" }, issue = "", pattern = "" },
+            } });
+            var finals = 0;
+            var (dir, board, _, _) = await Setup(final: _ => ++finals == 1 ? Wide(true) : Fixed("IS1", "IS2"));
+            Repair(board);
+            var r = await Run(dir);
+            var change = board.Project.Changes.FirstOrDefault(c => c.Issues.Count > 0);
+            var tasks = change?.Corrective.Select(id => board.Get(id)!).ToList() ?? [];
+            Check(r.Status == ProjectStatus.Completed && tasks.Count == 2 && tasks.All(t => t.Files.Count <= 10 && t.State == TaskState.Completed) && board.Project.RepairState!.Reason is null,
+                $"a repair over the file limit is split and carried out, with no AI call to plan it: {r.Status} {r.Message}");
+            Check(board.Project.Issues.All(i => i.Status == IssueStatus.Resolved) && board.Project.RepairState!.Rounds.Count == 1, "both issues are resolved in one round");
+        }
+        {
+            // a repair that cannot be planned for a real reason says that reason and does not claim another repair would not help
+            TaskBoard? held = null;
+            var finals = 0;
+            var (dir, board, _, _) = await Setup(final: _ => { if (++finals == 1) held!.Project.DeveloperIds.Clear(); return Found(("R1", "the stock goes stale", "defect")); });
+            held = board;
+            Repair(board);
+            var r = await Run(dir);
+            Check(r.Status == ProjectStatus.NeedsAttention && board.Project.RepairState!.Reason == "Planning" && r.Message!.Contains("could not be planned") && r.Message.Contains("no agent is assigned") && !r.Message.Contains("would not help"),
+                $"a plan that cannot be made: the stop is 'Planning' and names the reason: {board.Project.RepairState?.Reason} {r.Message}");
+        }
+        {
             var (dir, board, _, _) = await Setup(final: _ => Found(("R1", "the stock goes stale", "defect")));
             Repair(board);
             var r = await Run(dir);

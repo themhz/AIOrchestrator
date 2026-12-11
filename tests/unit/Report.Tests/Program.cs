@@ -230,6 +230,21 @@ Console.WriteLine("The summary counts features the way the list names them");
     Check(Report(b, m).Situation.Unfinished.Contains("1 of 5 features is being corrected."), "and one being corrected", string.Join(" | ", Report(b, m).Situation.Unfinished));
 }
 
+Console.WriteLine("A repair that could not be planned says why");
+{
+    var (b, m) = Project();
+    IssueRegistry.Ingest(b, [Found("R8", "The cart forgets items", "Items vanish.")], "p", new HashSet<string>());
+    const string text = "The repair could not be planned: the repair tasks could not be made: 'repair1': files: at most 10.";
+    Stop(b, "Planning", text);
+    var s = Report(b, m).Situation;
+    Check(s.Headline == "Stopped: the repair could not be planned" && s.Why.Contains("files: at most 10") && !s.Headline.Contains("would not help"), "the actual failure, not 'another repair would not help'", s.Headline + " / " + s.Why);
+    Stop(b, "NoProgress", text);      // as a project of the previous version stored it
+    var old = Report(b, m).Situation;
+    Check(old.Headline == "Stopped: the repair could not be planned" && old.Why.Contains("files: at most 10"), "a project that stopped this way before the fix says it too", old.Headline + " / " + old.Why);
+    Stop(b, "NoProgress", "IS1 \"The cart forgets items\" is still there after 2 repair attempts. Another round would repeat the same work.");
+    Check(Report(b, m).Situation.Headline == "Stopped: another repair would not help", "a real lack of progress is still said as it was");
+}
+
 Console.WriteLine("A change that waits for the person");
 {
     var (b, m) = Project();

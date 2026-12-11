@@ -470,6 +470,17 @@ public static class ProjectManager
         return outcome;
     }
 
+    // Whether one planned task is within the limits of a task, by the rules Apply applies to it (so that a plan that is made by the app can be checked before it is added, and a
+    // failure can name the task and the rule). null: it is. The names of the agents and the blueprint are checked by Apply.
+    public static string? Problem(PlannedTask p, PlanContext? context = null)
+    {
+        if (!Enum.TryParse<TaskPriority>(string.IsNullOrWhiteSpace(p.Priority) ? nameof(TaskPriority.Medium) : p.Priority.Trim(), ignoreCase: true, out var priority) || !Enum.IsDefined(priority)) return $"unknown priority '{p.Priority}'.";
+        if (p.Criteria.Count == 0 || p.Criteria.All(string.IsNullOrWhiteSpace)) return "at least one acceptance criterion is required.";
+        if (!Enum.TryParse<TaskComplexity>(string.IsNullOrWhiteSpace(p.Complexity) ? nameof(TaskComplexity.Normal) : p.Complexity.Trim(), ignoreCase: true, out var complexity) || !Enum.IsDefined(complexity)) return $"unknown complexity '{p.Complexity}'.";
+        var input = TaskBoard.Sanitize(new TaskInput(p.Title, p.Description, priority, p.Criteria, [], p.Agent, TaskState.Pending, complexity));
+        return TaskBoard.ValidateShape(input, p.LongDescription ? TaskBoard.MaxLongDescription : TaskBoard.MaxDescription) ?? DetailsProblem(p, context);
+    }
+
     private static readonly Regex RequirementRef = new(@"\AR[1-9][0-9]{0,5}\z"), ComponentRef = new(@"\AC[1-9][0-9]{0,5}\z");
     private static readonly string[] Risks = ["low", "medium", "high"];
 
