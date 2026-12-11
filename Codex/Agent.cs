@@ -52,6 +52,10 @@ public class Agent(string name, string instructions, IReadOnlyDictionary<string,
     public const string ChatInstructions = "Project Chat\nYou answer ONE question of the person who owns a project, using ONLY the project data in this message. Do not run commands, do not read, create or change files, do not use any tool or the network. If the data does not contain the answer, say so briefly. Answer in the language of the question, in a few sentences.";
     public virtual Agent AsAnswerOnly() => new("Project Chat", ChatInstructions, null, false, false, false, SandboxMode.ReadOnly, false, Model, ReasoningEffort);
 
+    // The one focused question about what a change request concerns (ChangeResolver): the same model and effort, read-only, nothing else allowed.
+    public const string AnalystInstructions = "Impact Analyst\nYou decide which of the listed features of an application a change request concerns, using ONLY the text in this message. Do not run commands, do not read, create or change files, do not use any tool or the network.";
+    public virtual Agent AsAnalyst(string instructions) => new("Impact Analyst", instructions, null, false, false, false, SandboxMode.ReadOnly, false, Model, ReasoningEffort);
+
     public virtual Agent AsReadOnly() => new(Name, Instructions, McpPermissions, false, false, false, SandboxMode.ReadOnly, false, Model, ReasoningEffort);
 
     // (virtual only so that tests can replace the Codex run with a fake: the real run below keeps every check.)

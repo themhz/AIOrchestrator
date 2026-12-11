@@ -52,7 +52,7 @@ dotnet run --project tests/unit/SharedMemory.Tests       # shared memory
 dotnet run --project tests/unit/TaskBoard.Tests           # Task Board (a throw-away folder in %TEMP%)
 dotnet run --project tests/unit/TaskRunner.Tests          # Project Manager plans and the task runner (fake agents)
 dotnet run --project tests/unit/Profiles.Tests            # execution profiles (token economy) of autonomous projects
-dotnet run --project tests/unit/Change.Tests              # Phase 6: hints, file areas, impact analysis on a fixture graph, corrective plan, invalidation, at-risk dependents, verification, modes, storage (no agents)
+dotnet run --project tests/unit/Change.Tests              # Phase 6: hints, file areas, impact analysis on a fixture graph, corrective plan, invalidation, at-risk dependents, verification, modes, storage; feature names and suggestions, the AI analysis (a fake agent), preview, confirmation and re-analysis
 dotnet run --project tests/unit/Report.Tests              # what the dashboard tells a person: features by area, problems in plain words, why it stopped, whether it can be used, where each button leads (no agents)
 dotnet run --project tests/unit/Dashboard.Tests           # Phase 7: the dashboard snapshot: active stage, Completed / Verified / Accepted / Outdated / At risk, iterations, graph layers, cost counted once (no agents)
 dotnet run --project tests/unit/History.Tests             # the Execution History as shown: step types, verdict vs run status, task titles, iterations, the latest Final Review, filters, search (no agents)
@@ -169,6 +169,7 @@ instructions, and **directives** in the instructions steer what it does:
 | `STUBCMD <s> <exit> <command line>` | a command that runs for <s> seconds and ends with that exit code; its *output* is a secret marker that must never be shown |
 | `STUBFILE <add\|update\|delete> <path>` / `STUBPLAN <done> <total>` / `STUBSEARCH <query>` | a file change / a plan update / a web search |
 | `STUBPMFILE` (environment variable, set by the runner) | the answer of the Project Manager agent: the content of that file (the word `FAIL` makes it fail); the tests write the plan there; a file `<STUBPMFILE>.usage` ("<input> <cached> <output>") gives its token usage |
+| `STUBIMPACTFILE` (environment variable, set by the runner) | the answer of the Impact Analyst agent (what a change request concerns): the content of that file; without one it finds nothing |
 | `STUBMANY <n>` / `STUBSECRETCMD` | n short messages (the limit on kept events) / a command line that contains credentials (they must be redacted) |
 
 Older, simpler markers (`FAILME`, `REVIEW_ALWAYS`, `REVIEW_NEVER`, `REVIEW_SECOND`, `REVIEW_BAD`) are still understood. The full

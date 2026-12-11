@@ -1,0 +1,61 @@
+@* What a change request concerns, chosen by name: search, tick, or take a suggestion. The internal ids are only the values behind the names. *@
+<div class="fp">
+    <div class="fp-label">What it concerns <span class="fp-muted">— optional: leave it empty and the app works it out, then shows you before anything runs</span></div>
+    @if (Selected.Count > 0)
+    {
+        <div class="fp-row">
+            @foreach (var id in Selected)
+            {
+                var chosen = id;
+                <button type="button" class="secondary fp-chip" data-id="@id" title="Remove" @onclick="() => ToggleAsync(chosen, false)">@(Options.FirstOrDefault(o => o.Id == chosen)?.Name ?? "no longer in the project") ✕</button>
+            }
+        </div>
+    }
+    @if (Suggested.Any(o => !Selected.Contains(o.Id)))
+    {
+        <div class="fp-row">
+            <span class="fp-muted">Suggested from your description:</span>
+            @foreach (var o in Suggested.Where(o => !Selected.Contains(o.Id)))
+            {
+                var suggested = o.Id;
+                <button type="button" class="secondary fp-suggestion" data-id="@o.Id" title="@o.Detail" @onclick="() => ToggleAsync(suggested, true)">+ @o.Name</button>
+            }
+        </div>
+    }
+    <input class="fp-search" placeholder="Search features and requirements by name…" @bind="search" @bind:event="oninput" />
+    <div class="fp-list">
+        @foreach (var group in Matching.GroupBy(o => o.Area))
+        {
+            <div class="fp-group">@group.Key</div>
+            @foreach (var o in group)
+            {
+                var option = o.Id;
+                <label class="fp-option" data-id="@o.Id" title="@o.Detail">
+                    <input type="checkbox" checked="@Selected.Contains(o.Id)" @onchange="e => ToggleAsync(option, e.Value is true)" /> @o.Name
+                </label>
+            }
+        }
+        @if (!Matching.Any()) { <div class="fp-muted">@(Options.Count == 0 ? "The project has no features recorded yet." : "Nothing has that in its name.")</div> }
+    </div>
+    @if (full) { <div class="fp-muted">At most @ChangeResolver.MaxIds can be chosen.</div> }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public IReadOnlyList<FeatureOption> Options { get; set; } = [];
+    [Parameter] public IReadOnlyList<FeatureOption> Suggested { get; set; } = [];
+    [Parameter, EditorRequired] public List<string> Selected { get; set; } = [];
+    [Parameter] public EventCallback<List<string>> SelectedChanged { get; set; }
+
+    private string search = "";
+    private bool full;
+
+    private IEnumerable<FeatureOption> Matching => string.IsNullOrWhiteSpace(search) ? Options
+        : Options.Where(o => search.Split(' ', StringSplitOptions.RemoveEmptyEntries).All(w => o.Name.Contains(w, StringComparison.CurrentCultureIgnoreCase) || o.Detail.Contains(w, StringComparison.CurrentCultureIgnoreCase)));
+
+    private async Task ToggleAsync(string id, bool on)
+    {
+        full = on && !Selected.Contains(id) && Selected.Count >= ChangeResolver.MaxIds;
+        if (full) return;
+        await SelectedChanged.InvokeAsync(on ? [.. Selected.Where(x => x != id), id] : [.. Selected.Where(x => x != id)]);
+    }
+}

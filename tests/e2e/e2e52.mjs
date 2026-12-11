@@ -91,7 +91,6 @@ const count = n => names().filter(x => x === n).length;
 const memoryOf = name => { const dir = path.join(TDIR, name, "project"); const f = fs.readdirSync(dir).filter(x => x.endsWith(".json") && !x.endsWith(".checkpoints.json") && !x.endsWith(".chat.json") && !x.endsWith(".browser.json"))[0]; return JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")); };
 const completionOf = (name, taskId) => memoryOf(name).entries.filter(e => e.key.startsWith("done:") && e.taskId === taskId).at(-1);
 const finalReviews = () => calls().filter(c => c.startsWith("REV") && c.includes("Final review")).length;
-const report2 = async (kind, text, hints) => { await pick(".proj-req-kind", kind); await type(".proj-chg-hints", hints ?? ""); await type(".proj-req-text", text); await click(".proj-req-send"); };
 const ask = async question => { await type(".proj-chat-input", question); await click(".proj-chat-send"); return await txt(".proj-chat-log"); };
 const openChanges = async () => { await ev(`document.querySelector('.proj-changes')?.setAttribute('open','')`); await sleep(300); };
 

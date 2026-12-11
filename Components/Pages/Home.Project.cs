@@ -353,9 +353,6 @@ public partial class Home
     private string projReqKind = "Feedback", projReqTarget = "", projReqOp = "add", projReqText = "", projReqPriority = "High", projSendBackText = "", projChatInput = "", projChatPending = "";
     private bool projAsking;
     private string? projSteerNotice;
-    private string projChgHints = "", projChgReqId = "", projChgReqText = "";   // a bug report / change request in the making (Phase 6)
-    private bool projChgFinal;
-    private readonly Dictionary<string, string> projChangeHints = [];            // per change: the hints for "Analyse again"
     private string? projCancelChange;                                            // the change whose cancellation is shown for confirmation
     // The chat of a project is kept (last 200 messages, redacted) in ChatStore.cs: it survives a reload of the page and a restart of the app. It is shown, never sent to an agent.
     private static readonly Dictionary<string, List<ChatMessage>> chats = [];   // per workflow and workspace: the loaded copy
@@ -399,10 +396,9 @@ public partial class Home
 
     private int BlueprintRevision => projMemory?.Revisions.Count ?? 0;
 
-    private void SetReqKind(ChangeEventArgs e) { projReqKind = e.Value?.ToString() ?? "Feedback"; projReqTarget = ""; projReqOp = projReqKind == "Memory" ? "note" : "add"; (projChgHints, projChgReqId, projChgReqText, projChgFinal) = ("", "", "", false); }
+    private void SetReqKind(ChangeEventArgs e) { projReqKind = e.Value?.ToString() ?? "Feedback"; projReqTarget = ""; projReqOp = projReqKind == "Memory" ? "note" : "add"; ResetChangeForm(); }
     private void SetChgReq(ChangeEventArgs e) { projChgReqId = e.Value?.ToString() ?? ""; projChgReqText = projChgReqId.Length > 0 ? (projMemory?.Blueprint.FirstOrDefault(i => i.Id == projChgReqId)?.Text ?? "") : ""; }
     private void SetChgFinal(ChangeEventArgs e) => projChgFinal = e.Value is true;
-    private void SetChangeHints(string id, ChangeEventArgs e) => projChangeHints[id] = e.Value?.ToString() ?? "";
     private void SetReqTarget(ChangeEventArgs e) => projReqTarget = e.Value?.ToString() ?? "";
     private void SetReqPriority(ChangeEventArgs e) => projReqPriority = e.Value?.ToString() ?? "High";
     private void SetReqOp(ChangeEventArgs e) { projReqOp = e.Value?.ToString() ?? "add"; projReqTarget = ""; }
@@ -412,8 +408,8 @@ public partial class Home
     {
         InterventionKind.Feedback => projReqTarget.Length > 0 && !string.IsNullOrWhiteSpace(projReqText),
         InterventionKind.Priority => projReqTarget.Length > 0,
-        InterventionKind.Bug => !string.IsNullOrWhiteSpace(projReqText),
-        InterventionKind.Change => !string.IsNullOrWhiteSpace(projReqText) && (projChgReqId.Length == 0 || !string.IsNullOrWhiteSpace(projChgReqText)),
+        InterventionKind.Bug => !projFinding && !string.IsNullOrWhiteSpace(projReqText),
+        InterventionKind.Change => !projFinding && !string.IsNullOrWhiteSpace(projReqText) && (projChgReqId.Length == 0 || !string.IsNullOrWhiteSpace(projChgReqText)),
         InterventionKind.Requirement => projReqOp == "add" ? !string.IsNullOrWhiteSpace(projReqText) : projReqTarget.Length > 0 && (projReqOp == "withdraw" || !string.IsNullOrWhiteSpace(projReqText)),
         InterventionKind.Memory => projReqOp == "outdate" ? projReqTarget.Length > 0 : !string.IsNullOrWhiteSpace(projReqText),
         _ => !string.IsNullOrWhiteSpace(projReqText),
@@ -422,15 +418,7 @@ public partial class Home
     private async Task SendRequest()
     {
         if (board is null || !Enum.TryParse<InterventionKind>(projReqKind, out var kind)) return;
-        if (kind is InterventionKind.Bug or InterventionKind.Change)
-        {
-            var (report, reportError) = board.QueueChange(kind, projReqText, projChgHints, kind == InterventionKind.Change ? projChgReqId : null, kind == InterventionKind.Change ? projChgReqText : null, projChgFinal, BlueprintRevision);
-            if (reportError is not null) { projSteerNotice = reportError; return; }
-            (projReqText, projChgHints, projChgReqId, projChgReqText, projChgFinal) = ("", "", "", "", false);
-            if (ProjectActive) { projSteerNotice = $"{report!.Id} is queued: it is analysed between agent runs, at the earliest safe boundary (nothing that runs is interrupted)."; return; }
-            await ApplyRequestsNow();
-            return;
-        }
+        if (kind is InterventionKind.Bug or InterventionKind.Change) { await SendChangeAsync(kind); return; }
         string? target = null, op = null; var text = projReqText;
         switch (kind)
         {
@@ -462,7 +450,7 @@ public partial class Home
         await ContinueAfterChangeAsync();   // (Autonomous: an approved corrective plan goes on by itself)
     }
 
-    // ---- Phase 6: bug reports and change requests (Changes.cs): approve, dismiss, analyse again, decide what is at risk ----
+    // ---- Phase 6: bug reports and change requests (Changes.cs; the request itself and "analyse again" are in Home.Changes.cs): confirm, dismiss, decide what is at risk ----
 
     // A change is being fixed and the project only waits for Continue (it was reopened, or stopped for the approval): it goes on, in every mode (the approval was given).
     private async Task ContinueAfterChangeAsync()
@@ -508,15 +496,6 @@ public partial class Home
         LoadProjectMemory(); LoadEvidence();
     }
 
-    private async Task ReanalyseChangeAsync(string id)
-    {
-        if (ProjectActive || board is null) return;
-        var error = NewDirector().ReanalyseChange(id, projChangeHints.GetValueOrDefault(id));
-        LoadProjectMemory(); LoadEvidence();
-        if (error is not null) { (projNotice, projNoticeIsError) = (error, true); return; }
-        projChangeHints.Remove(id);
-        await ContinueAfterChangeAsync();
-    }
 
     private async Task SetAtRiskAsync(string id, string taskId, bool recheck)
     {

@@ -115,6 +115,9 @@ public sealed partial class ProjectReport
 
     // ---- requirements: areas, features and rules ------------------------------------------------------------------------------------------------
 
+    // The requirements with the area each is under, and whether it is a rule rather than a feature (also what a change request is chosen from, see FeatureCatalog).
+    public static IReadOnlyList<(BlueprintItem Item, string Area, bool Rule)> Requirements(ProjectMemory? memory) => [.. Classify(memory).Select(r => (r.Item, r.Area, r.Rule))];
+
     private static List<Requirement> Classify(ProjectMemory? memory)
     {
         if (memory is null) return [];
