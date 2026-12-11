@@ -4,7 +4,8 @@
 //
 //  - The schemas are strict (every property required, nothing else allowed) and are given to Codex with --output-schema (SchemaFiles.cs).
 //    Without that enforcement the prompt carries the compact template (Instructions) and the validation here is exactly as strict.
-//  - Limits are checked here, not in the schema. Nothing is ever cut: a text that is too long is a mismatch.
+//  - Length limits are in the schema (maxLength, maxItems), are told in the prompt, and are checked here. Nothing is ever cut: a text that is too
+//    long is a mismatch, and when it is the only one, just that field is recovered (FieldRecovery.cs).
 //  - Every text is redacted with the app's credential rules; IDs must exist (R, C in the blueprint; AC, T on the task); paths must be
 //    relative and stay inside the project.
 //  - A review is checked against the task: an approval must report every acceptance criterion met and every required test passed, list
@@ -15,7 +16,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
-public enum ContractKind { Architect, Plan, Developer, Review, FinalReview, Impact }
+public enum ContractKind { Architect, Plan, Developer, Review, FinalReview, Impact, Fields }
 
 public sealed record ArchitectContract(string Summary, IReadOnlyList<ArchComponent> Components, IReadOnlyList<ArchInterface> Interfaces, IReadOnlyList<ArchDataItem> DataModel,
     IReadOnlyList<ArchDecision> Decisions, IReadOnlyList<ArchConstraint> Constraints, ArchCommands Commands, IReadOnlyList<string> Risks, IReadOnlyList<string> Order);
@@ -151,6 +152,8 @@ public static partial class Contracts
             ("newWork", new Bool()),
             ("reason", Item),
             ("criteria", new Arr(new Str(TaskBoard.MaxCriterion), ChangeAnalysis.MaxCriteria))),
+        // the rewritten texts of the fields that were over their limit (FieldRecovery)
+        [ContractKind.Fields] = new Obj(("fields", new Arr(new Obj(("path", Name), ("text", new Str(TaskBoard.MaxDescription))), MaxList))),
     };
 
     // ---- the schema (for --output-schema) and the instructions in the prompt ---------------------------------------------------------------
@@ -178,9 +181,9 @@ public static partial class Contracts
     private static JsonObject ToSchema(Node node) => node switch
     {
         Str { Enum.Length: > 0 } s => new JsonObject { ["type"] = "string", ["enum"] = new JsonArray([.. s.Enum.Select(e => (JsonNode)e)]) },
-        Str => new JsonObject { ["type"] = "string" },
+        Str s => new JsonObject { ["type"] = "string", ["maxLength"] = s.Max },
         Bool => new JsonObject { ["type"] = "boolean" },
-        Arr a => new JsonObject { ["type"] = "array", ["items"] = ToSchema(a.Item) },
+        Arr a => new JsonObject { ["type"] = "array", ["items"] = ToSchema(a.Item), ["maxItems"] = a.Max },
         Obj o => new JsonObject
         {
             ["type"] = "object",
@@ -196,11 +199,47 @@ public static partial class Contracts
     public static string Instructions(ContractKind kind, bool enforced)
     {
         var shape = Shapes[kind];
+        var rules = Limits(shape) + (kind == ContractKind.FinalReview ? " resolved lists only issues of the issue registry, one entry per issue id (IS1, ...), never tasks or acceptance criteria; [] when no issue is open." : "");
         if (enforced)
             return $"Answer with ONE JSON object with the fields {string.Join(", ", shape.Props.Select(p => p.Name))} (the output schema gives the exact shape)."
-                   + (kind == ContractKind.Review ? " Criteria are AC ids, tests are T ids; problems[].criterion is an AC id or \"\"." : "");
+                   + (kind == ContractKind.Review ? " Criteria are AC ids, tests are T ids; problems[].criterion is an AC id or \"\"." : "") + rules;
         return "Answer with ONE JSON object of exactly this shape and nothing else (every field is required; use \"\" or [] for none; a|b means one of these values):\n"
-               + Template(shape);
+               + Template(shape) + "\n" + rules.TrimStart();
+    }
+
+    // Every length limit of a contract, from the same shape the answer is checked against.
+    private static string Limits(Obj shape)
+    {
+        var list = new List<string>();
+        void Walk(Node node, string path)
+        {
+            switch (node)
+            {
+                case Str { Enum.Length: 0 } s: list.Add($"{path} {s.Max}"); break;
+                case Arr a: if (!path.Contains("[]")) list.Add($"{path} {a.Max} items"); Walk(a.Item, path + "[]"); break;   // (the schema holds the nested counts)
+                case Obj o: foreach (var (name, child) in o.Props) Walk(child, At(path, name)); break;
+                case Opt opt: Walk(opt.Inner, path); break;
+            }
+        }
+        Walk(shape, "");
+        return " Length limits (characters unless said; a longer text is refused): " + string.Join(", ", list) + ".";
+    }
+
+    // The texts over their limit, when that is ALL that is wrong with the answer's shape; otherwise null.
+    public static IReadOnlyList<FieldOverflow>? Overflows(ContractKind kind, string answer)
+    {
+        if (answer.Length > MaxAnswerChars) return null;
+        var (start, end) = (answer.IndexOf('{'), answer.LastIndexOf('}'));
+        if (start < 0 || end <= start) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(answer.AsMemory(start, end - start + 1), new JsonDocumentOptions { MaxDepth = 16 });
+            var errors = new List<string>();
+            var over = new List<FieldOverflow>();
+            Validate(doc.RootElement, Shapes[kind], "", errors, over);
+            return over.Count > 0 && over.Count == errors.Count ? over : null;
+        }
+        catch (JsonException) { return null; }
     }
 
     private static string Template(Node node) => node switch
@@ -256,7 +295,7 @@ public static partial class Contracts
 
     private static string At(string path, string name) => path.Length == 0 ? name : $"{path}.{name}";
 
-    private static void Validate(JsonElement e, Node node, string path, List<string> errors)
+    private static void Validate(JsonElement e, Node node, string path, List<string> errors, List<FieldOverflow>? over = null)
     {
         var where = path.Length == 0 ? "the answer" : path;
         switch (node)
@@ -265,10 +304,12 @@ public static partial class Contracts
                 if (e.ValueKind != JsonValueKind.String) { errors.Add($"{where}: must be a text."); return; }
                 var text = e.GetString()!;
                 // the limit holds for the text as it is stored: redacted (a credential becomes [redacted], which can be longer)
+                if (s.Enum.Length > 0) { if (!s.Enum.Contains(text)) errors.Add($"{where}: must be one of {string.Join(", ", s.Enum)}, not '{Short(text)}'."); return; }
+                var stored = Redaction.Redact(text).Trim();
                 if (text.Length > s.Max) errors.Add($"{where}: longer than {s.Max} characters (it is never cut: shorten it).");
-                else if (s.Enum.Length == 0 && Redaction.Redact(text).Trim().Length > s.Max)
-                    errors.Add($"{where}: longer than {s.Max} characters once the credentials in it are redacted (it is never cut: shorten it).");
-                else if (s.Enum.Length > 0 && !s.Enum.Contains(text)) errors.Add($"{where}: must be one of {string.Join(", ", s.Enum)}, not '{Short(text)}'.");
+                else if (stored.Length > s.Max) errors.Add($"{where}: longer than {s.Max} characters once the credentials in it are redacted (it is never cut: shorten it).");
+                else return;
+                over?.Add(new FieldOverflow(path, s.Max, stored));
                 return;
             case Bool:
                 if (e.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) errors.Add($"{where}: must be true or false.");
@@ -277,7 +318,7 @@ public static partial class Contracts
                 if (e.ValueKind != JsonValueKind.Array) { errors.Add($"{where}: must be a list."); return; }
                 if (e.GetArrayLength() > a.Max) { errors.Add($"{where}: more than {a.Max} items."); return; }
                 var i = 0;
-                foreach (var item in e.EnumerateArray()) Validate(item, a.Item, $"{path}[{i++}]", errors);
+                foreach (var item in e.EnumerateArray()) Validate(item, a.Item, $"{path}[{i++}]", errors, over);
                 return;
             case Obj o:
                 if (e.ValueKind != JsonValueKind.Object) { errors.Add($"{where}: must be an object."); return; }
@@ -285,12 +326,12 @@ public static partial class Contracts
                     if (!o.Props.Any(x => x.Name == p.Name)) errors.Add($"{At(path, p.Name)}: is not a field of this answer.");
                 foreach (var (name, child) in o.Props)
                 {
-                    if (e.TryGetProperty(name, out var value)) Validate(value, child, At(path, name), errors);
+                    if (e.TryGetProperty(name, out var value)) Validate(value, child, At(path, name), errors, over);
                     else if (child is not Opt) errors.Add($"{At(path, name)}: missing.");
                 }
                 return;
             case Opt opt:
-                Validate(e, opt.Inner, path, errors);
+                Validate(e, opt.Inner, path, errors, over);
                 return;
         }
     }

@@ -259,6 +259,18 @@ Console.WriteLine("Every finding dismissed");
     Check(done.Headline == "Finished" && done.Why.Contains("1 finding") && done.Why.Contains("dismissed") && done.Why.Contains("not corrected"), "a finished project does not claim what was dismissed was approved", done.Why);
 }
 
+Console.WriteLine("A final review refused for the length of a field");
+{
+    var (b, m) = Project();
+    (b.Project.Status, b.Project.Phase, b.Project.Message) = (ProjectStatus.Failed, ProjectPhase.FinalReview, "The final review's answer did not match its contract twice: resolved[31].evidence: longer than 1000 characters.");
+    if (b.SetVerifyCommands("") is { } cleared) throw new Exception(cleared);
+    Check(Report(b, m).Situation.Next.Any(n => n.Go?.Place == NavPlace.Continue), "without verification commands there is nothing to recover: Continue");
+    if (b.SetVerifyCommands("test: php artisan test") is { } bad) throw new Exception(bad);
+    var s = Report(b, m).Situation;
+    Check(!s.Next.Any(n => n.Go?.Place == NavPlace.Continue) && s.Next.Any(n => n.Go?.Place == NavPlace.ProjectPanel && n.Text.Contains("Recover the final review")),
+        "it is not told to Continue (a new, paid review): it is led to the recovery", string.Join(" | ", s.Next.Select(n => n.Text)));
+}
+
 Console.WriteLine("Every destination exists on the page");
 {
     var root = new DirectoryInfo(AppContext.BaseDirectory);

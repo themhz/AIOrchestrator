@@ -149,6 +149,14 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   the final review is Assumed and says so. An answer that does not match gets ONE correction run with all the errors (for a Developer a read-only reformat of its
   whole answer that may invent nothing and does no work); after that the step fails clearly: a contradictory approval sends the task back,
   an invalid one blocks it. Manual task runs (Run tasks) are unchanged.
+- **Length limits of an answer** are part of its JSON schema and of the instructions of the run, so the agent knows them before it
+  answers. When an answer is refused only because some texts are too long, nothing is run again as a whole: the app divides what it can
+  without losing a word (a long evidence into several entries, a list of issue ids into one entry each), and otherwise ONE short
+  read-only run rewrites those texts alone, keeping every reference, verdict and finding. A project that had already stopped for this at
+  the final review shows **Preview final review recovery** under its status in the Project panel (Waterfall with verification commands):
+  it uses the stored answer, and the stored passing build, test and browser results, as long as the code and the requirements are the
+  ones the review saw. Nothing is built, tested or reviewed again, a checkpoint is taken first, and findings that an earlier attempt of
+  the same review reported are kept.
 - **Context Builder** (project runs): a Developer's and the Reviewer's prompts no longer carry an excerpt of the whole Requirements and the
   dependencies' free-text results. Deterministic C# (no AI call) builds them from the *approved* blueprint and the project memory, each line
   by its ID: the task's requirements, every security or global constraint, the decisions, components and interfaces that concern it, its

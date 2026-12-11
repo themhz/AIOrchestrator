@@ -7,6 +7,9 @@
 //      * the Developer (spec.Reformat) gets a READ-ONLY reformat run: its whole previous answer (never cut: an answer over MaxReformatInput is not
 //        reformatted at all), the errors and the commands the app observed. It is told to invent nothing and to do no work, and the app checks
 //        that: a file or a command outcome the previous answer (or the observed commands) did not hold is a mismatch.
+//  - EXCEPT when only the length of some texts is wrong: then those fields alone are recovered (FieldRecovery.cs) - without a run where nothing has
+//    to be reworded, otherwise with one read-only run that is given only those texts. The role's work (a whole review) is never repeated for it.
+//  - A schema the service refuses is not sent again: the same run goes with the template in the prompt, and the app's validation is the same.
 //  - Still a mismatch: the caller gets Mismatch (and the last answer) and fails the step its own way. A failed or cancelled run is never corrected.
 //  - Both runs are ordinary steps (AgentStepRunner): recorded in the history, counted in usage and cost, and waiting at the pause / budget gate.
 //  - Observed: the commands Codex reported running in these runs, with their exit codes (evidence the app saw, not what the agent claims).
@@ -48,7 +51,16 @@ public static class ContractStep
         var observed = new List<CommandEvidence>();
         var run = 0;
 
-        async Task<(string? Output, string? Error, bool Cancelled, T? Value)> Once(Agent who, string text, Func<string, (T? Value, string? Error)> parse, string? key, bool correction)
+        // what can be recovered without a run is recovered as part of reading the answer (the history keeps the answer as it was written)
+        (T? Value, string? Error) Parsed(string output)
+        {
+            var read = spec.Parse(output, observed);
+            if (read.Value is not null || Contracts.Overflows(spec.Kind, output) is null) return read;
+            var split = FieldRecovery.Split(spec.Kind, output);
+            return split != output && spec.Parse(split, observed) is { Value: not null } recovered ? recovered : read;
+        }
+
+        async Task<(string? Output, string? Error, bool Cancelled, T? Value)> Once(Agent who, string text, Func<string, (T? Value, string? Error)> parse, string? key, bool correction, string? schema)
         {
             var number = ++run;
             var seen = new HashSet<string>();
@@ -70,16 +82,38 @@ public static class ContractStep
                     return (correction ? decision + " (format corrected)" : decision, null);
                 },
             };
-            var (output, err, cancelled) = await steps.RunAsync(nodeId, who.WithOutputSchema(path), text, step, where, key, ct);
+            var (output, err, cancelled) = await steps.RunAsync(nodeId, who.WithOutputSchema(schema), text, step, where, key, ct);
             return (output, err, cancelled, value);
         }
 
-        var first = await Once(agent, prompt + "\n\n" + instructions, output => spec.Parse(output, observed), sessionKey, correction: false);
+        var first = await Once(agent, prompt + "\n\n" + instructions, Parsed, sessionKey, correction: false, path);
+        if (first.Output is null && !first.Cancelled && path is not null && SchemaRefused(first.Error))
+        {
+            (path, instructions) = (null, Contracts.Instructions(spec.Kind, enforced: false));
+            first = await Once(agent, prompt + "\n\n" + instructions, Parsed, sessionKey, correction: false, path);
+        }
         if (first.Cancelled) return new(null, null, true, null, null, observed);
         if (first.Output is null) return new(null, first.Error, false, null, null, observed);
         if (first.Value is not null) return new(first.Value, null, false, null, first.Output, observed);
 
         var errors = first.Error ?? "the answer does not match its contract.";
+        var split = FieldRecovery.Split(spec.Kind, first.Output);
+        if (Contracts.Overflows(spec.Kind, split) is { } over)
+        {
+            var fieldsSchema = (schemas ?? SchemaFiles.PathOf)(ContractKind.Fields);
+            string? merged = null;
+            var recovery = await Once(agent.AsReadOnly(), FieldRecovery.Prompt(over) + "\n\n" + Contracts.Instructions(ContractKind.Fields, enforced: fieldsSchema is not null), reply =>
+            {
+                var (answer, why) = FieldRecovery.Apply(split, over, reply);
+                if (answer is null) return (null, why);
+                var (v, error) = spec.Parse(answer, observed);
+                if (v is not null) merged = answer;
+                return (v, error);
+            }, null, correction: true, fieldsSchema);
+            if (recovery.Cancelled) return new(null, null, true, null, null, observed);
+            if (recovery.Value is not null) return new(recovery.Value, null, false, null, merged, observed);
+            return new(null, null, false, $"{errors} The fields that are too long could not be recovered: {recovery.Error}", first.Output, observed);
+        }
         (string? Output, string? Error, bool Cancelled, T? Value) second;
         if (spec.Reformat is { } check)
         {
@@ -89,13 +123,13 @@ public static class ContractStep
             var before = observed.ToList();   // what the reformat run itself executes supports nothing it claims (it must do no work)
             second = await Once(agent.AsReadOnly(), ReformatPrompt(previous, errors, [.. observed], instructions), output =>
             {
-                var (v, error) = spec.Parse(output, observed);
+                var (v, error) = Parsed(output);
                 if (v is null) return (null, error);
                 var unsupported = check(v, previous, before);
                 return unsupported.Count == 0 ? (v, null) : (null, "the corrected answer states what the previous one did not: " + string.Join("; ", unsupported) + ".");
-            }, null, correction: true);
+            }, null, correction: true, path);
         }
-        else second = await Once(agent, prompt + "\n\n" + instructions + CorrectionNote(errors), output => spec.Parse(output, observed), sessionKey, correction: true);
+        else second = await Once(agent, prompt + "\n\n" + instructions + CorrectionNote(errors), Parsed, sessionKey, correction: true, path);
 
         if (second.Cancelled) return new(null, null, true, null, null, observed);
         if (second.Output is null) return new(null, second.Error, false, null, null, observed);
@@ -103,4 +137,7 @@ public static class ContractStep
         var mismatch = second.Error ?? "the answer does not match its contract.";
         return new(null, null, false, mismatch.StartsWith("format still wrong: ") ? mismatch["format still wrong: ".Length..] : mismatch, second.Output, observed);
     }
+
+    // The service answers an output schema it does not support with an error: the run then goes without one.
+    private static bool SchemaRefused(string? error) => error is not null && new[] { "invalid_json_schema", "Invalid schema for response_format", "text.format.schema" }.Any(s => error.Contains(s, StringComparison.OrdinalIgnoreCase));
 }

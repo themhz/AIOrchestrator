@@ -20,7 +20,7 @@ using System.Text;
 // corrections at most MaxFinalRounds times, and one run of the tasks never starts more than TaskRunner.MaxAgentRuns agent runs.
 public sealed record ProjectResult(ProjectStatus Status, string? Message);
 
-public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string, Agent> agents, string requirements, string workspace, string workflow, Action<TaskBoard> save, Agent? projectManager = null,
+public sealed partial class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string, Agent> agents, string requirements, string workspace, string workflow, Action<TaskBoard> save, Agent? projectManager = null,
                              Func<CancellationToken, Task<IReadOnlyList<ModelOption>>>? listModels = null, ProjectMemoryStore? memoryStore = null, CheckpointStore? checkpointStore = null)
 {
     public const int MaxFinalRounds = 2;
@@ -110,6 +110,46 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         "Tasks (all Completed):\n" + string.Join("\n", tasks.Select(t => $"- {t.Id}: {t.Title}")) +
         $"\n\nWhat changed compared with the starting point (git diff --stat):\n{changes}\n\n" +
         (contract ? FinalContractNote + " Write each problem so that it could become a task." : FinalJsonNote + " that could become tasks (required when not approved)\"}");
+
+    // The requirements as the planning and judging agents read them: as written, each marked with its ID in place ([R1] ...).
+    private string ListedWith(IReadOnlyList<BlueprintItem> known)
+    {
+        if (!known.Any(i => i.Kind == BlueprintKind.Requirement)) return requirements;
+        var text = RequirementText.Annotate(requirements, known);
+        // what the person added to the blueprint is not in the Requirements text: it is listed too, by its ID
+        var extra = known.Where(i => i.Kind == BlueprintKind.Requirement && !text.Contains($"[{i.Id}]", StringComparison.Ordinal)).Select(i => $"[{i.Id}] {i.Text}").ToList();
+        return extra.Count == 0 ? text : text.TrimEnd() + "\n" + string.Join("\n", extra);
+    }
+
+    // What a final review said, on the board.
+    private void Remember(FinalReport report)
+    {
+        var p = board.Project;
+        p.FinalOwed = false;
+        if (report.Approved) (p.FinalFeedback, p.FinalRequirements) = (null, []);
+        else (p.FinalFeedback, p.FinalRequirements) = (Cut(Contracts.Render(report), TaskBoard.MaxFeedback),
+                                                       [.. report.Problems.Select(x => x.Requirement).Where(r => r.Length > 0).Distinct().Take(Contracts.MaxList)]);
+    }
+
+    // The verdict of a review of verified code (key: that code, evidence and requirements). True: the project may complete.
+    private bool ApplyVerdict(FinalReport final, VerifiedState verified, string key)
+    {
+        var p = board.Project;
+        var seen = IssueRegistry.Ingest(board, final.Problems, verified.Print!.Meaning, new HashSet<string>());
+        IssueRegistry.Assess(board, final.Resolved, seen);       // nothing else closes a finding: not silence, not the approval itself
+        // a rejection that names only known issues (low, violating nothing) does not keep the project from completing
+        var accepted = final.Approved || (final.Problems.Count > 0 && IssueRegistry.Blocking(board).Count == 0);
+        (p.FinalKey, p.FinalVerdict) = (key, accepted ? "approved" : "rejected");
+        if (accepted) (p.FinalFeedback, p.FinalRequirements) = (null, []);
+        // only a defect of the application names a requirement to rebuild
+        else p.FinalRequirements = [.. final.Problems.Where(x => x.Category == RequirementProblem.Defect).Select(x => x.Requirement).Where(r => r.Length > 0).Distinct().Take(Contracts.MaxList)];
+        return accepted;
+    }
+
+    private string WhyRejected(FinalReport final) =>
+        (final.Problems.Count == 0 || final.Problems.Any(x => x.Category == RequirementProblem.Defect) ? "The final review found problems: "
+        : final.Problems.All(x => x.Category == RequirementProblem.Unverified) ? "The final review could not confirm everything: this is missing evidence, not a defect in the application, so nothing is rebuilt. "
+        : "The final review needs your decision: ") + Cut(board.Project.FinalFeedback, 600);
 
     // The checkpoints of this project (empty when none are kept).
     public IReadOnlyList<Checkpoint> Checkpoints() => checkpointStore is null ? [] : checkpointStore.List(workflow, board.Workspace);
@@ -471,16 +511,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             if (transient is null) { transient = new ProjectMemory(workflow, board.Workspace); transient.SyncRequirements(requirements, "user"); }
             return transient;
         }
-        // the requirements as the planning and judging agents read them: as written, each marked with its ID in place ([R1] ...)
-        string Listed()
-        {
-            var known = Known().Blueprint;
-            if (!known.Any(i => i.Kind == BlueprintKind.Requirement)) return requirements;
-            var text = RequirementText.Annotate(requirements, known);
-            // what the person added to the blueprint is not in the Requirements text: it is listed too, by its ID
-            var extra = known.Where(i => i.Kind == BlueprintKind.Requirement && !text.Contains($"[{i.Id}]", StringComparison.Ordinal)).Select(i => $"[{i.Id}] {i.Text}").ToList();
-            return extra.Count == 0 ? text : text.TrimEnd() + "\n" + string.Join("\n", extra);
-        }
+        string Listed() => ListedWith(Known().Blueprint);
         // The final review (contract): null = it answered (see Report); otherwise the run has ended, and this is its result.
         async Task<(ProjectResult? Ended, FinalReport? Report)> FinalReviewAsync(string prompt, string where, string doneText)
         {
@@ -494,10 +525,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
             if (run.Cancelled) return (await End(ProjectStatus.Stopped, "Stopped by the user."), null);
             if (run.Error is not null) return (await End(ProjectStatus.Failed, $"The final review failed: {run.Error}"), null);
             if (run.Value is null) return (await End(ProjectStatus.Failed, $"The final review's answer did not match its contract twice: {run.Mismatch}"), null);
-            p.FinalOwed = false;
-            if (run.Value.Approved) (p.FinalFeedback, p.FinalRequirements) = (null, []);
-            else (p.FinalFeedback, p.FinalRequirements) = (Cut(Contracts.Render(run.Value), TaskBoard.MaxFeedback),
-                                                           [.. run.Value.Problems.Select(x => x.Requirement).Where(r => r.Length > 0).Distinct().Take(Contracts.MaxList)]);
+            Remember(run.Value);
             return (null, run.Value);
         }
         // The app's own verification (no agent): the authorized commands and every browser check, on the code as it is now. A failing check is an issue and a
@@ -629,23 +657,9 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
                 (p.FinalKey, p.FinalVerdict) = (null, null);
                 return await End(ProjectStatus.NeedsAttention, "Files changed while the final review ran, so its answer is not about the code that is there now: continue to verify and review again.");
             }
-            var seen = IssueRegistry.Ingest(board, final!.Problems, verified.Print.Meaning, new HashSet<string>());
-            IssueRegistry.Assess(board, final.Resolved, seen);       // nothing else closes a finding: not silence, not the approval itself
-            // a rejection that names only known issues (low, violating nothing) does not keep the project from completing
-            var accepted = final.Approved || (final.Problems.Count > 0 && IssueRegistry.Blocking(board).Count == 0);
-            (p.FinalKey, p.FinalVerdict) = (key, accepted ? "approved" : "rejected");
-            repairLive?.Stage("review", accepted ? StepStatus.Passed : StepStatus.Failed, accepted ? "approved" : $"{final.Problems.Count} problem(s) reported");
-            if (accepted)
-            {
-                (p.FinalFeedback, p.FinalRequirements) = (null, []);
-                return await Approved(verified);
-            }
-            // only a defect of the application names a requirement to rebuild
-            p.FinalRequirements = [.. final.Problems.Where(x => x.Category == RequirementProblem.Defect).Select(x => x.Requirement).Where(r => r.Length > 0).Distinct().Take(Contracts.MaxList)];
-            var what = final.Problems.Count == 0 || final.Problems.Any(x => x.Category == RequirementProblem.Defect) ? "The final review found problems: "
-                : final.Problems.All(x => x.Category == RequirementProblem.Unverified) ? "The final review could not confirm everything: this is missing evidence, not a defect in the application, so nothing is rebuilt. "
-                : "The final review needs your decision: ";
-            return await RepairOrEnd(verified, what + Cut(p.FinalFeedback, 600));
+            var accepted = ApplyVerdict(final!, verified, key);
+            repairLive?.Stage("review", accepted ? StepStatus.Passed : StepStatus.Failed, accepted ? "approved" : $"{final!.Problems.Count} problem(s) reported");
+            return accepted ? await Approved(verified) : await RepairOrEnd(verified, WhyRejected(final!));
         }
         if (await MemoryReady() is { } notReady) return notReady;
         var devs = p.DeveloperIds.Select(id => (id, agents[id].Name, agents[id].Instructions)).ToList();

@@ -1408,12 +1408,12 @@ try
         string LastFinal() { lock (calls) return calls.Last(c => c.Agent == "Reviewer" && c.Prompt.Contains("Final review")).Prompt; }
         string Found(params (string Requirement, string Problem, string Category)[] problems) => JsonSerializer.Serialize(new { approved = false, feedback = "",
             problems = problems.Select(x => new { requirement = x.Requirement, problem = x.Problem, title = x.Problem, severity = "high", category = x.Category, violates = "requirement", files = Array.Empty<string>(), issue = "", pattern = "" }) });
-        async Task<(ProjectDirector Dir, TaskBoard Board, string Folder, FakeSandbox Sandbox)> Setup(Func<string, string>? final = null, string? commands = Commands, FakeBrowser? driver = null, Func<string, string>? dev = null)
+        async Task<(ProjectDirector Dir, TaskBoard Board, string Folder, FakeSandbox Sandbox)> Setup(Func<string, string>? final = null, string? commands = Commands, FakeBrowser? driver = null, Func<string, string>? dev = null, Func<string, string>? review = null)
         {
             Reset();
             var store = new CheckpointStore(Path.Combine(temp, "cpv" + ++folderNo)); var folder = NewFolder();
             if (driver is not null) { Directory.CreateDirectory(Path.Combine(folder, ".aio", "browser")); File.WriteAllText(Path.Combine(folder, ".aio", "browser", "task-1.json"), Spec); }
-            var (dir, board, f) = await Approved(Team(pm: _ => plan, dev: dev ?? (p => Done(p)), review: p => ReviewJson(p), final: final ?? (_ => FinalJson(true)), strict: true, checkpoints: store, folder: folder));
+            var (dir, board, f) = await Approved(Team(pm: _ => plan, dev: dev ?? (p => Done(p)), review: review ?? (p => ReviewJson(p)), final: final ?? (_ => FinalJson(true)), strict: true, checkpoints: store, folder: folder));
             if (board.SetVerifyCommands(commands) is { } bad) throw new Exception(bad);
             var sandbox = new FakeSandbox();
             dir.Sandbox = sandbox;
@@ -1712,6 +1712,83 @@ try
                 $"a repair the next review says nothing about stays unconfirmed: no further round, the person is told evidence is missing: {r.Status} {board.Project.RepairState?.Reason} {r.Message}");
         }
         Fake.Priced = false;
+
+        Console.WriteLine("Recovery of a final review refused for the length of a field");
+        {
+            var evidence = string.Join(" ", Enumerable.Range(1, 40).Select(i => $"AC{i} PASS it holds in the code."));
+            string Answer(object[] problems, object[]? resolved = null) => JsonSerializer.Serialize(new { approved = false, feedback = "two paths prevent approval", problems, resolved = resolved ?? [] });
+            object Problem(string requirement, string text, string file) => new { requirement, problem = text, title = text, severity = "medium", category = "defect", violates = "data", files = new[] { file }, issue = "", pattern = "" };
+            // the shape of the real failure: the first attempt had a list of ids in a field (and one finding the second attempt dropped), the second an evidence over 1000
+            async Task<(ProjectDirector Dir, TaskBoard Board, FakeSandbox Sandbox, ExecutionRecord Record, string Folder)> Refused(bool approved = false, bool repair = false, Func<string, string>? review = null)
+            {
+                var (dir, board, folder, sandbox) = await Setup(final: _ => "no json", review: review);
+                if (repair) Repair(board);
+                var recorder = new ExecutionRecorder("flow", "Build the shop");
+                var failed = await dir.RunAsync(new StepCallbacks(), recorder, new AgentSessions(), null, CancellationToken.None);
+                if (failed.Status != ProjectStatus.Failed) throw new Exception("expected a failed review: " + failed.Message);
+                var record = recorder.Finish();
+                var steps = record.Steps.Where(s => s.TaskPhase == "final-review").ToList();
+                var stock = Problem("R1", "the stock goes stale", "task-1.txt");
+                steps[0].Output = approved ? "no json" : Answer([stock, Problem("R1", "the seeded password is known", "seed.php")], [new { issue = "task-1, task-2, task-3, task-4", evidence = "seen", files = new[] { "task-1.txt" } }]);
+                steps[1].Output = approved
+                    ? JsonSerializer.Serialize(new { approved = true, feedback = "", problems = Array.Empty<object>(), resolved = new[] { new { issue = "task-1", evidence, files = new[] { "task-1.txt" } } } })
+                    : Answer([stock], [new { issue = "task-1", evidence, files = new[] { "task-1.txt" } }]);
+                return (dir, board, sandbox, record, folder);
+            }
+            {
+                var (dir, board, sandbox, record, _) = await Refused();
+                var before = board.Project.Message;
+                var preview = dir.PreviewFinalReview(record);
+                Check(preview.Blocker is null && !preview.NeedsAgent && preview.Fields is [{ Path: "resolved[0].evidence" }] && preview.Findings.Count == 2 && preview.Carried == 1 && preview.Commands == 2 && board.Project.Message == before && board.Project.Issues.Count == 0,
+                    $"the preview reads only: the field, the findings of both attempts and the evidence that is reused: {preview.Blocker} {preview.NeedsAgent} {preview.Findings.Count} {preview.Carried} {preview.Commands}");
+                var (agents, commands) = (calls.Count, sandbox.Ran.Count);
+                var tasks = string.Join("|", board.Tasks.Select(t => $"{t.Id}:{t.State}:{t.CompletedAt:O}"));
+                var (error, summary) = await dir.RecoverFinalReviewAsync(record, CancellationToken.None);
+                Check(error is null && calls.Count == agents && sandbox.Ran.Count == commands, $"recovered without an agent, a build or a test: {error} {summary}");
+                Check(board.Project.Issues.Select(i => i.Problem).Order().SequenceEqual(["the seeded password is known", "the stock goes stale"]) && board.Project.FinalVerdict == "rejected" && board.Project.Status == ProjectStatus.NeedsAttention && !board.Project.FinalOwed
+                      && string.Join("|", board.Tasks.Select(t => $"{t.Id}:{t.State}:{t.CompletedAt:O}")) == tasks, $"every finding is in the registry and no completed work is touched: {board.Project.Status} {board.Project.Message}");
+                Check((await dir.RecoverFinalReviewAsync(record, CancellationToken.None)).Error is not null, "it is recovered once");
+                var again = await Continue(dir, board);
+                Check(calls.Count == agents && sandbox.Ran.Count == commands && again.Message!.Contains("not repeated"), $"Continue pays for no review and runs nothing again: {again.Status} {again.Message}");
+            }
+            {
+                Fake.Priced = true;
+                var (dir, board, _, record, _) = await Refused(repair: true);
+                await dir.RecoverFinalReviewAsync(record, CancellationToken.None);
+                var from = calls.Count;
+                var r = await Continue(dir, board);
+                Check(calls[from].Agent == "DevOne" && board.Project.Changes.Any(c => c.Issues.Count == 2), $"with automatic repair, Continue goes straight to the findings: {calls[from].Agent} {r.Status} {r.Message}");
+                Fake.Priced = false;
+            }
+            {
+                var (dir, board, sandbox, record, _) = await Refused(approved: true);
+                await dir.RecoverFinalReviewAsync(record, CancellationToken.None);
+                var (agents, commands) = (calls.Count, sandbox.Ran.Count);
+                var r = await Continue(dir, board);
+                Check(r.Status == ProjectStatus.Completed && calls.Count == agents && sandbox.Ran.Count == commands, $"a recovered approval completes the project with no further run: {r.Status} {r.Message}");
+            }
+            {
+                var (dir, board, sandbox, record, folder) = await Refused();
+                File.WriteAllText(Path.Combine(folder, "edited.txt"), "changed by hand after the review");
+                var preview = dir.PreviewFinalReview(record);
+                var (error, _) = await dir.RecoverFinalReviewAsync(record, CancellationToken.None);
+                Check(preview.Blocker!.Contains("changed") && error == preview.Blocker && board.Project.Issues.Count == 0 && board.Project.Status == ProjectStatus.Failed, "code changed since the review: its answer and the evidence are not used: " + preview.Blocker);
+            }
+            {
+                // a text that cannot be divided without losing something: one short read-only run rewrites that field alone, and its cost is counted
+                Fake.Priced = true;
+                var (dir, board, sandbox, record, _) = await Refused(review: p => p.StartsWith("Your answer was accepted")
+                    ? JsonSerializer.Serialize(new { fields = new[] { new { path = "resolved[0].evidence", text = "shortened" } } }) : ReviewJson(p));
+                record.Steps.Last(s => s.TaskPhase == "final-review").Output = Answer([Problem("R1", "the stock goes stale", "task-1.txt")], [new { issue = "task-1", evidence = new string('x', 1200), files = new[] { "task-1.txt" } }]);
+                var preview = dir.PreviewFinalReview(record);
+                var (from, commands, credits) = (calls.Count, sandbox.Ran.Count, board.CostTotals().Credits);
+                var (error, summary) = await dir.RecoverFinalReviewAsync(record, CancellationToken.None);
+                Check(preview.NeedsAgent && error is null && calls.Count == from + 1 && calls[^1] is { Agent: "Reviewer", Sandbox: SandboxMode.ReadOnly } && !calls[^1].Prompt.Contains("Final review") && sandbox.Ran.Count == commands && board.Project.Issues.Count == 2,
+                    $"only the long field is asked again, the rest of the answer is used as it is: {preview.NeedsAgent} {error} {summary} {calls.Count - from}");
+                Check(board.CostTotals().Credits > credits, "the run's cost is counted for the project");
+                Fake.Priced = false;
+            }
+        }
 
         Console.WriteLine("Recovery of a project of the previous version (Phase 7)");
         {

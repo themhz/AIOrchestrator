@@ -125,7 +125,7 @@ Console.WriteLine("3b. the Reviewer confuses a TEST id (T1) with a criterion id 
     var noTests = JsonNode.Parse(Contracts.ReviewSchema(criteria, []))!;
     Check(noTests["properties"]!["tests"]!["items"]!["properties"]!["id"]!["enum"] is null && noTests["required"]!.AsArray().Count == 5, "a task without tests: no empty enum (invalid), the shape is the same");
     Check(Contracts.Schema(ContractKind.Review) == Contracts.ReviewSchema([], []) || Contracts.ReviewSchema([], []).Contains("\"criteria\""), "the generic schema is untouched");
-    Check(Contracts.Instructions(ContractKind.Review, true).Contains("AC") && Contracts.Instructions(ContractKind.Review, true).Length < 300 && !Contracts.Instructions(ContractKind.Review, true).Contains('\n'), "the enforced instruction names the difference and stays one short line");
+    Check(Contracts.Instructions(ContractKind.Review, true).Contains("AC") && Contracts.Instructions(ContractKind.Review, true).Length < 900 && !Contracts.Instructions(ContractKind.Review, true).Contains('\n'), "the enforced instruction names the difference and stays one short line");
 }
 
 Console.WriteLine("4. contradictions");
@@ -223,7 +223,7 @@ Console.WriteLine("8. renderings");
 
 Console.WriteLine("9. schemas and instructions");
 {
-    var allowed = new HashSet<string> { "type", "enum", "properties", "required", "items", "additionalProperties" };
+    var allowed = new HashSet<string> { "type", "enum", "properties", "required", "items", "additionalProperties", "maxLength", "maxItems" };   // (the keywords strict structured output accepts)
     foreach (var kind in Enum.GetValues<ContractKind>())
     {
         JsonNode? root = null;
@@ -246,14 +246,61 @@ Console.WriteLine("9. schemas and instructions");
         Walk(root, kind.ToString());
         Check(problems.Count == 0, $"{kind}: strict at every level, allowed keywords only {string.Join("; ", problems)}");
         var line = Contracts.Instructions(kind, enforced: true);
-        Check(!line.Contains('\n') && line.Length < 300, $"{kind}: the enforced instruction is one short line ({line.Length})");
+        Check(!line.Contains('\n') && line.Length < 900, $"{kind}: the enforced instruction is one short line ({line.Length})");
         var template = Contracts.Instructions(kind, enforced: false);
         var names = new HashSet<string>();
         void Names(JsonNode? n) { if (n is not JsonObject o) return; if (o["properties"] is JsonObject p) foreach (var (k, v) in p) { names.Add(k); Names(v); } if (o["items"] is { } i) Names(i); }
         Names(root);
-        Check(names.All(n => template.Contains('"' + n + '"')) && template.Length < 1500, $"{kind}: the template names every property and is compact ({template.Length}): {string.Join(",", names.Where(n => !template.Contains('"' + n + '"')))}");
+        Check(names.All(n => template.Contains('"' + n + '"')) && template.Length < 2400, $"{kind}: the template names every property and is compact ({template.Length}): {string.Join(",", names.Where(n => !template.Contains('"' + n + '"')))}");
     }
     Check(Contracts.Instructions(ContractKind.Review, false).Contains("passed|failed|not-run"), "the template shows the allowed values");
+}
+
+Console.WriteLine("10. the length limits are told before the run, and a field over its limit is recovered alone");
+{
+    var final = JsonNode.Parse(Contracts.Schema(ContractKind.FinalReview))!["properties"]!;
+    var resolvedItem = final["resolved"]!["items"]!["properties"]!;
+    Check(resolvedItem["evidence"]!["maxLength"]?.GetValue<int>() == 1000 && resolvedItem["issue"]!["maxLength"]?.GetValue<int>() == 20 && final["resolved"]!["maxItems"]?.GetValue<int>() == 50
+          && final["problems"]!["items"]!["properties"]!["problem"]!["maxLength"]?.GetValue<int>() == 1000 && final["feedback"]!["maxLength"]?.GetValue<int>() == 4000, "the output schema holds every length limit");
+    Check(JsonNode.Parse(Contracts.ReviewSchema(criteria, testIds))!["properties"]!["criteria"]!["items"]!["properties"]!["details"]!["maxLength"]?.GetValue<int>() == 1000, "also the Reviewer's schema for one task");
+    foreach (var enforced in new[] { true, false })
+    {
+        var told = Contracts.Instructions(ContractKind.FinalReview, enforced);
+        Check(told.Contains("resolved[].evidence 1000") && told.Contains("resolved[].issue 20") && told.Contains("feedback 4000") && told.Contains("resolved 50 items") && told.Contains("never tasks"),
+              $"the reviewer is told the limits, and that resolved is for registry issues only (schema {enforced}): {told}");
+    }
+
+    string Evidence(int criteria) => string.Join(" ", Enumerable.Range(1, criteria).Select(i => $"AC{i} PASS the check of point number {i} holds in the code and BE{100 + i} shows it."));
+    var longEvidence = Evidence(16);
+    var answer = J(new { approved = false, feedback = "two problems",
+        problems = new object[] { new { requirement = "R1", problem = "the total is wrong" }, new { requirement = "R2", problem = "the cart is lost" } },
+        resolved = new object[] { new { issue = "IS1", evidence = "short evidence of the fix", files = new[] { "a.cs" } }, new { issue = "task-33", evidence = longEvidence, files = new[] { "b.cs", "c.cs" } } } });
+    var over = Contracts.Overflows(ContractKind.FinalReview, answer);
+    Check(longEvidence.Length > 1000 && over is [{ Path: "resolved[1].evidence", Max: 1000 }] && over[0].Value == longEvidence, "only the field over its limit is named: " + string.Join(",", over?.Select(o => o.Path) ?? []));
+    Check(Contracts.Overflows(ContractKind.FinalReview, J(new { approved = false, feedback = new string('x', 5000) })) is null, "with another error (problems missing) it is not a matter of length alone");
+    Check(Contracts.Overflows(ContractKind.FinalReview, "no json") is null && Contracts.Overflows(ContractKind.FinalReview, J(new { approved = true, problems = Array.Empty<object>(), feedback = "" })) is null, "nothing to recover in unreadable or valid answers");
+
+    var split = FieldRecovery.Split(ContractKind.FinalReview, answer);
+    var parts = JsonNode.Parse(split)!["resolved"]!.AsArray();
+    var evidences = parts.Skip(1).Select(p => p!["evidence"]!.GetValue<string>()).ToList();
+    Check(Contracts.ParseFinal(split, reqs).Value is { Resolved.Count: 3, Problems.Count: 2 } && evidences.All(x => x.Length <= 1000) && string.Join(" ", evidences) == longEvidence
+          && parts.Skip(1).All(p => p!["issue"]!.GetValue<string>() == "task-33" && p["files"]!.ToJsonString() == "[\"b.cs\",\"c.cs\"]"), "long evidence becomes two entries of the same issue: nothing is lost, no agent is asked");
+    var ids = FieldRecovery.Split(ContractKind.FinalReview, J(new { approved = true, problems = Array.Empty<object>(), feedback = "", resolved = new[] { new { issue = "task-9, task-11, task-16", evidence = "the same evidence", files = new[] { "a.cs" } } } }));
+    Check(Contracts.ParseFinal(ids, reqs).Value is { Resolved: var each } && each.Select(r => r.Issue).SequenceEqual(["task-9", "task-11", "task-16"]) && each.All(r => r.Evidence == "the same evidence"), "a list of ids in one issue field becomes one entry each");
+
+    var problemText = "AC3 FAIL. " + new string('w', 1100) + " See BE177 in task-7.";
+    var tooLong = J(new { approved = false, feedback = "f", problems = new object[] { new { requirement = "R1", problem = problemText }, new { requirement = "R2", problem = "the cart is lost" } } });
+    var fields = Contracts.Overflows(ContractKind.FinalReview, tooLong)!;
+    var prompt = FieldRecovery.Prompt(fields);
+    Check(prompt.Contains("problems[0].problem") && prompt.Contains("1000") && prompt.Contains(problemText) && !prompt.Contains("the cart is lost"), "the recovery is asked about that field only");
+    string Reply(string path, string text) => J(new { fields = new[] { new { path, text } } });
+    var (fixedAnswer, error) = FieldRecovery.Apply(tooLong, fields, Reply("problems[0].problem", "AC3 FAIL. Shorter. See BE177 in task-7."));
+    var expected = JsonNode.Parse(tooLong)!; expected["problems"]![0]!["problem"] = "AC3 FAIL. Shorter. See BE177 in task-7.";
+    Check(error is null && JsonNode.DeepEquals(JsonNode.Parse(fixedAnswer!), expected), "only that field changes; every other finding is as it was: " + error);
+    Check(FieldRecovery.Apply(tooLong, fields, Reply("problems[0].problem", "AC3 FAIL. Shorter.")).Error is { } lost && lost.Contains("BE177"), "a rewrite that loses a piece of evidence is refused");
+    Check(FieldRecovery.Apply(tooLong, fields, Reply("problems[0].problem", "AC3 FAIL. See BE177 in task-7 and AC9 PASS.")).Error is { } added && added.Contains("AC9"), "and one that adds a claim");
+    Check(FieldRecovery.Apply(tooLong, fields, Reply("problems[0].problem", problemText)).Error is not null && FieldRecovery.Apply(tooLong, fields, Reply("problems[1].problem", "x")).Error is not null
+          && FieldRecovery.Apply(tooLong, fields, J(new { fields = Array.Empty<object>() })).Error is not null && FieldRecovery.Apply(tooLong, fields, "sorry").Error is not null, "still too long, another field, a missing one or no JSON: refused");
 }
 
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");

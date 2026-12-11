@@ -121,6 +121,22 @@ public sealed class BrowserGate(BrowserSettings settings, string workspace, Brow
     public IReadOnlyList<string> Unverified(TaskItem task) =>
         [.. Specs(task).Where(s => s.Spec is not null).SelectMany(s => s.Spec!.Covers).Distinct().Where(ac => evidence.Passing(task.Id, ac) is null)];
 
+    // The results that already passed on exactly this code, for every check of every completed task - nothing is run. null: at least one is missing.
+    public BrowserSweep? Kept(IReadOnlyList<TaskItem> tasks, string print)
+    {
+        var records = new List<BrowserRecord>();
+        foreach (var task in tasks.Where(t => t.State == TaskState.Completed && !t.BrowserWaived))
+            foreach (var (name, parsed, _) in Specs(task))
+            {
+                if (parsed is null || StillPassed(task.Id, name, print) is not { } kept) return null;
+                records.Add(kept);
+            }
+        return new(true, records, null) { Waived = [.. tasks.Where(t => t.State == TaskState.Completed && t.BrowserWaived).Select(t => t.Id)] };
+    }
+
+    private BrowserRecord? StillPassed(string taskId, string spec, string print) =>
+        evidence.ForTask(taskId).FirstOrDefault(r => r.Spec == spec) is { Passed: true, InvalidatedBy: null } kept && kept.Print == print ? kept : null;
+
     // Before the final review: every check of every completed task, on the code as it is now. A result that passed on exactly this code is not run again.
     public async Task<BrowserSweep> SweepAsync(IReadOnlyList<TaskItem> tasks, string print, CancellationToken ct, LiveOperation? live = null)
     {
@@ -137,7 +153,7 @@ public sealed class BrowserGate(BrowserSettings settings, string workspace, Brow
             live?.Stage("browser", StepStatus.Running, $"check {number} of {checks.Count}: {task.Id}");
             if (parsed is null) { failed++; defects.Append($"The browser check request {BrowserSpecFiles.Folder}/{name} is not valid, so it could not run: {string.Join(" ", errors)}\n"); live?.Note($"{task.Id} {name} is not a valid check: {string.Join(" ", errors)}"); continue; }
             var spec = Expecting(parsed, task.ExpectedStatuses);
-            if (evidence.ForTask(task.Id).FirstOrDefault(r => r.Spec == name) is { Passed: true, InvalidatedBy: null } kept && kept.Print == print) { records.Add(kept); live?.Note($"{task.Id} {name} passed earlier on exactly this code: not run again."); continue; }
+            if (StillPassed(task.Id, name, print) is { } kept) { records.Add(kept); live?.Note($"{task.Id} {name} passed earlier on exactly this code: not run again."); continue; }
             var result = await RunShownAsync(task, name, spec, live, ct);
             var record = evidence.Record(task, name, spec, result, print);
             if (result.Outcome == BrowserOutcome.Infrastructure)

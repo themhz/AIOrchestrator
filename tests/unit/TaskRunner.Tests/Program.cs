@@ -423,6 +423,31 @@ Console.WriteLine("11. a contract answer gets ONE correction run, then the step 
 
     var r10 = await ContractStep.RunAsync(steps, "agent-2", new Fake("Dev", _ => throw new InvalidOperationException("codex exec failed"), []), spec, Task, info, null, null, default);
     Check(r10.Error!.Contains("codex exec failed") && r10.Mismatch is null, "a failed run is an error, not a mismatch (no correction)");
+
+    // a field over its length limit is recovered alone: the review itself is never run again for it
+    var final = new ContractSpec<FinalReport>(ContractKind.FinalReview, (a, _) => Contracts.ParseFinal(a, new HashSet<string> { "R1", "R2" }));
+    var longText = "AC3 FAIL " + new string('w', 1100) + " BE177";
+    string Reviewed(string first) => JsonSerializer.Serialize(new { approved = false, feedback = "f", problems = new[] { new { requirement = "R1", problem = first }, new { requirement = "R2", problem = "the cart is lost" } } });
+    var (a12, s12) = Dev(new([Reviewed(longText), JsonSerializer.Serialize(new { fields = new[] { new { path = "problems[0].problem", text = "AC3 FAIL short BE177" } } })]));
+    var r12 = await ContractStep.RunAsync(steps, "reviewer", a12, final, Task, info, null, null, default);
+    Check(r12.Value is { Problems.Count: 2 } && r12.Value.Problems[0].Problem == "AC3 FAIL short BE177" && r12.Value.Problems[1].Problem == "the cart is lost" && s12.Count == 2, "the field is rewritten and every finding is kept: " + r12.Mismatch);
+    Check(s12.Count == 2 && !s12[1].Prompt.Contains(Task) && s12[1].Prompt.Contains(longText) && !s12[1].Prompt.Contains("the cart is lost") && s12[1].Sandbox == SandboxMode.ReadOnly && s12[1].Schema == SchemaFiles.PathOf(ContractKind.Fields),
+          "the second run gets only that field, read-only, with its own schema");
+
+    var longEvidence = string.Join(" ", Enumerable.Range(1, 40).Select(i => $"AC{i} PASS it holds in the code."));
+    var (a13, s13) = Dev(new([JsonSerializer.Serialize(new { approved = true, problems = Array.Empty<object>(), feedback = "", resolved = new[] { new { issue = "IS1", evidence = longEvidence, files = new[] { "a.cs" } } } })]));
+    var r13 = await ContractStep.RunAsync(steps, "reviewer", a13, final, Task, info, null, null, default);
+    Check(longEvidence.Length > 1000 && r13.Value is { Resolved.Count: 2 } && s13.Count == 1, "long evidence is recovered without any further run: " + r13.Mismatch);
+
+    var (a14, s14) = Dev(new([Reviewed(longText), "I cannot do that"]));
+    var r14 = await ContractStep.RunAsync(steps, "reviewer", a14, final, Task, info, null, null, default);
+    Check(r14.Value is null && s14.Count == 2 && r14.Mismatch!.Contains("problems[0].problem"), "a recovery that fails leaves a clear mismatch, and the review is not run again: " + r14.Mismatch);
+
+    var refusals = 0;
+    var seenSchemas = new List<(string, SandboxMode, string?)>();
+    var picky = new Fake("Dev", _ => ++refusals == 1 ? throw new InvalidOperationException("codex exec failed: invalid_json_schema: maxLength is not permitted") : Good(), [], sandbox: SandboxMode.WorkspaceWrite) { Strict = true, Seen = seenSchemas };
+    var r15 = await ContractStep.RunAsync(steps, "agent-2", picky, spec, Task, info, null, null, default);
+    Check(r15.Value is not null && seenSchemas.Count == 2 && seenSchemas[1].Item3 is null && seenSchemas[1].Item1.Contains(Contracts.Instructions(ContractKind.Developer, false)), "a schema the service refuses is not sent again: the prompt carries the template instead: " + r15.Error);
 }
 
 Console.WriteLine("12. the Project Manager covers every mandatory requirement, or defers it; refs, tests and risk are validated");

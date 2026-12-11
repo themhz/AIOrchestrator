@@ -832,6 +832,7 @@
                         }
                     </div>
                 }
+                @FinalRecoveryPanel
                 <ol class="proj-phases">
                     @foreach (var (phase, label) in ProjectPhases)
                     {
@@ -2284,6 +2285,35 @@
                 <button class="secondary bw-check-btn" @onclick="CheckBrowserNowAsync" disabled="@(bwBusy || BrowserInstall.Status() != BrowserInstallState.Installed)">Check now</button>
             </div>
         </details>
+    </div>;
+
+    private RenderFragment FinalRecoveryPanel => @<div class="proj-frag">
+        @{ EnsureVerifyForm(); }
+        @if (FinalRecoveryOffered)
+        {
+            <div class="rc-box fr-box">
+                <p class="mcp-meta">The final review ran, but a text in its answer was longer than allowed, so the answer was refused. It can be recovered from the stored answer: the review, the tasks, the build, the tests and the browser checks are not run again, and no finding is dropped. This holds only while the code, the requirements and the passing results are still the ones the review saw. Use this instead of Retry / Continue, which asks for a whole new review.</p>
+                <div class="form-actions"><button class="secondary fr-look" @onclick="PreviewFinalRecovery" disabled="@ProjectSettingsLocked">Preview final review recovery</button></div>
+                @if (frPreview is { } fr)
+                {
+                    <div class="rc-preview">
+                        @if (fr.Blocker is { } why) { <p class="hint fr-blocker">@why</p> }
+                        else
+                        {
+                            <p class="fr-fields"><strong>Too long:</strong> @string.Join(", ", fr.Fields.Select(f => $"{f.Path} ({f.Value.Length:N0} of {f.Max:N0} characters)"))</p>
+                            <p><strong>@(fr.Approved ? "The review approved the application" : $"Findings that are kept ({fr.Findings.Count})")</strong></p>
+                            <ul class="fr-findings">@foreach (var f in fr.Findings) { <li>@(f.Severity.Length > 0 ? $"[{f.Severity}] " : "")@f.Requirement @f.Title</li> }</ul>
+                            @if (fr.Carried > 0) { <p class="mcp-meta">@fr.Carried of them came from an earlier attempt of the same review that the last one left out.</p> }
+                            <p class="mcp-meta">Reused as they are: @fr.Commands passing command result(s) and @fr.BrowserChecks browser check(s) for this code.</p>
+                            <p class="mcp-meta fr-cost">@(fr.NeedsAgent ? "One short read-only run of the Reviewer rewrites only the texts that are too long." : "No agent runs: the long text is divided in the app, nothing of it is lost.")</p>
+                            <div class="form-actions"><button class="fr-confirm" @onclick="RecoverFinalReviewAsync" disabled="@ProjectSettingsLocked">Recover the final review</button></div>
+                        }
+                    </div>
+                }
+            </div>
+        }
+        @if (frError is not null) { <p class="hint fr-error">@frError</p> }
+        @if (frNotice is not null) { <p class="mcp-meta fr-notice">@frNotice</p> }
     </div>;
 
     private RenderFragment VerificationPanel => @<div class="proj-frag">

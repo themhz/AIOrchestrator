@@ -453,7 +453,8 @@ public sealed partial class ProjectReport
             }
             if (open.Count > 0) Do(reason is HumanReasonKind.Decision or HumanReasonKind.Architecture ? "Answer each problem that waits for you." : "See what is still open.", new NavTarget(NavPlace.Problems));
             if (open.FirstOrDefault(c => c.Go?.Place == NavPlace.BrowserResult) is { Go: { } failedTest }) Do("See where the browser check stopped.", failedTest);
-            if (p.Status is ProjectStatus.Stopped or ProjectStatus.Failed) Do(p.Status == ProjectStatus.Failed ? "Remove the cause of the error, then press Continue." : "Press Continue to go on from where it stopped.", new NavTarget(NavPlace.Continue));
+            if (ProjectDirector.StoppedAtRefusedReview(board)) Do("Recover the final review from its stored answer (project panel, under the status): nothing is run again.", new NavTarget(NavPlace.ProjectPanel) { Text = "Open the recovery" });
+            else if (p.Status is ProjectStatus.Stopped or ProjectStatus.Failed) Do(p.Status == ProjectStatus.Failed ? "Remove the cause of the error, then press Continue." : "Press Continue to go on from where it stopped.", new NavTarget(NavPlace.Continue));
             if (stopped && next.Count == 0) Do("The project panel says what is waiting.", new NavTarget(NavPlace.ProjectPanel));
         }
 

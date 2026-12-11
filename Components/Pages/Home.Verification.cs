@@ -18,6 +18,59 @@ public partial class Home
     private ExecutionRecord? rcRecord;
     private string? rcNotice, rcError;
 
+    // recovery of a final review refused only for the length of a field (FinalReviewRecovery.cs): the same rule, a preview that reads only, then the person confirms
+    private FinalRecoveryPreview? frPreview;
+    private ExecutionRecord? frRecord;
+    private string? frNotice, frError;
+
+    private bool FinalRecoveryOffered => board is not null && ProjectDirector.StoppedAtRefusedReview(board) && ProjectExecutionId is not null;
+
+    private void PreviewFinalRecovery()
+    {
+        (frPreview, frRecord, frNotice, frError) = (null, null, null, null);
+        if (ProjectSettingsLocked || board is null || ProjectExecutionId is not { } id) return;
+        try
+        {
+            frRecord = ExecutionStore.Load(id);
+            frPreview = NewDirector().PreviewFinalReview(frRecord);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException) { frError = "The project's records could not be read: " + ex.Message; }
+    }
+
+    // As RecoverAsync: it runs on the server, on a copy of the board of its own, and goes on when this page is closed.
+    private async Task RecoverFinalReviewAsync()
+    {
+        if (ProjectSettingsLocked || board is null || wfName is null || workspace is null || frRecord is null) return;
+        if (frPreview is { NeedsAgent: true } && BudgetGate() is { } budget) { frError = "The usage budget does not allow a new agent run now: " + budget; return; }
+        var key = RunKey;
+        if (!BeginRestore(key)) { frError = "An agent run or a recovery of this workflow is in progress (it may be shown in another window): wait for it to finish."; return; }
+        var (preview, record) = (frPreview, frRecord);
+        Task<(string? Error, string? Summary)> work;
+        try
+        {
+            var director = NewDirector(TaskStore.Load(wfName, workspace));
+            work = Task.Run(async () =>
+            {
+                try { return await director.RecoverFinalReviewAsync(record, CancellationToken.None); }
+                catch (Exception ex) { return ("The recovery failed: " + ex.Message, null); }
+                finally { EndRestore(key); }
+            });
+        }
+        catch (Exception ex) { EndRestore(key); frError = "The recovery could not start: " + ex.Message; return; }
+        (projBusy, frError) = (true, null);
+        var (error, done) = await work;
+        projBusy = false;
+        if (RunKey == key)
+        {
+            LoadBoard(); EnsureVerifyForm();
+            recoveryRead = LiveOperations.Find(workspace)?.Id;
+            (frError, frNotice) = (error, done);
+            if (error is not null) (frPreview, frRecord) = (preview, record);      // it can be confirmed again
+            LoadProjectMemory(); LoadEvidence(); LoadCheckpoints();
+        }
+        await SafeRenderAsync();
+    }
+
     private bool RecoveryOffered => board is { Project: { Status: not (ProjectStatus.Idle or ProjectStatus.Running or ProjectStatus.Completed), Issues.Count: 0, FinalFeedback: not null } } && ProjectExecutionId is not null;
 
     private void PreviewRecovery()
@@ -87,6 +140,7 @@ public partial class Home
         rpContext = (p.ContextCeiling ?? RepairPolicy.ProposedContext).ToString(CultureInfo.InvariantCulture);
         (rpNotice, rpError) = (null, null);
         (rcPreview, rcRecord, rcNotice, rcError) = (null, null, null, null);
+        (frPreview, frRecord, frNotice, frError) = (null, null, null, null);
     }
 
     private void SaveRepair()
