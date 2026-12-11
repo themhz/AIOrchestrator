@@ -261,6 +261,7 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
     public string? DismissChange(string id) => WithMemory((_, _) => ChangeFlow.Dismiss(board, id));
     public string? CancelChange(string id) => WithMemory((m, e) => ChangeFlow.Cancel(board, m, e, id));
     public string? ReanalyseChange(string id, string? hints) => WithMemory((m, e) => ChangeFlow.Reanalyse(board, m, e, id, hints));
+    public string? RedoChange(string id, IReadOnlyList<string> chosen, ChangeAnalysis analysis) => WithMemory((m, e) => ChangeFlow.Redo(board, m, e, id, chosen, analysis));
     public string? AcceptChange(string id) => WithMemory((_, _) => ChangeFlow.AcceptUnverified(board, id));
     public string? SetAtRisk(string id, string taskId, bool recheck) => WithMemory((_, _) => ChangeFlow.SetAtRisk(board, id, taskId, recheck));
 
@@ -324,6 +325,18 @@ public sealed class ProjectDirector(TaskBoard board, IReadOnlyDictionary<string,
         var (output, error, cancelled) = await steps.RunAsync("project-chat", reviewerAgent.AsAnswerOnly(), prompt, new StepInfo(null, "chat"), workspace, "project-chat", ct);
         if (cancelled) return (null, "Stopped.");
         return error is not null ? (null, "The question could not be answered: " + error) : (Cut(output, 4000), null);
+    }
+
+    // What a change request concerns (ChangeResolver): one read-only run, from the Reviewer's model; its answer is checked and changes nothing.
+    public async Task<(ImpactAnswer? Answer, string? Error)> AnalyseImpactAsync(string prompt, IReadOnlySet<string> ids, CancellationToken ct)
+    {
+        if (board.ReviewerAgentId is not { } reviewer || !agents.TryGetValue(reviewer, out var reviewerAgent)) return (null, "Choose the Reviewer first: its model does the analysis.");
+        var steps = new AgentStepRunner(new StepCallbacks(), null, null, null);
+        var spec = new ContractSpec<ImpactAnswer>(ContractKind.Impact, (answer, _) => Contracts.ParseImpact(answer, ids));
+        var run = await ContractStep.RunAsync(steps, "change-impact", reviewerAgent.AsAnalyst(Agent.AnalystInstructions), spec, prompt, new StepInfo(null, "impact"), workspace, null, ct, Schemas);
+        if (run.Cancelled) return (null, "Stopped.");
+        if (run.Value is not null) return (run.Value, null);
+        return (null, "The AI analysis could not be used: " + Cut(run.Error ?? run.Mismatch, 300));
     }
 
     // The pause after a failed checkpoint: the task that was just approved stays Completed and the board is saved, so nothing is lost.

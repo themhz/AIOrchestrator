@@ -71,7 +71,7 @@ public partial class Home
     // "Request a change" on a requirement: the existing Bug / Change request form, pre-filled (the Blueprint changes only through the approved request).
     private void DashRequestChange(string requirementId)
     {
-        projReqKind = "Change"; projChgReqId = requirementId;
+        projReqKind = "Change"; projChgReqId = requirementId; projChgPicks = [requirementId];
         projChgReqText = projMemory?.Blueprint.FirstOrDefault(i => i.Id == requirementId)?.Text ?? "";
     }
 }

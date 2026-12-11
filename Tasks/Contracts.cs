@@ -15,7 +15,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
-public enum ContractKind { Architect, Plan, Developer, Review, FinalReview }
+public enum ContractKind { Architect, Plan, Developer, Review, FinalReview, Impact }
 
 public sealed record ArchitectContract(string Summary, IReadOnlyList<ArchComponent> Components, IReadOnlyList<ArchInterface> Interfaces, IReadOnlyList<ArchDataItem> DataModel,
     IReadOnlyList<ArchDecision> Decisions, IReadOnlyList<ArchConstraint> Constraints, ArchCommands Commands, IReadOnlyList<string> Risks, IReadOnlyList<string> Order);
@@ -146,6 +146,11 @@ public static partial class Contracts
                 ("violates", new Opt(new Str(20, RequirementProblem.Violations))), ("files", new Opt(new Arr(Name, MaxTaskList))), ("issue", new Opt(Id)), ("pattern", new Opt(Item))), MaxList)),
             ("resolved", new Opt(new Arr(new Obj(("issue", Id), ("evidence", Item), ("files", new Arr(Name, MaxTaskList))), MaxList))),
             ("feedback", Long)),
+        [ContractKind.Impact] = new Obj(
+            ("features", Ids(ChangeAnalysis.MaxCriteria)),
+            ("newWork", new Bool()),
+            ("reason", Item),
+            ("criteria", new Arr(new Str(TaskBoard.MaxCriterion), ChangeAnalysis.MaxCriteria))),
     };
 
     // ---- the schema (for --output-schema) and the instructions in the prompt ---------------------------------------------------------------
@@ -554,6 +559,20 @@ public static partial class Contracts
             if (report.Approved && report.Problems.Count > 0) errors.Add("the assessment contradicts itself: an approval lists problems.");
             if (!report.Approved && report.Problems.Count == 0 && report.Feedback.Length == 0) errors.Add("the assessment contradicts itself: a rejection must say what to fix (feedback or problems).");
             return errors.Count > 0 ? (null, Join(errors)) : (report, null);
+        }
+    }
+
+    // What a change request concerns (ChangeResolver): only ids the analyst was given.
+    public static (ImpactAnswer? Value, string? Error) ParseImpact(string answer, IReadOnlySet<string> allowed)
+    {
+        if (!Read(ContractKind.Impact, answer, out var doc, out var error)) return (null, error);
+        using (doc)
+        {
+            var r = doc!.RootElement;
+            var features = L(r, "features");
+            var unknown = features.Where(f => !allowed.Contains(f)).ToList();
+            return unknown.Count > 0 ? (null, "features: unknown id " + string.Join(", ", unknown.Select(Short)) + " (use only the ids of the list).")
+                : (new ImpactAnswer([.. features.Distinct()], B(r, "newWork"), S(r, "reason"), L(r, "criteria")), null);
         }
     }
 

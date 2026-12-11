@@ -1,7 +1,8 @@
 // Bug reports and change requests (Phase 6; fake Codex, waterfall projects): a bug on a FINISHED project is analysed without an AI call and the impact (what it touches, what is
 // at risk) is shown before anything runs; approving runs only a corrective task and its review - the touched task's memory is Outdated and Verified again after the Reviewer, the
 // dependent is Cleared from what the fix really changed, nothing unaffected runs again, the final review is not repeated; a second cycle with a rewritten requirement (a blueprint
-// revision) and the final review requested; a report whose impact cannot be determined asks the person; Autonomous goes on by itself. No AI requests.
+// revision) and the final review requested; a report whose impact cannot be determined asks the person, who chooses by name; a request waits for confirmation in Autonomous mode
+// too; a request in plain words is matched to a feature (without an agent, or by one analysis) and no internal id is ever typed or read. No AI requests.
 const target = await (await fetch("http://localhost:9333/json")).json();
 const ws = new WebSocket(target.find(t => t.type === "page").webSocketDebuggerUrl);
 await new Promise(r => (ws.onopen = r));
@@ -92,7 +93,11 @@ const count = n => names().filter(x => x === n).length;
 const memoryOf = name => { const dir = path.join(TDIR, name, "project"); const f = fs.readdirSync(dir).filter(x => x.endsWith(".json") && !x.endsWith(".checkpoints.json") && !x.endsWith(".chat.json"))[0]; return JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")); };
 const completionOf = (name, taskId) => memoryOf(name).entries.filter(e => e.key.startsWith("done:") && e.taskId === taskId).at(-1);
 const finalReviews = () => calls().filter(c => c.startsWith("REV") && c.includes("Final review")).length;
-const report2 = async (kind, text, hints) => { await pick(".proj-req-kind", kind); await type(".proj-chg-hints", hints ?? ""); await type(".proj-req-text", text); await click(".proj-req-send"); };
+// what the report concerns is chosen by name in the picker (choosing the kind empties the form); nothing chosen = the app works it out
+const report2 = async (kind, text, ...ids) => { await pick(".proj-req-kind", kind); for (const x of ids) await click(`.proj-steer .fp-option[data-id="${x}"] input`); await type(".proj-req-text", text); await click(".proj-req-send"); };
+const analyses = () => count("Impact Analyst");
+const preview = (change, part = "") => txt(`.proj-change[data-id="${change}"] .ci${part}`);
+const noIds = s => !!s && !/\btask-\d+\b|\b[RC]\d+\b/.test(s);
 const ask = async question => { await type(".proj-chat-input", question); await click(".proj-chat-send"); return await txt(".proj-chat-log"); };
 const openChanges = async () => { await ev(`document.querySelector('.proj-changes')?.setAttribute('open','')`); await sleep(300); };
 
@@ -110,7 +115,7 @@ console.log("-- 1: a bug on a finished project: the impact first (no AI call), t
   check("the report is analysed at once: a change waits for approval", await waitFor(async () => await exists('.proj-change[data-id="CH1"][data-status="Planned"]'), 30), await txt(".proj-changes"));
   await openChanges();
   const panel = (await txt(".proj-changes")) ?? "";
-  check("the impact is listed before any work: task-1 is touched, task-2 (which depends on it) is At risk", /Touches \(re-opened\): task-1/.test(panel) && (await exists('.proj-atrisk[data-task="task-2"][data-state="At risk"]')), panel);
+  check("the impact is listed in words before any work: the catalog is changed, the checkout (which depends on it) is checked again", /Build the catalog/.test((await preview("CH1", " .ci-redo")) ?? "") && /Build the checkout/.test((await preview("CH1", " .ci-check")) ?? "") && noIds(await preview("CH1")), panel);
   check("no agent ran for the analysis, the project is still Completed, completed work is untouched", names().length === before && (await status()) === "Completed" && boardOf("chg").tasks.filter(t => t.state === "Completed").length === 2, await status());
   check("the corrective task is Proposed (not Pending)", boardOf("chg").tasks.some(t => t.state === "Proposed" && /^Fix CH1/.test(t.title)));
   check("nothing is invalidated yet", completionOf("chg", "task-1").status === "Verified" && completionOf("chg", "task-2").status === memBefore.status);
@@ -134,13 +139,12 @@ console.log("-- 1: a bug on a finished project: the impact first (no AI call), t
   console.log("-- 2: a second cycle: a change request that rewrites a requirement (a blueprint revision) and asks for the final review again");
   const revisions = memoryOf("chg").revisions.length, devB2 = count("DEVB"), devA2 = count("DEVA");
   await pick(".proj-req-kind", "Change");
-  await type(".proj-chg-hints", "R2");
   await pick(".proj-chg-req", "R2");
   await type(".proj-chg-reqtext", "Users pay at checkout with a card or a voucher");
   await click(".proj-chg-final");
   await type(".proj-req-text", "Vouchers must work at the checkout");
   await click(".proj-req-send");
-  check("CH2 is analysed (ids are never reused): the checkout task is touched", await waitFor(async () => await exists('.proj-change[data-id="CH2"][data-status="Planned"]'), 30) && /CH2[\s\S]*task-2/.test((await txt(".proj-changes")) ?? ""), await txt(".proj-changes"));
+  check("CH2 is analysed (ids are never reused): the checkout is changed", await waitFor(async () => await exists('.proj-change[data-id="CH2"][data-status="Planned"]'), 30) && /Build the checkout/.test((await preview("CH2", " .ci-redo")) ?? ""), await txt(".proj-changes"));
   check("the blueprint is not changed before the approval", memoryOf("chg").revisions.length === revisions);
   await click('.proj-change[data-id="CH2"] .proj-change-approve');
   check("approved: the requirement is a new blueprint revision by the person", await waitFor(async () => memoryOf("chg").revisions.length === revisions + 1, 60) && memoryOf("chg").revisions.at(-1).author === "user" && /voucher/.test(JSON.stringify(memoryOf("chg").revisions.at(-1))), JSON.stringify(memoryOf("chg").revisions.at(-1)).slice(0, 200));
@@ -151,23 +155,28 @@ console.log("-- 1: a bug on a finished project: the impact first (no AI call), t
 
   console.log("-- 3: an impact that cannot be determined reliably asks the person (nothing is guessed)");
   const tasksNow = boardOf("chg").tasks.length, callsNow = names().length;
-  await report2("Bug", "the whole page feels slow and ugly", "");
-  check("the report needs the person: nothing was made, no agent ran", await waitFor(async () => await exists('.proj-change[data-id="CH3"][data-status="NeedsPerson"]'), 30) && boardOf("chg").tasks.length === tasksNow && names().length === callsNow, await txt(".proj-changes"));
+  await report2("Bug", "the whole thing feels slow and ugly");
+  check("the report needs the person: one analysis was asked, nothing was made", await waitFor(async () => await exists('.proj-change[data-id="CH3"][data-status="NeedsPerson"]'), 60) && boardOf("chg").tasks.length === tasksNow && names().length === callsNow + 1 && analyses() === 1, `${names().length - callsNow} ${await txt(".proj-changes")}`);
+  await openChanges();
+  await click('.proj-change[data-id="CH3"] .proj-change-redo');
+  await click('.proj-change[data-id="CH3"] .fp-option[data-id="R1"] input');
+  await click('.proj-change[data-id="CH3"] .proj-change-analyse');
+  check("analysed again with a feature chosen by name: now it has a plan to confirm, and no second analysis was paid for", await waitFor(async () => await exists('.proj-change[data-id="CH3"][data-status="Planned"]'), 30) && /Users browse the catalog/.test((await preview("CH3", " .ci-features")) ?? "") && analyses() === 1, await txt('.proj-change[data-id="CH3"]'));
   await click('.proj-change[data-id="CH3"] .proj-change-dismiss');
-  check("dismissing it changes nothing", await waitFor(async () => await exists('.proj-change[data-id="CH3"][data-status="Dismissed"]'), 20) && boardOf("chg").tasks.length === tasksNow && (await status()) === "Completed");
-  const unknownHint = await (async () => { await pick(".proj-req-kind", "Bug"); await type(".proj-chg-hints", "task-99"); await type(".proj-req-text", "broken"); await click(".proj-req-send"); return await waitFor(async () => await exists('.proj-change[data-id="CH4"][data-status="NeedsPerson"]'), 30); })();
-  check("a hint that names something that does not exist is not guessed around", unknownHint && /does not exist/.test((await txt('.proj-change[data-id="CH4"]')) ?? ""));
+  check("dismissing it changes nothing", await waitFor(async () => await exists('.proj-change[data-id="CH3"][data-status="Dismissed"]'), 20) && boardOf("chg").tasks.length === tasksNow && (await status()) === "Completed", await status());
 }
 
-console.log("-- 4: Autonomous: a reliable impact is approved by the app and the project goes on to Completed by itself");
+console.log("-- 4: Autonomous: a person's request still waits for the confirmation; after it the project goes on to Completed by itself");
 {
   await setup("chgauto", twoTasks, "Autonomous");
   await click(".proj-start");
   check("the project completes by itself", await waitFor(async () => (await status()) === "Completed", 240), await status());
   const devA = count("DEVA"), before = names().length;
   await report2("Bug", "The catalog page shows no prices", "task-1");
-  check("approved automatically, run, and Completed again with no click", await waitFor(async () => count("DEVA") === devA + 1, 120) && await waitFor(async () => (await status()) === "Completed" && boardOf("chgauto").project.changes[0]?.status === "Verified", 180), await status());
-  check("the plan of the change says it was approved automatically", boardOf("chgauto").project.changes[0].approvedBy === "automatically (Autonomous mode)");
+  await openChanges();
+  check("the impact is shown and nothing runs before the confirmation", await waitFor(async () => await exists('.proj-change[data-id="CH1"][data-status="Planned"]'), 30) && names().length === before, await txt(".proj-changes"));
+  await click(".proj-change-approve");
+  check("one click: run and Completed again", await waitFor(async () => count("DEVA") === devA + 1, 120) && await waitFor(async () => (await status()) === "Completed" && boardOf("chgauto").project.changes[0]?.status === "Verified", 180), await status());
   check("only the corrective task and its review ran", names().length === before + 2 && count("DEVB") === 1, `${names().length - before}`);
 }
 
@@ -186,7 +195,7 @@ console.log("-- 5: the same report twice: refused from now on; a duplicate store
   const text = "The catalog page shows no prices";
   await report2("Bug", text, "R1");
   await waitFor(async () => await exists('.proj-change[data-id="CH1"][data-status="Planned"]'), 30);
-  await report2("Bug", "the catalog page shows  NO prices", "R1");
+  await report2("Bug", "the catalog page shows  NO prices");
   check("an identical report is refused as it is sent: no second change, no second task", /identical to CH1/.test((await txt(".proj-steer-notice")) ?? "") && boardOf("chgdup").project.changes.length === 1 && boardOf("chgdup").tasks.length === 3, await txt(".proj-steer-notice"));
   await openChanges();
   await click('.proj-change[data-id="CH1"] .proj-change-approve');
@@ -205,7 +214,8 @@ console.log("-- 5: the same report twice: refused from now on; a duplicate store
   const calledBefore = names().length;
   check("the panel says which request CH2 duplicates", /Identical to CH1 \(task-3 Blocked\)/.test((await txt('.proj-change[data-id="CH2"] .proj-change-duplicate')) ?? ""), await txt(".proj-changes"));
   await click('.proj-change[data-id="CH2"] .proj-change-cancel');
-  check("cancelling first shows what will happen and changes nothing", /task-4 has not started/.test((await txt('.proj-change[data-id="CH2"] .proj-change-preview')) ?? "") && boardOf("chgdup").tasks.length === 4);
+  const cancelling = (await txt('.proj-change[data-id="CH2"] .proj-change-preview')) ?? "";
+  check("cancelling first shows, by name, what will happen and changes nothing", /has not started/.test(cancelling) && !/\btask-\d+\b/.test(cancelling) && boardOf("chgdup").tasks.length === 4, cancelling);
   await click('.proj-change[data-id="CH2"] .proj-change-cancel-confirm');
   check("CH2 is cancelled", await waitFor(async () => await exists('.proj-change[data-id="CH2"][data-status="Cancelled"]'), 20), await txt(".proj-changes"));
   const after = boardOf("chgdup");
@@ -213,6 +223,42 @@ console.log("-- 5: the same report twice: refused from now on; a duplicate store
   check("CH1 and its task stay, without CH2's instruction", after.project.changes[0].status === "Fixing" && after.tasks.find(t => t.id === "task-3").state === "Blocked" && (after.tasks.find(t => t.id === "task-3").personFeedback ?? []).length === 0, J(after.tasks.find(t => t.id === "task-3").personFeedback));
   check("nothing was run or resumed by the cancellation", names().length === calledBefore && (await status()) === "Stopped" && (await disabled(".proj-stop")) === true, await status());
   check("no duplicate is left", !(await exists(".proj-change-duplicate")));
+}
+
+console.log("-- 6: only a description: the feature is suggested and found from the words, or by one analysis; the choice can be corrected; no id is typed or read");
+{
+  await setup("chgplain", twoTasks, "Supervised");
+  await click(".proj-start");
+  await waitFor(async () => (await disabled(".proj-approve-plan")) === false, 90);
+  await click(".proj-approve-plan");
+  await waitIdle("the project is built");
+  const calledBefore = names().length;
+  await pick(".proj-req-kind", "Change");
+  const text = "Paying at checkout fails";
+  await type(".proj-req-text", text);
+  check("the description takes 12,000 characters and counts them live", (await ev(`document.querySelector('.proj-req-text').maxLength`)) === 12000 && (await txt(".proj-chg-count")) === `${text.length} / 12,000 characters`, await txt(".proj-chg-count"));
+  check("the affected feature is suggested by name while typing", /Users pay at checkout/.test((await txt('.proj-steer .fp-suggestion[data-id="R2"]')) ?? ""), await txt(".proj-steer .fp"));
+  await type(".proj-steer .fp-search", "brows");
+  check("the list is searched by name", (await ev(`[...document.querySelectorAll('.proj-steer .fp-option')].map(o=>o.dataset.id).join()`)) === "R1", await txt(".proj-steer .fp-list"));
+  check("no internal id is shown in the request form", noIds(await txt(".proj-steer .fp")), await txt(".proj-steer .fp"));
+  await click(".proj-req-send");
+  await openChanges();
+  check("found from the words, without an agent, and shown before anything runs", await waitFor(async () => await exists('.proj-change[data-id="CH1"][data-status="Planned"]'), 30) && /words of your description/.test((await preview("CH1", " .ci-how")) ?? "") && /Users pay at checkout/.test((await preview("CH1", " .ci-features")) ?? "") && names().length === calledBefore && noIds(await preview("CH1")), await txt(".proj-changes"));
+  await click('.proj-change[data-id="CH1"] .proj-change-dismiss');
+
+  fs.writeFileSync(E.STUBIMPACTFILE, J({ features: ["R1"], newWork: false, reason: "The shop window is the product list.", criteria: ["Every product is shown with its picture"] }));
+  await pick(".proj-req-kind", "Change");
+  await type(".proj-req-text", "The window of the shop looks empty");
+  await click(".proj-req-send");
+  check("words that name nothing: ONE focused analysis, and its answer is shown with its reason and criteria", await waitFor(async () => await exists('.proj-change[data-id="CH2"][data-status="Planned"]'), 60) && analyses() === 1 && /shop window is the product list/.test((await preview("CH2", " .ci-how")) ?? "") && /Users browse the catalog/.test((await preview("CH2", " .ci-features")) ?? "") && /with its picture/.test((await preview("CH2", " .ci-tasks")) ?? ""), `${analyses()} ${await txt(".proj-changes")}`);
+  await click('.proj-change[data-id="CH2"] .proj-change-redo');
+  await click('.proj-change[data-id="CH2"] .fp-option[data-id="R1"] input');
+  await click('.proj-change[data-id="CH2"] .fp-option[data-id="R2"] input');
+  await click('.proj-change[data-id="CH2"] .proj-change-analyse');
+  check("the person corrects what it concerns: the preview and the plan are made again", await waitFor(async () => /Users pay at checkout/.test((await preview("CH2", " .ci-features")) ?? "") && /You chose/.test((await preview("CH2", " .ci-how")) ?? ""), 30) && boardOf("chgplain").tasks.filter(t => t.state === "Proposed").length === 1, await txt('.proj-change[data-id="CH2"]'));
+  const devB = count("DEVB");
+  await click('.proj-change[data-id="CH2"] .proj-change-approve');
+  check("confirmed with one click: the work runs and is verified", await waitFor(async () => count("DEVB") === devB + 1 || boardOf("chgplain").project.changes[1].status === "Verified", 180) && await waitFor(async () => boardOf("chgplain").project.changes[1].status === "Verified", 180), await status());
 }
 
 ws.close();

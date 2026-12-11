@@ -567,8 +567,172 @@ Console.WriteLine("11. re-checks run tests, not agents; an iteration closes when
     }
 }
 
+Console.WriteLine("12. features by name: the picker and the suggestions (no ids to remember, no AI)");
+{
+    var (b, m, _) = Finished();
+    var options = FeatureCatalog.Of(b, m);
+    var features = options.Where(o => o.Kind == FeatureKind.Feature).ToList();
+    Check(features.Select(o => o.Name).SequenceEqual(["Users browse the catalog", "Users add to the cart", "Users pay at checkout", "Docs exist"]) && features.Select(o => o.Id).SequenceEqual(["R1", "R2", "R3", "R4"]), "every requirement is offered by a readable name: " + string.Join("|", features.Select(o => o.Name)));
+    Check(options.Where(o => o.Kind == FeatureKind.Work).Select(o => o.Name).Contains("Cart") && options.All(o => !System.Text.RegularExpressions.Regex.IsMatch(o.Name, @"\b(?:R|C|CH)\d+\b|task-\d+")), "finished work is offered by its title, and no name shows an internal id");
+    var hit = FeatureCatalog.Suggest(b, m, "The shopping cart forgets what I added to it");
+    Check(hit.Count > 0 && hit[0].Option.Id == "R2" && hit[0].Strong, "the description suggests the cart feature: " + string.Join(",", hit.Select(x => x.Option.Id + "/" + x.Strong)));
+    Check(FeatureCatalog.Suggest(b, m, "please make it better").Count == 0 && FeatureCatalog.Suggest(b, m, "το καλάθι ξεχνάει τα προϊόντα").Count == 0, "words that say nothing, or another language, suggest nothing");
+    Check(FeatureCatalog.Of(new TaskBoard("wf", Fresh("empty")), null).Count == 0, "a project without anything offers nothing");
+}
+
+Console.WriteLine("13. what a request concerns: the person's choice, then plain words, then one focused AI question");
+{
+    var (b, m, _) = Finished();
+    var asked = new List<string>();
+    Func<string, IReadOnlySet<string>, Task<(ImpactAnswer? Answer, string? Error)>> ai = (prompt, ids) => { asked.Add(prompt); return Task.FromResult<(ImpactAnswer?, string?)>((new ImpactAnswer(["R2"], false, "it is about the basket", ["The basket keeps its items after a reload"]), null)); };
+    var picked = await ChangeResolver.ResolveAsync(b, m, "anything", ["R3"], null, false, ai);
+    Check(picked.Analysis.FoundBy == "you" && picked.Ids.SequenceEqual(["R3"]) && asked.Count == 0, "what the person chose is used as it is");
+    var words = await ChangeResolver.ResolveAsync(b, m, "The shopping cart forgets what I added", [], null, false, ai);
+    Check(words.Analysis.FoundBy == "words" && words.Ids.Contains("R2") && asked.Count == 0, "plain words are enough: no AI call");
+    var exact = await ChangeResolver.ResolveAsync(b, m, "crash in src/catalog.cs", [], null, false, ai);
+    Check(exact.Analysis.FoundBy == "text" && asked.Count == 0, "a file or id the text names is enough");
+    var greek = await ChangeResolver.ResolveAsync(b, m, "το καλάθι ξεχνάει τα προϊόντα", [], null, false, ai);
+    Check(greek.Analysis.FoundBy == "ai" && greek.Ids.SequenceEqual(["R2"]) && greek.Analysis.Criteria.Count == 1 && asked.Count == 1, "otherwise one AI question");
+    Check(asked[0].Contains("το καλάθι") && asked[0].Contains("R2") && asked[0].Contains("Users add to the cart") && !asked[0].Contains("src/cart.cs") && asked[0].Length < 2000, "with minimal context: the description and the names, no files, no code: " + asked[0].Length);
+    var noAi = await ChangeResolver.ResolveAsync(b, m, "το καλάθι ξεχνάει τα προϊόντα", [], null, false, null);
+    var failed = await ChangeResolver.ResolveAsync(b, m, "το καλάθι ξεχνάει", [], null, false, (_, _) => Task.FromResult<(ImpactAnswer?, string?)>((null, "the budget is used up")));
+    Check(noAi.Analysis.FoundBy == "none" && noAi.Ids.Count == 0 && failed.Analysis.FoundBy == "none" && failed.Notice!.Contains("budget"), "without AI nothing is guessed, and a refused question is said");
+    var fresh = await ChangeResolver.ResolveAsync(b, m, "a wish list", [], null, true, ai);
+    Check(fresh.Analysis is { FoundBy: "new", NewWork: true } && asked.Count == 1, "'this is something new' needs no analysis");
+    var ids = new HashSet<string> { "R1", "R2" };
+    var ok = Contracts.ParseImpact("{\"features\":[\"R2\"],\"newWork\":false,\"reason\":\"cart\",\"criteria\":[\"Items stay\"]}", ids);
+    var bad = Contracts.ParseImpact("{\"features\":[\"R9\"],\"newWork\":false,\"reason\":\"x\",\"criteria\":[]}", ids);
+    Check(ok.Value is { Features.Count: 1, Criteria.Count: 1 } && bad.Value is null && bad.Error!.Contains("R9"), "the AI's answer is a contract: only ids it was given: " + bad.Error);
+}
+
+Console.WriteLine("14. preview, one confirmation, and nothing changes before it");
+{
+    static ChangeAnalysis By(string how, bool newWork = false) => new() { FoundBy = how, NewWork = newWork };
+    Change Send(TaskBoard b, ProjectMemory m, TestEvidence? e, string text, string? hints, ChangeAnalysis analysis, ChangeKind kind = ChangeKind.Change)
+    {
+        var (q, error) = b.QueueChange(kind == ChangeKind.Bug ? InterventionKind.Bug : InterventionKind.Change, text, hints, null, null, false, null, analysis);
+        if (error is not null) throw new InvalidOperationException(error);
+        InterventionApplier.Apply(b, m, e);
+        return b.Project.Changes[^1];
+    }
+    bool NoIds(ChangePreview p) => !System.Text.RegularExpressions.Regex.IsMatch(string.Join("\n", p.Features.Concat(p.Parts).Concat(p.Redo).Concat(p.Check).Concat(p.Told).Concat(p.Tasks.SelectMany(t => t.Criteria.Append(t.Title))).Append(p.HowFound)), @"\b(?:R|C|CH|AC|E)\d+\b|task-\d+");
+    {
+        var (b, m, _) = Finished();
+        b.Project.Approval = ApprovalMode.Autonomous;
+        b.Get("task-4")!.State = TaskState.Pending;
+        var revision = m.Revisions.Count;
+        var c = Send(b, m, null, "The cart should remember its items after a reload", "R2, R4", By("words"));
+        Check(c.Status == ChangeStatus.Planned && b.Get(c.Corrective[0])!.State == TaskState.Proposed, "even in Autonomous mode the person's request waits for the preview: " + c.Status);
+        Check(m.CompletionOf(b.Get("task-2")!)!.Status == MemoryStatus.Verified && b.Get("task-4")!.PersonFeedback.Count == 0 && m.Revisions.Count == revision && b.Project.Status == ProjectStatus.Completed, "before the confirmation nothing changed: memory, unfinished tasks, blueprint, project");
+        var p = ChangePreview.Of(b, m, c);
+        Check(p.Redo.SequenceEqual(["Cart"]) && p.Check.SequenceEqual(["Checkout"]) && p.Told.SequenceEqual(["Docs"]) && p.Features.Contains("Users add to the cart") && p.MemoryNotes == 1 && p.Untouched == 1 && p.Tasks.Count == 1, "the preview says what is redone, checked, told and left alone");
+        Check(NoIds(p) && p.Tasks[0].Criteria.Count >= 2 && p.Tasks[0].Criteria[0].Contains("remember its items") && p.Tasks[0].Criteria.Any(x => x.Contains("Cart") && x.Contains("still")), "in words, with measurable criteria: " + string.Join(" | ", p.Tasks[0].Criteria));
+        Check(ChangePreview.Readable(b, m, "task-2 depends on R1; task-99 stays; CH1 is Planned") == "\"Cart\" depends on \"Users browse the catalog\"; task-99 stays; CH1 is Planned", "stored notes are read with names: " + ChangePreview.Readable(b, m, "task-2 depends on R1; task-99 stays; CH1 is Planned"));
+        Check(ChangeFlow.Approve(b, m, null, c.Id, "you") is null && c.Status == ChangeStatus.Fixing && b.Get("task-4")!.PersonFeedback.Count == 1 && m.CompletionOf(b.Get("task-2")!)!.Status == MemoryStatus.Outdated, "one confirmation starts it");
+        var back = TaskBoard.Parse(b.ToJson(), "wf", b.Workspace);
+        Check(back.ToJson() == b.ToJson() && back.Project.Changes[0].Analysis is { FoundBy: "words" }, "it survives a restart");
+    }
+    {
+        var (b, m, _) = Finished();
+        b.Get("task-4")!.State = TaskState.Pending;
+        var c = Send(b, m, null, "Docs need a licence note", "R4", By("you"));
+        Check(c is { Status: ChangeStatus.Planned, Corrective.Count: 0 } && b.Get("task-4")!.PersonFeedback.Count == 0, "only unfinished work: still previewed first");
+        Check(ChangeFlow.Approve(b, m, null, c.Id, "you") is null && c.Status == ChangeStatus.Feedback && b.Get("task-4")!.PersonFeedback.Count == 1, "confirmed: that task is told");
+        Check(ChangeFlow.Dismiss(b, c.Id) is not null, "and is not dismissed afterwards");
+    }
+    {
+        var (b, m, _) = Finished();
+        var c = Send(b, m, null, "Add a wish list", null, By("new", true));
+        Check(c is { Status: ChangeStatus.Planned, Direct.Count: 0, Corrective.Count: 1 } && b.Get(c.Corrective[0])!.AcceptanceCriteria[0].Contains("wish list"), "something new becomes an implementation task: " + c.Note);
+        ChangeFlow.Approve(b, m, null, c.Id, "you");
+        var t = b.Get(c.Corrective[0])!; (t.State, t.ReviewApproved) = (TaskState.Completed, true); b.Project.Status = ProjectStatus.Running;
+        ChangeFlow.Establish(b);
+        Check(ChangeFlow.Blockers(b) is null && ChangeFlow.Finish(b, m) is null && c.Status == ChangeStatus.Verified, "and is verified like any change");
+    }
+    {
+        var (b, m, _) = Finished();
+        var c = Send(b, m, null, "το πράγμα δεν πάει καλά", null, By("none"));
+        Check(c.Status == ChangeStatus.NeedsPerson && c.Corrective.Count == 0 && c.Note!.Contains("list") && !System.Text.RegularExpressions.Regex.IsMatch(c.Note, @"\b[RC]\d+\b|task-\d+"), "nothing found: the person is asked to choose from the list, never for an id: " + c.Note);
+        Check(ChangeFlow.Redo(b, m, null, c.Id, ["R2"], By("you")) is null && c is { Status: ChangeStatus.Planned } && c.Direct.SequenceEqual(["task-2"]) && c.Id == "CH1", "analysed again with the chosen feature");
+        var first = c.Corrective[0];
+        Check(ChangeFlow.Redo(b, m, null, c.Id, ["R3"], By("you")) is null && b.Get(first) is null && c.Direct.SequenceEqual(["task-3"]) && c.Corrective.Count == 1 && b.Tasks.Count(t => t.State == TaskState.Proposed) == 1, "a waiting preview can be analysed again: the old proposal is replaced");
+        ChangeFlow.Approve(b, m, null, c.Id, "you");
+        Check(ChangeFlow.Redo(b, m, null, c.Id, ["R2"], By("you")) is not null && c.Direct.SequenceEqual(["task-3"]), "work that was confirmed is not analysed again (cancel it first)");
+    }
+    {   // a request stored by the earlier version: unresolved, with its old hints
+        var (b, m, _) = Finished();
+        var (old, _) = ChangeFlow.Analyse(b, m, null, Report("broken", "task-99"));
+        Check(old!.Status == ChangeStatus.NeedsPerson && ChangeFlow.Redo(b, m, null, old.Id, ["R2"], By("you")) is null && old.Status == ChangeStatus.Planned && old.Hints.SequenceEqual(["R2"]), "an old unresolved request is analysed again, its stale hints replaced: " + old.Note);
+    }
+    {
+        var (b, m, _) = Finished();
+        var long12 = string.Join("\n", Enumerable.Range(1, 30).Select(i => $"- point {i}: the cart shows rule {i} " + new string('x', 330)));
+        long12 += "\n" + new string('y', 11999 - long12.Length);
+        Check(long12.Length == 12000 && b.QueueChange(InterventionKind.Change, long12 + "z", "R2", null, null, false, null, By("you")).Error!.Contains("12000"), "up to 12000 characters, not one more");
+        b.Get("task-4")!.State = TaskState.Pending;
+        var c = Send(b, m, null, long12, "R2, R4", By("you"));
+        var tasks = c.Corrective.Select(id => b.Get(id)!).ToList();
+        Check(c.Status == ChangeStatus.Planned && tasks.Count == 3 && tasks.All(t => t.Description.Contains(long12) && t.AcceptanceCriteria.Count <= TaskBoard.MaxCriteria && t.AcceptanceCriteria.All(x => x.Length <= TaskBoard.MaxCriterion)), $"a long list becomes a chain of tasks that each hold the whole request: {c.Status} {tasks.Count} {c.Note}");
+        Check(tasks.Count == 3 && tasks[1].Dependencies.SequenceEqual([tasks[0].Id]) && tasks[2].Dependencies.SequenceEqual([tasks[1].Id]) && tasks[0].Tests.Count == 0 && tasks[2].Tests.Count == 2
+              && Enumerable.Range(1, 30).All(i => tasks.Any(t => t.AcceptanceCriteria.Any(x => x.Contains($"point {i}:")))), "every point is a criterion of one task; the last one carries the earlier tests");
+        ChangeFlow.Approve(b, m, null, c.Id, "you");
+        var back = TaskBoard.Parse(b.ToJson(), "wf", b.Workspace);
+        Check(back.Get("task-4")!.PersonFeedback.Single().EndsWith(long12[^50..]) && back.ToJson() == b.ToJson(), "stored and given to unfinished work whole");
+        var t0 = b.Get(c.Corrective[0])!;
+        var prompt = TaskPrompts.Implement("requirements", t0, b, contract: true, context: new PromptContext(m, ContextBudget.For(ExecutionProfile.Balanced)));
+        Check(prompt.Contains(long12), "its prompt fits: the person's own long request does not use up the context budget");
+        var ids4 = new HashSet<string> { "agent-1" };
+        Check(b.Update(t0.Id, new TaskInput(t0.Title, t0.Description, TaskPriority.High, t0.AcceptanceCriteria, t0.Dependencies, "agent-1", t0.State), ids4) is null, "such a task can still be edited");
+        Check(b.Add(new TaskInput("by hand", new string('d', 5001), TaskPriority.Medium, ["x"], [], null, TaskState.Pending), ids4, out _) is not null, "a task written by hand keeps its 5000 limit");
+    }
+    {   // broad feature chosen: nothing is invalidated in advance, the holders are checked from what really changes
+        var folder = Fresh("shop2");
+        var b = new TaskBoard("wf", folder);
+        b.Project.DeveloperIds = ["agent-1"];
+        for (var i = 1; i <= 8; i++)
+        {
+            b.Add(new TaskInput("Part " + i, "d", TaskPriority.Medium, ["works"], [], "agent-1", TaskState.Pending), new HashSet<string> { "agent-1" }, out var t);
+            (t!.State, t.ReviewApproved, t.CompletedAt, t.Requirements, t.Files) = (TaskState.Completed, true, DateTime.UtcNow, ["R1"], [$"app/part{i}.php"]);
+        }
+        (b.Project.Status, b.Project.Phase) = (ProjectStatus.Completed, ProjectPhase.Done);
+        var m = new ProjectMemory("wf", folder); m.SyncRequirements("- Everything looks consistent", "user"); m.Observe(b);
+        var c = Send(b, m, null, "Use the new colours everywhere", "R1", By("you"));
+        Check(c is { Status: ChangeStatus.Planned, Direct.Count: 0, AtRisk.Count: 8, Corrective.Count: 1, Entries.Count: 0 }, $"{c.Status} {c.Direct.Count} {c.AtRisk.Count} {c.Note}");
+        var p = ChangePreview.Of(b, m, c);
+        Check(p.Check.Count == 8 && p.Redo.Count == 0 && p.MemoryNotes == 0 && NoIds(p), "the preview says they are checked afterwards");
+        Check(ChangeFlow.Dismiss(b, c.Id) is null && b.Tasks.Count == 8, "dismissed: nothing is left of it");
+    }
+}
+
+Console.WriteLine("15. the focused AI question: one read-only run, a checked answer");
+{
+    var (b, m, folder) = Finished();
+    var seen = new List<string>();
+    var fake = new FakeAnalyst(seen, "{\"features\":[\"R2\"],\"newWork\":false,\"reason\":\"basket\",\"criteria\":[\"Items stay\"]}");
+    b.SetReviewer("agent-2", new HashSet<string> { "agent-1", "agent-2" });
+    var director = new ProjectDirector(b, new Dictionary<string, Agent> { ["agent-2"] = fake }, "requirements", folder, "wf", _ => { }) { Schemas = _ => null };
+    var r = await ChangeResolver.ResolveAsync(b, m, "το καλάθι ξεχνάει τα προϊόντα", [], null, false, (p, ids) => director.AnalyseImpactAsync(p, ids, CancellationToken.None));
+    Check(r.Analysis.FoundBy == "ai" && r.Ids.SequenceEqual(["R2"]) && seen.Count == 1 && fake.Role!.StartsWith("Impact Analyst"), "one run of an analyst made from the Reviewer: " + r.Notice);
+    var without = new ProjectDirector(b, new Dictionary<string, Agent>(), "requirements", folder, "wf", _ => { });
+    var (none, why) = await without.AnalyseImpactAsync("x", new HashSet<string>(), CancellationToken.None);
+    Check(none is null && why!.Contains("Reviewer"), "without a team it says so");
+}
+
 bool ThrowsInvalid(Action a) { try { a(); return false; } catch (InvalidDataException) { return true; } }
 
 try { CheckpointStore.DeleteFolder(temp); } catch { }
 Console.WriteLine(failures == 0 ? "\nALL PASSED" : $"\n{failures} FAILED");
 return failures == 0 ? 0 : 1;
+
+sealed class FakeAnalyst(List<string> seen, string answer, string? role = null) : Agent("Reviewer", "reviewer")
+{
+    public string? Role { get; private set; } = role;
+    public override Agent AsAnalyst(string instructions) { Role = instructions; return this; }
+    public override Task<string> RunAsync(string prompt, Action<ToolActivity>? onTool = null, Action<TokenUsage>? onUsage = null, string? workspace = null,
+                                          CodexSession? resume = null, Action<string>? onSession = null, Action<ModelInfo>? onModel = null,
+                                          Action<ActivityEvent>? onActivity = null, CancellationToken ct = default)
+    {
+        seen.Add(prompt);
+        return Task.FromResult(answer);
+    }
+}

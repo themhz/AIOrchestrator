@@ -1,0 +1,36 @@
+@* The impact preview of a planned change: what it concerns, what is changed, what is checked, what stays, and the work with its acceptance criteria. *@
+<div class="ci">
+    <div class="ci-how"><b>How it was found:</b> @Preview.HowFound</div>
+    @List("Features affected", Preview.Features, "ci-features")
+    @List("Parts of the application", Preview.Parts, "ci-parts")
+    @List("Completed work that will be changed", Preview.Redo, "ci-redo")
+    @List("Checked again afterwards, if the change reaches it", Preview.Check, "ci-check")
+    @List("Unfinished work that will take it into account", Preview.Told, "ci-told")
+    @if (Preview.Rewrite is not null) { <div class="ci-rewrite"><b>Requirement:</b> @Preview.Rewrite</div> }
+    <div class="ci-keeps">@Keeps</div>
+    @if (Preview.Tasks.Count > 0)
+    {
+        <details class="ci-tasks" open>
+            <summary>What will be done (@Preview.Tasks.Count task@(Preview.Tasks.Count == 1 ? "" : "s")), and when it counts as done</summary>
+            @foreach (var t in Preview.Tasks)
+            {
+                <div class="ci-task"><b>@t.Title</b><ul>@foreach (var x in t.Criteria) { <li>@x</li> }</ul></div>
+            }
+        </details>
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public ChangePreview Preview { get; set; } = null!;
+
+    private string Keeps => $"{Preview.Untouched} completed work item{(Preview.Untouched == 1 ? " stays" : "s stay")} as {(Preview.Untouched == 1 ? "it is" : "they are")}."
+        + (Preview.MemoryNotes + Preview.TestResults == 0 ? " No project memory or test result is marked out of date."
+            : $" When you confirm: {Preview.MemoryNotes} memory note{(Preview.MemoryNotes == 1 ? "" : "s")} marked out of date and {Preview.TestResults} test result{(Preview.TestResults == 1 ? "" : "s")} to be repeated.");
+
+    private RenderFragment List(string title, IReadOnlyList<string> items, string css) => @<text>
+        @if (items.Count > 0)
+        {
+            <div class="@css"><b>@title:</b> @string.Join(" · ", items)</div>
+        }
+    </text>;
+}

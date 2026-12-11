@@ -174,6 +174,7 @@ public static class ProjectManager
         public IReadOnlyList<string> Tests { get; init; } = [];
         public IReadOnlyList<string> Deliverables { get; init; } = [];
         public string Risk { get; init; } = "";
+        public bool LongDescription { get; init; }                      // made from the person's own request, which is never cut (never set from an agent's answer)
     }
 
     // The mandatory requirements of the blueprint (RequirementText.IsMandatory), in ID order.
@@ -329,7 +330,7 @@ public static class ProjectManager
             if (p.Agent == board.ReviewerAgentId) { Err($"{label}: {p.Agent} is the reviewer and cannot be assigned tasks."); continue; }
             // dependencies are checked below, once every key is known
             var input = TaskBoard.Sanitize(new TaskInput(p.Title, p.Description, priority, p.Criteria, [], p.Agent, TaskState.Pending, complexity));
-            if (TaskBoard.ValidateShape(input) is { } shape) { Err($"{label}: {shape}"); continue; }
+            if (TaskBoard.ValidateShape(input, p.LongDescription ? TaskBoard.MaxLongDescription : TaskBoard.MaxDescription) is { } shape) { Err($"{label}: {shape}"); continue; }
             if (DetailsProblem(p, context) is { } details) { Err($"{label}: {details}"); continue; }
             shaped[p.Key] = (input, p);
         }
@@ -443,7 +444,7 @@ public static class ProjectManager
                 foreach (var p in new[] { next })
                 {
                     var input = shaped[p.Key].Input with { Dependencies = [.. deps[p.Key].Select(d => ids.TryGetValue(d, out var id) ? id : d)] };
-                    if (board.Add(input, agentIds, out var task) is { } addError) return $"'{p.Key}': {addError}";
+                    if (board.Add(input, agentIds, out var task, shaped[p.Key].Task.LongDescription ? TaskBoard.MaxLongDescription : TaskBoard.MaxDescription) is { } addError) return $"'{p.Key}': {addError}";
                     task!.ByProjectManager = true;
                     task.State = initialState;
                     var planned = shaped[p.Key].Task;

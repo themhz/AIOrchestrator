@@ -184,13 +184,16 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   **no AI call**; for anything else, *Ask with AI* is one read-only run of the Reviewer's model with only the stored data that concerns the question, no tools
   and no changes. The chat history (last 200 messages, redacted) is kept with the project and never sent to an agent on its own. A task whose plan or reported commands name an external action (a Git push, a deployment, publishing, a network or system change) does not
   start, or is blocked, until you **authorize that action for that task** (not inherited, not widening any sandbox); the app itself never pushes or deploys.
-- **Bug reports and change requests** (during or after the project, in *Steer the project*; as many cycles as you like, the project is never restarted): the report is
-  **analysed without an AI call** from requirement IDs, components, task ids, files and the task dependencies (an ID or a path of the project is matched exactly; words
-  are never interpreted). The impact is shown **before any work starts**: the completed tasks it touches, the dependents that stay **At risk**, the memory entries and
-  evidence that would become invalid. Nothing is guessed: when nothing reliable is found, or a hint names something that does not exist, the report asks you (add a
-  hint and analyse again, or dismiss it). A focused **corrective task** is made from a template (the touched tasks' requirements, components, files and required tests
-  carried over as the regression), approved by you (Manual, Supervised) or automatically (Autonomous, when the analysis was reliable and no external action is named).
-  Approving a *change request* that rewrites a requirement records a **versioned blueprint revision** (refused if the blueprint moved on since you looked); only the
+- **Bug reports and change requests** (during or after the project, in *Steer the project*; as many cycles as you like, the project is never restarted): you only
+  **describe what you want in your own words** (up to 12,000 characters, with a live counter). No internal id is ever needed: you may pick the features and requirements
+  it concerns **by name** (searchable, several at once; the ones your words point at are suggested while you type), or leave that to the app. It uses, in this order, your
+  choice; what the text names exactly; the words of the features, their components and the work that built them (no AI call); and only when none of these is enough,
+  **one focused AI analysis** that sees your description and the feature names, nothing else (inside the usage budget). *Show what will change* then gives the impact in
+  words **before any work starts**: the features and parts affected, the completed work that will be changed, what is checked again, what becomes out of date, and the
+  implementation tasks with their acceptance criteria. **Nothing runs until you press *Confirm and start*** (in Autonomous mode too); you can first correct what it
+  concerns and analyse again, also for a request that is still waiting for your choice. The corrective tasks carry over the touched tasks' requirements, components,
+  files and required tests as the regression. A request that is already confirmed is not re-analysed: cancel it and send it again. Ids stay under *Technical details*.
+  Confirming a *change request* that rewrites a requirement records a **versioned blueprint revision** (refused if the blueprint moved on since you looked); only the
   touched tasks' memory becomes Outdated and only their evidence invalid. After the fix, what it **really changed** decides the dependents: a file they own, or an
   interface, database, configuration or dependency file, makes them **re-checked** (a tests-only task, at most two rounds); otherwise they are **Cleared**; when the fix
   reports no changed files the dependents stay At risk and you decide. A touched task is **Verified again only after** the corrective task passed the Reviewer and its

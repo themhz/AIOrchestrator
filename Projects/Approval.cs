@@ -41,6 +41,7 @@ public sealed class Intervention
     public string? RequirementId { get; set; }                    // change: the requirement the person rewrites ...
     public string? RequirementText { get; set; }                  // ... and what it should say now
     public bool FinalReview { get; set; }                         // change: the person asks for the final review to be repeated
+    public ChangeAnalysis? Analysis { get; set; }                 // bug / change: how the app found what it concerns (then it is previewed and confirmed first)
     public InterventionStatus Status { get; set; }
     public DateTime RequestedAt { get; set; }
     public DateTime? AppliedAt { get; set; }

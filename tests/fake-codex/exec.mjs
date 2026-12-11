@@ -39,7 +39,11 @@ const approveAt = /^STUBAPPROVEAT (\d+)/m.exec(stdin.split("\n\nRequirements:")[
 // the word FAIL in that file makes it fail like a broken Codex run.
 const pmFile = stdin.split("\n")[0].trim() === "Project Manager" && process.env.STUBPMFILE && fs.existsSync(process.env.STUBPMFILE) ? fs.readFileSync(process.env.STUBPMFILE, "utf8") : null;
 if (pmFile !== null && pmFile.trim() === "FAIL") { console.error("[stub] project manager failed"); process.exit(3); }
+// The Impact Analyst (what a change request concerns, when its words do not say) answers with the content of the file in STUBIMPACTFILE; without one it finds nothing.
+const analyst = stdin.split("\n")[0].trim() === "Impact Analyst";
+const impactFile = process.env.STUBIMPACTFILE;
 if (pmFile !== null) final = pmFile;
+else if (analyst) final = impactFile && fs.existsSync(impactFile) ? fs.readFileSync(impactFile, "utf8") : '{"features":[],"newWork":false,"reason":"nothing in the list matches","criteria":[]}';
 else if (fixed) final = fixed[1];
 else if (approveAt && process.env.STUBFAILFILE) {
   const file = process.env.STUBFAILFILE, key = stdin.split("\n")[0].trim() + "#approve";

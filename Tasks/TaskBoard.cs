@@ -180,6 +180,7 @@ public sealed class TaskBoard
 {
     public const int MaxDevelopers = 20, MaxPlanText = 200_000;   // the Architect's whole plan is kept (prompts get a shorter part of it)
     public const int MaxTasks = 500, MaxTitle = 120, MaxDescription = 5_000, MaxCriteria = 20, MaxCriterion = 500, MaxDependencies = 50;
+    public const int MaxChangeText = 12_000, MaxLongDescription = 16_000;   // a bug report or change request of the person, and the task made from it (never cut)
     public const int MaxResult = 20_000, MaxFeedback = 5_000, MaxNote = 1_000, DefaultReviewRounds = 3, MaxReviewRoundsLimit = 5;
 
     private static readonly Regex TaskIdPattern = new(@"\Atask-[1-9][0-9]{0,5}\z"), AgentIdPattern = new(@"\Aagent-[0-9]{1,6}\z");
@@ -236,12 +237,12 @@ public sealed class TaskBoard
     };
 
     // The rules that need no board: null = acceptable.
-    public static string? ValidateShape(TaskInput i)
+    public static string? ValidateShape(TaskInput i, int maxDescription = MaxDescription)
     {
         if (i.Title.Length == 0) return "Enter a title.";
         if (i.Title.Length > MaxTitle) return $"The title is longer than {MaxTitle} characters.";
         if (i.Title.Any(char.IsControl)) return "The title cannot contain control characters or line breaks.";
-        if (i.Description.Length > MaxDescription) return $"The description is longer than {MaxDescription:N0} characters.";
+        if (i.Description.Length > maxDescription) return $"The description is longer than {maxDescription:N0} characters.";
         if (i.AcceptanceCriteria.Count > MaxCriteria) return $"At most {MaxCriteria} acceptance criteria (one per line).";
         if (i.AcceptanceCriteria.Any(c => c.Length > MaxCriterion)) return $"An acceptance criterion is longer than {MaxCriterion} characters.";
         if (!Enum.IsDefined(i.Priority)) return "Unknown priority.";
@@ -275,9 +276,11 @@ public sealed class TaskBoard
         return null;
     }
 
-    private string? CheckAgainstBoard(string? selfId, TaskInput i, IReadOnlySet<string>? knownAgents)
+    private string? CheckAgainstBoard(string? selfId, TaskInput i, IReadOnlySet<string>? knownAgents, int? maxDescription = null)
     {
-        if (ValidateShape(i) is { } shape) return shape;
+        // (a task made from a long request of the person stays editable)
+        var longest = maxDescription ?? (selfId is not null && Get(selfId) is { Description.Length: > MaxDescription } ? MaxLongDescription : MaxDescription);
+        if (ValidateShape(i, longest) is { } shape) return shape;
         foreach (var dep in i.Dependencies)
             if (Get(dep) is null) return $"{dep} does not exist on this board.";
         if (selfId is not null && FindCycle(selfId, i.Dependencies) is { } cycle) return cycle;
@@ -288,13 +291,13 @@ public sealed class TaskBoard
 
     // ---- changes (each one validates first and changes nothing when it returns an error) -----------------------------
 
-    public string? Add(TaskInput input, IReadOnlySet<string>? knownAgents, out TaskItem? created)
+    public string? Add(TaskInput input, IReadOnlySet<string>? knownAgents, out TaskItem? created, int maxDescription = MaxDescription)
     {
         created = null;
         if (tasks.Count >= MaxTasks) return $"A board holds at most {MaxTasks} tasks.";
         if (input.State == TaskState.Proposed) return ProposedByHand;
         input = Sanitize(input);
-        if (CheckAgainstBoard(null, input, knownAgents) is { } error) return error; // a new task has no dependents yet: no cycle is possible
+        if (CheckAgainstBoard(null, input, knownAgents, maxDescription) is { } error) return error; // a new task has no dependents yet: no cycle is possible
         var now = DateTime.UtcNow;
         created = new TaskItem { Id = "task-" + NextNumber++, CreatedAt = now, UpdatedAt = now };
         Apply(created, input);
@@ -507,7 +510,7 @@ public sealed class TaskBoard
 
     // ---- Phase 5: approval modes, acceptance of tasks (Manual), interventions and authorizations (see Approval.cs) ----
 
-    public const int MaxInterventions = 200, MaxInterventionText = 2000, MaxPersonFeedback = 5, MaxPersonFeedbackText = MaxInterventionText + 100;
+    public const int MaxInterventions = 200, MaxInterventionText = 2000, MaxPersonFeedback = 5, MaxPersonFeedbackText = MaxChangeText + 100;
 
     // The mode can be switched at any time (also while the project runs): every gate reads it when it is reached.
     public string? SetApproval(ApprovalMode mode)
@@ -648,13 +651,14 @@ public sealed class TaskBoard
     public Change? PlannedChange { get { lock (Project.ExtrasGate) return Project.ChangeList.Find(c => c.Status == ChangeStatus.Planned); } }
 
     // A bug report or change request is accepted at any time and analysed at the earliest safe boundary (InterventionApplier), or at once when no agent runs.
-    public (Intervention? Request, string? Error) QueueChange(InterventionKind kind, string text, string? hints, string? requirementId, string? requirementText, bool finalReview, int? basedOn)
+    public (Intervention? Request, string? Error) QueueChange(InterventionKind kind, string text, string? hints, string? requirementId, string? requirementText, bool finalReview, int? basedOn, ChangeAnalysis? analysis = null)
     {
         if (kind is not (InterventionKind.Bug or InterventionKind.Change)) return (null, "Unknown request.");
         if (Project.Phase is not (ProjectPhase.Execution or ProjectPhase.FinalReview or ProjectPhase.Done)) return (null, "Change management starts once the plan is approved: until then, send the plan back with your feedback.");
         var clean = ExecutionStore.Clean(text?.Trim()) ?? "";
         if (clean.Length == 0) return (null, kind == InterventionKind.Bug ? "Describe the problem." : "Describe the change.");
-        if (clean.Length > MaxInterventionText) return (null, $"At most {MaxInterventionText} characters.");
+        if (clean.Length > MaxChangeText) return (null, $"At most {MaxChangeText} characters.");
+        if (analysis is not null && !analysis.Valid()) return (null, "Unknown request.");
         var (parsed, hintError) = ChangeHints.Parse(hints);
         if (hintError is not null) return (null, hintError);
         var changeKind = kind == InterventionKind.Bug ? ChangeKind.Bug : ChangeKind.Change;
@@ -677,7 +681,7 @@ public sealed class TaskBoard
             if (list.Count(i => i.Status == InterventionStatus.Queued) >= 50) return (null, "There are 50 requests waiting: wait for them to be applied.");
             var next = list.Select(i => int.Parse(i.Id.AsSpan(1))).DefaultIfEmpty(0).Max() + 1;
             var request = new Intervention { Id = "I" + next, Kind = kind, Text = clean, Hints = parsed.Count == 0 ? null : string.Join(", ", parsed), RequirementId = reqId, RequirementText = reqText, FinalReview = finalReview,
-                BasedOnRevision = basedOn, Status = InterventionStatus.Queued, RequestedAt = DateTime.UtcNow };
+                Analysis = analysis, BasedOnRevision = basedOn, Status = InterventionStatus.Queued, RequestedAt = DateTime.UtcNow };
             list.Add(request);
             while (list.Count > MaxInterventions && list.FindIndex(i => i.Status != InterventionStatus.Queued) is var old and >= 0) list.RemoveAt(old);
             return (request, null);
@@ -1267,7 +1271,7 @@ public sealed class TaskBoard
             t.AcceptanceCriteria ??= [];
             t.Dependencies ??= [];
             if (t.Title is null || t.AcceptanceCriteria.Any(c => c is null) || t.Dependencies.Any(d => d is null)) throw Bad($"{t.Id} is incomplete.");
-            var shape = ValidateShape(new TaskInput(t.Title, t.Description, t.Priority, t.AcceptanceCriteria, t.Dependencies, t.AssignedAgentId, t.State));
+            var shape = ValidateShape(new TaskInput(t.Title, t.Description, t.Priority, t.AcceptanceCriteria, t.Dependencies, t.AssignedAgentId, t.State), MaxLongDescription);
             if (shape is not null) throw Bad($"{t.Id}: {shape}");
             if (t.Dependencies.Distinct().Count() != t.Dependencies.Count) throw Bad($"{t.Id} lists a dependency twice.");
             (t.BrowserStatuses, t.ExpectedStatuses) = (t.BrowserStatuses ?? [], t.ExpectedStatuses ?? []);
@@ -1306,7 +1310,7 @@ public sealed class TaskBoard
         project.PhaseCosts ??= [];
         project.CancelledTasks ??= [];
         if (project.CancelledTasks.Count > MaxTasks || project.CancelledTasks.Any(x => x?.Task is not { Id: not null, Title: not null } t || x.ChangeId is null || !System.Text.RegularExpressions.Regex.IsMatch(x.ChangeId, @"\ACH[1-9]\d{0,5}\z")
-                || !TaskIdPattern.IsMatch(t.Id) || !ids.Add(t.Id) || int.Parse(t.Id[5..]) >= file.NextNumber || (t.Cost is not null && !t.Cost.Valid) || (t.Description?.Length ?? 0) > MaxDescription + 20 || (t.Result?.Length ?? 0) > MaxResult + 20))
+                || !TaskIdPattern.IsMatch(t.Id) || !ids.Add(t.Id) || int.Parse(t.Id[5..]) >= file.NextNumber || (t.Cost is not null && !t.Cost.Valid) || (t.Description?.Length ?? 0) > MaxLongDescription + 20 || (t.Result?.Length ?? 0) > MaxResult + 20))
             throw Bad("the cancelled tasks are invalid.");
         project.CheckpointExcludes ??= [];
         if (project.ExternalNotice is { } notice && (notice.Length > 2000 || notice.Any(c => char.IsControl(c) && c != '\n'))) throw Bad("the notice about outside changes is invalid.");
@@ -1315,12 +1319,12 @@ public sealed class TaskBoard
         {
             var interventions = project.Interventions; var authorizations = project.Authorizations;
             if (interventions.Count > MaxInterventions + 50 || interventions.Any(i => i is null || i.Id is null || !System.Text.RegularExpressions.Regex.IsMatch(i.Id, @"^I[1-9]\d{0,5}$") || !Enum.IsDefined(i.Kind) || !Enum.IsDefined(i.Status)
-                    || (i.Text?.Length ?? 0) > MaxInterventionText + 20 || (i.Result?.Length ?? 0) > MaxNote + 20 || (i.Target?.Length ?? 0) > 100 || (i.Op?.Length ?? 0) > 20) || interventions.Select(i => i.Id).Distinct().Count() != interventions.Count)
+                    || (i.Text?.Length ?? 0) > (i.Kind is InterventionKind.Bug or InterventionKind.Change ? MaxChangeText : MaxInterventionText) + 20 || (i.Result?.Length ?? 0) > MaxNote + 20 || (i.Target?.Length ?? 0) > 100 || (i.Op?.Length ?? 0) > 20) || interventions.Select(i => i.Id).Distinct().Count() != interventions.Count)
                 throw Bad("the interventions are invalid.");
             if (authorizations.Count > 500 || authorizations.Any(a => a is null || a.Id is null || !System.Text.RegularExpressions.Regex.IsMatch(a.Id, @"^X[1-9]\d{0,5}$") || !Enum.IsDefined(a.Action) || a.TaskId is null || !System.Text.RegularExpressions.Regex.IsMatch(a.TaskId, @"^task-[1-9]\d{0,5}$") || (a.Evidence?.Length ?? 0) > 200))
                 throw Bad("the authorizations are invalid.");
             project.Interventions = [.. interventions.Select(i => { i.Text ??= ""; return i; })];
-            if (interventions.Any(i => (i.Hints?.Length ?? 0) > ChangeHints.MaxLength + 20 || (i.RequirementId?.Length ?? 0) > 10 || (i.RequirementText?.Length ?? 0) > MaxInterventionText + 20)) throw Bad("the interventions are invalid.");
+            if (interventions.Any(i => (i.Hints?.Length ?? 0) > ChangeHints.MaxLength + 20 || (i.RequirementId?.Length ?? 0) > 10 || (i.RequirementText?.Length ?? 0) > MaxInterventionText + 20 || i.Analysis is { } a && !a.Valid())) throw Bad("the interventions are invalid.");
             var changes = project.Changes;
             if (changes.Count > ChangeFlow.MaxChanges + 20 || changes.Any(c => !ChangeFlow.Valid(c)) || changes.Select(c => c.Id).Distinct().Count() != changes.Count) throw Bad("the bug reports and change requests are invalid.");
         }

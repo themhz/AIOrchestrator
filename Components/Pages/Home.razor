@@ -2396,21 +2396,9 @@
                             {
                                 <select class="proj-req-target" value="@projReqTarget" @onchange="SetReqTarget">
                                     <option value="">Requirement…</option>
-                                    @foreach (var r in (projMemory?.Blueprint ?? []).Where(i => i.Kind == BlueprintKind.Requirement)) { <option value="@r.Id">@r.Id @MemoryExcerpt(r.Text)</option> }
+                                    @foreach (var r in (projMemory?.Blueprint ?? []).Where(i => i.Kind == BlueprintKind.Requirement)) { <option value="@r.Id">@MemoryExcerpt(r.Text)</option> }
                                 </select>
                             }
-                        }
-                        @if (projReqKind is "Bug" or "Change")
-                        {
-                            <input class="proj-chg-hints" placeholder="What it concerns (optional): R2, C1 or a component name, task-3, src/cart.cs" @bind="projChgHints" @bind:event="oninput" />
-                        }
-                        @if (projReqKind == "Change")
-                        {
-                            <select class="proj-chg-req" value="@projChgReqId" @onchange="SetChgReq" title="Optional: rewrite a requirement. It becomes a new blueprint revision when you approve the plan.">
-                                <option value="">Rewrite a requirement… (optional)</option>
-                                @foreach (var r in (projMemory?.Blueprint ?? []).Where(i => i.Kind == BlueprintKind.Requirement)) { <option value="@r.Id">@r.Id @MemoryExcerpt(r.Text)</option> }
-                            </select>
-                            <label class="proj-chg-final-label"><input type="checkbox" class="proj-chg-final" checked="@projChgFinal" @onchange="SetChgFinal" /> repeat the final review</label>
                         }
                         @if (projReqKind == "Memory")
                         {
@@ -2426,15 +2414,35 @@
                             }
                         }
                     </div>
+                    @if (!(projReqKind == "Priority" || projReqKind == "Requirement" && projReqOp == "withdraw" || projReqKind == "Memory" && projReqOp == "outdate"))
+                    {
+                        var isChange = projReqKind is "Bug" or "Change";
+                        <textarea class="proj-req-text" rows="@(isChange ? 5 : 2)" maxlength="@(isChange ? TaskBoard.MaxChangeText : TaskBoard.MaxInterventionText)" placeholder="@(projReqKind == "Architecture" ? "What should change in the architecture? The Architect plans it against the approved one and you approve the result; completed work stays." : projReqKind == "Bug" ? "What goes wrong? Describe it in your own words: what you did, what happened and what you expected." : projReqKind == "Change" ? "What should be different? Describe it in your own words." : "What do you want?")" @bind="projReqText" @bind:event="oninput"></textarea>
+                        @if (isChange)
+                        {
+                            <div class="proj-chg-count">@projReqText.Length.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) / @TaskBoard.MaxChangeText.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) characters</div>
+                        }
+                    }
+                    @if (projReqKind is "Bug" or "Change")
+                    {
+                        <FeaturePicker Options="ChangeOptions()" Suggested="SuggestedFor(projReqText)" @bind-Selected="projChgPicks" />
+                        <div class="task-pm-row proj-req-row">
+                            <label class="proj-chg-new-label"><input type="checkbox" class="proj-chg-new" @bind="projChgNew" /> This is something new (not a change of an existing feature)</label>
+                            @if (projReqKind == "Change")
+                            {
+                                <select class="proj-chg-req" value="@projChgReqId" @onchange="SetChgReq" title="Optional: rewrite a requirement. It becomes a new blueprint revision when you confirm.">
+                                    <option value="">Rewrite a requirement… (optional)</option>
+                                    @foreach (var r in (projMemory?.Blueprint ?? []).Where(i => i.Kind == BlueprintKind.Requirement)) { <option value="@r.Id">@MemoryExcerpt(r.Text)</option> }
+                                </select>
+                                <label class="proj-chg-final-label"><input type="checkbox" class="proj-chg-final" checked="@projChgFinal" @onchange="SetChgFinal" /> repeat the final review</label>
+                            }
+                        </div>
+                    }
                     @if (projReqKind == "Change" && projChgReqId.Length > 0)
                     {
                         <textarea class="proj-chg-reqtext" rows="2" placeholder="What the requirement should say now" @bind="projChgReqText" @bind:event="oninput"></textarea>
                     }
-                    @if (!(projReqKind == "Priority" || projReqKind == "Requirement" && projReqOp == "withdraw" || projReqKind == "Memory" && projReqOp == "outdate"))
-                    {
-                        <textarea class="proj-req-text" rows="2" placeholder="@(projReqKind == "Architecture" ? "What should change in the architecture? The Architect plans it against the approved one and you approve the result; completed work stays." : (projReqKind == "Bug" ? "What goes wrong? Name what you can (a requirement, a file, a task): the app works out what it touches, without an AI call, and shows you before anything runs." : projReqKind == "Change" ? "What should be different? The app shows what it touches before anything runs." : "What do you want?"))" @bind="projReqText" @bind:event="oninput"></textarea>
-                    }
-                    <div class="task-pm-row"><button class="proj-req-send" @onclick="SendRequest" disabled="@(!ReqReady)">Send request</button></div>
+                    <div class="task-pm-row"><button class="proj-req-send" @onclick="SendRequest" disabled="@(!ReqReady)">@(projReqKind is not ("Bug" or "Change") ? "Send request" : projFinding ? "Analysing…" : "Show what will change")</button></div>
                     @if (projSteerNotice is not null) { <p class="hint proj-steer-notice">@projSteerNotice</p> }
                     @if (pj.Interventions.Count > 0)
                     {
@@ -2459,25 +2467,29 @@
                         {
                             var cid = c.Id;
                             <div class="proj-change" data-id="@c.Id" data-status="@c.Status">
-                                <div><b>@c.Id</b> @(c.Kind == ChangeKind.Bug ? "Bug" : "Change") — <span class="proj-change-status">@c.Status</span>: @c.Text</div>
-                                @if (c.Note is not null) { <div class="hint proj-change-note">@c.Note</div> }
+                                <div><b>@c.Id</b> @(c.Kind == ChangeKind.Bug ? "Bug" : "Change") — <span class="proj-change-status">@ChangeStatusText(c.Status)</span></div>
+                                @if (c.Text.Length <= 400) { <div class="proj-change-text">@c.Text</div> }
+                                else { <details class="proj-change-text"><summary>@c.Text[..200]…</summary><div class="proj-change-full">@c.Text</div></details> }
+                                @if (c.Status == ChangeStatus.NeedsPerson && c.Analysis is null) { <div class="hint proj-change-note">The app could not tell what this concerns. Analyse it again: describe it by choosing from the list, or let the app work it out.</div> }
+                                else if (c.Note is not null) { <div class="hint proj-change-note">@Readable(c.Note)</div> }
                                 @if (ChangeFlow.IdenticalTo(board, c) is { } twin)
                                 {
                                     <div class="proj-change-duplicate" data-twin="@twin.Id">Identical to @twin.Id@(twin.Corrective.Count > 0 ? $" ({string.Join(", ", twin.Corrective.Select(x => board.Get(x) is { } tt ? $"{x} {TaskBoard.StateLabel(tt.State)}" : x))})" : ""): keep one and @(c.Status is ChangeStatus.NeedsPerson or ChangeStatus.Planned ? "dismiss" : "cancel") the other.</div>
                                 }
                                 @foreach (var gone in pj.CancelledTasks.Where(x => x.ChangeId == cid))
                                 {
-                                    <div class="hint proj-change-removed" data-task="@gone.Task.Id">@gone.Task.Id was taken off the plan (kept in the history): @gone.Task.Title@(gone.Task.Cost is { Runs: > 0 } spent ? $" · {spent.Runs} run(s), ≈ {Credits2(spent.Credits)} credits" : " · never ran")</div>
+                                    <div class="hint proj-change-removed" data-task="@gone.Task.Id">Taken off the plan (kept in the history): @gone.Task.Title@(gone.Task.Cost is { Runs: > 0 } spent ? $" · {spent.Runs} run(s), ≈ {Credits2(spent.Credits)} credits" : " · never ran")</div>
                                 }
-                                @if (c.Direct.Count > 0 && c.Status != ChangeStatus.Cancelled)
+                                @if (c.Status == ChangeStatus.Planned) { <ChangeImpact Preview="ChangePreview.Of(board, projMemory, c)" /> }
+                                else if (c.Direct.Count > 0 && c.Status != ChangeStatus.Cancelled)
                                 {
-                                    <div class="proj-change-direct">Touches (re-opened): @string.Join(", ", c.Direct)@(c.Requirements.Count > 0 ? " — " + string.Join(", ", c.Requirements) : "")@(c.Entries.Count > 0 ? $" · memory Outdated: {c.Entries.Count}" : "")@(c.Evidence.Count > 0 ? $" · evidence invalidated: {c.Evidence.Count}" : "")</div>
+                                    <div class="proj-change-direct">Changed work: @string.Join(" · ", c.Direct.Select(x => Readable(x)))@(c.Entries.Count > 0 ? $" · memory notes out of date: {c.Entries.Count}" : "")@(c.Evidence.Count > 0 ? $" · test results to repeat: {c.Evidence.Count}" : "")</div>
                                 }
-                                @if (c.Open.Count > 0 && c.Status != ChangeStatus.Cancelled) { <div class="proj-change-open">Unfinished, given as an instruction: @string.Join(", ", c.Open)</div> }
-                                @foreach (var r in c.Status == ChangeStatus.Cancelled ? [] : c.AtRisk)
+                                @if (c.Open.Count > 0 && c.Status is not (ChangeStatus.Cancelled or ChangeStatus.Planned)) { <div class="proj-change-open">Unfinished work that takes it into account: @string.Join(" · ", c.Open.Select(x => Readable(x)))</div> }
+                                @foreach (var r in c.Status is ChangeStatus.Cancelled or ChangeStatus.Planned ? [] : c.AtRisk)
                                 {
                                     var rid = r.TaskId;
-                                    <div class="proj-atrisk" data-task="@r.TaskId" data-state="@r.State">@r.TaskId — <b>@r.State</b>: @r.Why
+                                    <div class="proj-atrisk" data-task="@r.TaskId" data-state="@r.State">@Readable(r.TaskId) — <b>@r.State</b>: @Readable(r.Why)
                                         @if (c.Status == ChangeStatus.Fixing && r.State == AtRiskTask.AtRisk && !ProjectActive)
                                         {
                                             <button class="secondary proj-atrisk-recheck" @onclick="() => SetAtRiskAsync(cid, rid, true)">Re-check</button>
@@ -2485,19 +2497,43 @@
                                         }
                                     </div>
                                 }
-                                @if (c.Corrective.Count > 0) { <div class="proj-change-tasks">Corrective: @string.Join(", ", c.Corrective)@(c.Rechecks.Count > 0 ? " · re-checks: " + string.Join(", ", c.Rechecks.Select(x => x.Split('=').Last())) : "")</div> }
-                                @if (c.Status == ChangeStatus.Verified) { <div class="proj-change-result">Verified again: @(c.ReVerified.Count == 0 ? "—" : string.Join(", ", c.ReVerified))@(c.NotReVerified.Count > 0 ? " · not re-verified: " + string.Join(", ", c.NotReVerified) : "")</div> }
+                                @if (c.Status == ChangeStatus.Verified) { <div class="proj-change-result">Verified again: @(c.ReVerified.Count == 0 ? "—" : string.Join(" · ", c.ReVerified.Select(x => Readable(x))))@(c.NotReVerified.Count > 0 ? " · not re-verified: " + string.Join(" · ", c.NotReVerified.Select(x => Readable(x))) : "")</div> }
+                                <details class="proj-change-tech">
+                                    <summary>Technical details</summary>
+                                    <div class="hint">
+                                        @(c.Corrective.Count > 0 ? "Corrective: " + string.Join(", ", c.Corrective) : "No corrective task")@(c.Rechecks.Count > 0 ? " · re-checks: " + string.Join(", ", c.Rechecks.Select(x => x.Split('=').Last())) : "")
+                                        @(c.Direct.Count > 0 ? " · touches: " + string.Join(", ", c.Direct) : "")@(c.AtRisk.Count > 0 ? " · at risk: " + string.Join(", ", c.AtRisk.Select(x => x.TaskId)) : "")@(c.Open.Count > 0 ? " · unfinished: " + string.Join(", ", c.Open) : "")
+                                        @(c.Requirements.Count > 0 ? " · requirements: " + string.Join(", ", c.Requirements) : "")@(c.Components.Count > 0 ? " · components: " + string.Join(", ", c.Components) : "")
+                                    </div>
+                                    @if (c.Note is not null) { <div class="hint">@c.Note</div> }
+                                </details>
                                 @if (c.Status == ChangeStatus.Fixing && !ProjectActive && pj.Status == ProjectStatus.NeedsAttention && c.Note is null or "" && c.Corrective.Count > 0 && (c.AtRisk.Any(r => r.State != AtRiskTask.Cleared) || c.NotReVerified.Count > 0 || pj.Message?.Contains(c.Id + ":") == true))
                                 {
                                     <div class="hint proj-change-unverified">Not fully verified: the project is not marked Completed until the unverified tasks are re-checked or you accept the change without full re-verification.</div>
                                     <div class="task-pm-row"><button class="secondary proj-change-accept" @onclick="() => AcceptChangeAsync(cid)">Accept without full re-verification</button></div>
                                 }
-                                @if (c.Status == ChangeStatus.Planned)
+                                @if (c.Status is ChangeStatus.Planned or ChangeStatus.NeedsPerson)
                                 {
                                     <div class="task-pm-row">
-                                        <button class="proj-change-approve" @onclick="() => ApproveChangeAsync(cid)" disabled="@ProjectActive">Approve the corrective plan</button>
+                                        @if (c.Status == ChangeStatus.Planned)
+                                        {
+                                            <button class="proj-change-approve" @onclick="() => ApproveChangeAsync(cid)" disabled="@(ProjectActive || projFinding)">Confirm and start</button>
+                                        }
+                                        @if (projRedo != c.Id)
+                                        {
+                                            <button class="secondary proj-change-redo" @onclick="() => StartRedo(cid)" disabled="@ProjectActive">@(c.Status == ChangeStatus.Planned ? "Change what it concerns…" : "Analyse again…")</button>
+                                        }
                                         <button class="secondary proj-change-dismiss" @onclick="() => DismissChange(cid)" disabled="@ProjectActive">Dismiss</button>
                                     </div>
+                                    @if (projRedo == c.Id)
+                                    {
+                                        <FeaturePicker Options="ChangeOptions()" Suggested="SuggestedFor(c.Text)" @bind-Selected="projRedoPicks" />
+                                        <div class="task-pm-row proj-req-row">
+                                            <label class="proj-chg-new-label"><input type="checkbox" class="proj-redo-new" @bind="projRedoNew" /> This is something new</label>
+                                            <button class="proj-change-analyse" @onclick="() => RedoChangeAsync(cid)" disabled="@(ProjectActive || projFinding)">@(projFinding ? "Analysing…" : "Analyse again")</button>
+                                            <button class="secondary" @onclick="() => projRedo = null">Close</button>
+                                        </div>
+                                    }
                                 }
                                 @if (ChangeFlow.Cancellable(board, c) && !ProjectActive)
                                 {
@@ -2508,7 +2544,7 @@
                                     else
                                     {
                                         <ul class="proj-change-preview">
-                                            @foreach (var line in ChangeFlow.CancelPreview(board, cid)) { <li>@line</li> }
+                                            @foreach (var line in ChangeFlow.CancelPreview(board, cid)) { <li>@Readable(line)</li> }
                                         </ul>
                                         <div class="task-pm-row">
                                             <button class="proj-change-cancel-confirm" @onclick="() => CancelChange(cid)">Cancel @cid</button>
@@ -2516,14 +2552,7 @@
                                         </div>
                                     }
                                 }
-                                @if (c.Status == ChangeStatus.NeedsPerson)
-                                {
-                                    <div class="task-pm-row">
-                                        <input class="proj-change-hints" placeholder="Name a requirement (R3), component (C2), task (task-4) or file" value="@projChangeHints.GetValueOrDefault(c.Id, "")" @oninput="e => SetChangeHints(cid, e)" />
-                                        <button class="proj-change-analyse" @onclick="() => ReanalyseChangeAsync(cid)" disabled="@ProjectActive">Analyse again</button>
-                                        <button class="secondary proj-change-dismiss" @onclick="() => DismissChange(cid)" disabled="@ProjectActive">Dismiss</button>
-                                    </div>
-                                }
+
                             </div>
                         }
                     </details>

@@ -749,7 +749,7 @@ public static class TaskPrompts
             sb.Append(contract ? $" Keep the summary short: at most {limits.SummaryWords} words." : $" Keep that final message short: at most {limits.SummaryWords} words (what changed, where, and anything the reviewer must know).");
         if (contract) sb.Append(StatusRule);
         if (branch is not null) sb.Append(WorktreeNote(branch));
-        return items is null ? sb.ToString() : WithContext(items, context!, sb.ToString());
+        return items is null ? sb.ToString() : WithContext(items, context!, sb.ToString(), task);
     }
 
     // What the Developer's status means (contracts): its own work, never what the Orchestrator does with that work afterwards.
@@ -759,12 +759,16 @@ public static class TaskPrompts
 
     public const string ContextHeader = "Context (from the approved project blueprint and the project memory; every item by its ID; a label says when something is only reported or assumed):\n";
 
-    private static string WithContext(IReadOnlyList<ContextItem> items, PromptContext context, string rest)
+    private static string WithContext(IReadOnlyList<ContextItem> items, PromptContext context, string rest, TaskItem task)
     {
-        var built = ContextBuilder.Fit(items, context.Budget, ContextHeader + "\n" + rest);
-        if (built.Refusal is not null && ContextBudget.Expand(context.Budget, built.NeededTokens, context.Ceiling) is { } larger)
+        // a long request of the person is the task itself, not context: it gets room of its own on top of the budget
+        var own = (task.Description.Length > TaskBoard.MaxDescription ? ContextBuilder.EstimateTokens(task.Description) : 0)
+                  + task.PersonFeedback.Where(f => f.Length > TaskBoard.MaxInterventionText + 100).Sum(ContextBuilder.EstimateTokens);
+        ContextBudget Roomy(ContextBudget b) => new(b.Tokens + own, b.Chars + own * 4);
+        var built = ContextBuilder.Fit(items, Roomy(context.Budget), ContextHeader + "\n" + rest);
+        if (built.Refusal is not null && ContextBudget.Expand(context.Budget, built.NeededTokens - own, context.Ceiling) is { } larger)
         {
-            built = ContextBuilder.Fit(items, larger, ContextHeader + "\n" + rest);
+            built = ContextBuilder.Fit(items, Roomy(larger), ContextHeader + "\n" + rest);
             if (built.Refusal is null) context.Expanded?.Invoke(larger.Tokens);
         }
         if (built.Refusal is { } why) throw new ContextRefusedException(context.Ceiling is { } max ? $"{why} It may grow by itself only up to the approved maximum of {max.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)}." : why);
@@ -819,6 +823,6 @@ public static class TaskPrompts
         }
         else sb.Append("\nCheck the work against every acceptance criterion. Answer with ONE JSON object and nothing else: {\"approved\": true or false, \"feedback\": \"what must be fixed (required when not approved)\"}");
         if (limits is not null) sb.Append($" Keep the feedback short and concrete: at most {limits.SummaryWords} words.");
-        return items is null ? sb.ToString() : WithContext(items, context!, sb.ToString());
+        return items is null ? sb.ToString() : WithContext(items, context!, sb.ToString(), task);
     }
 }
