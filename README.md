@@ -234,6 +234,11 @@ Reviewer feedback; the Architect and everything completed are not repeated.
   the open issues, runs them, verifies and reviews again, until the project is complete or you are needed (a limit is reached, a round makes no progress, or a decision
   is yours). A project that stopped before the app kept this list can be **recovered**: a preview first, nothing is reset, no agent runs. When you have dismissed every
   finding of the last final review and the code has not changed, **Continue** completes the project without another review.
+  A repair is planned by deterministic code and checked before any task exists, with the same rules as the task board (no AI call): issues that share files stay in one
+  task while their files fit the limit of 10 per task, an issue with more files is split into parts that run one after the other (the last part carries the criterion of
+  the whole issue), a round has at most 10 tasks (what does not fit stays open for the next round and is not counted as an attempt), and a plan that still cannot be built
+  stops the project as **Stopped: the repair could not be planned** with the real reason, never as "another repair would not help". What a round resolved is what the issue
+  list says now, so a fix confirmed by a later final review counts for its round and does not make the guard think two rounds achieved nothing.
 - **Browser testing** (Waterfall, per project): a Developer *asks* for a check by writing `.aio/browser/task-N.json`; the app validates it as untrusted data, starts your
   application with the command **you** configured and drives headless Chromium at desktop, tablet and mobile widths, only on the addresses you authorized. It reports
   failed steps, console and page errors, failed requests, horizontal overflow, broken images and screenshots. A failed check goes back to the Developer; a broken test
@@ -525,6 +530,7 @@ What that does NOT cover:
 - **Execution History redesigned** - newest first, grouped by day and iteration, verdicts first, the latest Final Review pinned.
 
 **Fixes**
+- A repair over a structural limit is split instead of refused, and a planning failure is shown as it is; the final review answer is recovered when only a field is too long (the limits are now part of the schema); a repair round counts what the final review confirmed later.
 - Corrective iterations and the recovery of a final review; the hand-over from a Developer to browser verification; test ids confused with criterion ids in a review; duplicate change requests are detected and an approved one can be cancelled.
 
 ## Changelog (v1.0)
