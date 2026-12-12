@@ -269,6 +269,14 @@ public static class RepairPlanner
         };
     }
 
+    // What a closed round resolved is what the registry says now: a round closes when its fix is verified, often before the final review judges it, and the review
+    // resolves the issue later. Without this, "two rounds resolved nothing" would stop a project whose rounds did resolve what they were for.
+    public static void Refresh(TaskBoard board)
+    {
+        foreach (var round in board.Project.RepairState?.Rounds.Where(r => !r.Open) ?? [])
+            round.Resolved = [.. round.Issues.Where(id => board.Project.Issues.FirstOrDefault(i => i.Id == id) is not { Blocks: true })];
+    }
+
     // The round's outcome is known (verification, and the review when it ran): what it cost and what it resolved. print: the code as it is now.
     public static void Close(TaskBoard board, string print)
     {

@@ -268,6 +268,34 @@ try
         Check(After("before") == IssueStatus.Open, "a round that did not change the code fixed nothing: the issue stays open");
     }
 
+    Console.WriteLine("8d. a round's outcome is what the registry says now, not what it said when the round closed");
+    {
+        // the real case: rounds 2 and 3 closed before the final review judged their fixes, and the review then resolved them; a new finding must not be refused for it
+        var b = new TaskBoard("flow", Folder());
+        b.Project.DeveloperIds = ["agent-1"];
+        IssueRegistry.Ingest(b, [Problem("R1", "first", title: "First"), Problem("R2", "second", title: "Second"), Problem("R3", "third", title: "Third")], "p", none);
+        IssueRegistry.Resolve(b, b.Project.Issues[0], "the final review confirmed it");
+        IssueRegistry.Resolve(b, b.Project.Issues[1], "the final review confirmed it");
+        b.Project.RepairState = new RepairState { Rounds =
+        [
+            new RepairRound { Number = 1, Print = "a", Issues = ["IS1"], Resolved = [], CreditsAtStart = 0, CreditsAtEnd = 10 },
+            new RepairRound { Number = 2, Print = "b", Issues = ["IS2"], Resolved = [], CreditsAtStart = 10, CreditsAtEnd = 20 },
+        ] };
+        var policy = new RepairPolicy { Enabled = true, MaxRounds = 4, MaxCredits = 100 };
+        var third = RepairPlanner.Repairable(IssueRegistry.Blocking(b));
+        Check(LoopGuard.Check(policy, b.Project.RepairState.Rounds, third, 20, 0, "c", null)?.Kind == HumanReasonKind.NoProgress, "as stored, the two rounds look like nothing was resolved (the refusal the person met)");
+        RepairPlanner.Refresh(b);
+        var rounds = b.Project.RepairState.Rounds;
+        Check(rounds[0].Resolved.SequenceEqual(["IS1"]) && rounds[1].Resolved.SequenceEqual(["IS2"]), "each round shows what it resolved in the end");
+        Check(LoopGuard.Check(policy, rounds, third, 20, 0, "c", null) is null, "and a new finding is repaired");
+        rounds.Add(new RepairRound { Number = 3, Print = "c", Issues = ["IS3"], Resolved = [], CreditsAtStart = 20, CreditsAtEnd = 30 });
+        RepairPlanner.Refresh(b);
+        Check(rounds[2].Resolved.Count == 0 && LoopGuard.Check(policy, rounds, third, 30, 0, "d", null) is null, "a round whose issue is still open resolved nothing, and one such round does not stop the next");
+        rounds.Add(new RepairRound { Number = 4, Print = "d", Issues = ["IS3"], Resolved = [], CreditsAtStart = 30, CreditsAtEnd = 40 });
+        RepairPlanner.Refresh(b);
+        Check(LoopGuard.Check(new RepairPolicy { Enabled = true, MaxRounds = 9, MaxCredits = 100 }, rounds, third, 40, 0, "e", null)?.Kind == HumanReasonKind.NoProgress, "two rounds that really resolved nothing still stop it");
+    }
+
     Console.WriteLine("9. the policy is the person's authorization");
     {
         var ws = Folder();

@@ -595,6 +595,7 @@ public sealed partial class ProjectDirector(TaskBoard board, IReadOnlyDictionary
             var lastChange = last is null ? null : ChangeFlow.Find(board, last.ChangeId);
             if (last is { Open: true } && lastChange is { Status: ChangeStatus.Planned }) return await Intervene(Approval(lastChange.Id));
             RepairPlanner.Close(board, print);
+            RepairPlanner.Refresh(board);
             var blocking = IssueRegistry.Blocking(board);
             if (blocking.Count == 0) return await End(ProjectStatus.NeedsAttention, otherwise);
             if (lastChange is { Status: ChangeStatus.Dismissed or ChangeStatus.Cancelled } && last!.Print == print)
